@@ -647,6 +647,9 @@ function planRunLoggerOpenOccurrence(run, occurrence, seriesValuesByRuleId) {
   // In-memory only (never part of the persisted workout document): which
   // series value each assignment was opened with.
   if (seriesValuesByRuleId) currentWorkout.canonicalRun.seriesResolution = seriesResolution;
+  // The Session records the logger's unit (series values were only filled
+  // above when they are in that same unit) and its row and set ids.
+  if (typeof recordBeginWorkout === 'function') recordBeginWorkout(currentWorkout);
   planRunLoggerFinishState = null;
   planRunLoggerFinishCurrentOperationId = null;
   document.getElementById('workout-exercises').innerHTML = '';

@@ -907,11 +907,7 @@ function lcExLoadingHtml() {
     <div class="lc-row2"><div class="form-group"><input id="el-min" data-testid="el-min" type="text" inputmode="decimal" autocomplete="off" aria-label="Minimum usable load" value="${escapeHtml(d.minValue)}" placeholder="None" oninput="lcElSet('minValue',this.value)"></div>
       <div class="form-group"><select id="el-min-unit" data-testid="el-min-unit" aria-label="Minimum unit" onchange="lcElSet('minUnit',this.value)"><option value="lb" ${sel('lb', d.minUnit)}>lb</option><option value="kg" ${sel('kg', d.minUnit)}>kg</option></select></div></div>
     <div class="lc-muted lc-small el-note">The lightest load you’d actually use. Separate from the lightest weight and the increment. Leave blank for none.</div>
-    <div class="lc-section-label">Implements per set <span class="lc-muted lc-small">(optional)</span></div>
-    <select id="el-impl" data-testid="el-impl" aria-label="Implements per set" onchange="lcElSet('implements',this.value,true)">
-      <option value="" ${sel('', d.implements)}>Not set</option><option value="1" ${sel('1', d.implements)}>One (one bar, dumbbell, handle or stack)</option><option value="2" ${sel('2', d.implements)}>Two (a pair, one in each hand)</option></select>
-    ${d.implements === '2' ? `<div class="form-group" style="margin-top:8px"><label for="el-basis">Weight is recorded</label>
-      <select id="el-basis" data-testid="el-basis" onchange="lcElSet('basis',this.value)"><option value="" ${sel('', d.basis)}>Not set</option><option value="perImplement" ${sel('perImplement', d.basis)}>Per implement (25 = two 25s)</option><option value="total" ${sel('total', d.basis)}>Combined (50 = two 25s)</option></select></div>` : ''}
+    ${'' /* PR-E1RM-SPEC-R4 §10: the Implements and "Weight is recorded" controls are hidden; their stored values are carried through every save unchanged (lcElModel). */}
     <div class="lc-muted lc-small el-note" style="margin-top:12px" data-testid="el-default-note">When nothing is set, the app’s default is ${EL_DEFAULT_STEP.lb} lb (${EL_DEFAULT_STEP.kg} kg) steps from 0, with no minimum. That default isn’t a program’s increase.</div>
     <div id="lc-form-error" class="lc-error" style="display:none"></div>
     <button class="btn btn-primary lc-full-btn lc-save-btn" data-testid="el-save" onclick="lcElSave()" ${d.exerciseGone ? 'disabled' : ''}>${d.exerciseGone ? 'Can’t save: exercise deleted' : 'Save'}</button>`;
@@ -948,6 +944,7 @@ function lcElModel(d) {
     if (d.minUnit !== 'lb' && d.minUnit !== 'kg') return 'Choose lb or kg for the minimum.';
     m.minimum = { value: v / 1000, unit: d.minUnit };
   }
+  // Hidden settings (§10): the stored values, exactly as loaded into this draft, are kept.
   if (d.implements === '1' || d.implements === '2') m.implements = Number(d.implements);
   if (m.implements === 2 && (d.basis === 'total' || d.basis === 'perImplement')) m.defaultBasis = d.basis;
   return m;

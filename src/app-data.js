@@ -275,29 +275,19 @@ function renderCategoryBadges(ex, styleClass) {
 }
 
 // ==================== E1RM ====================
-function calc1RM(w, r) {
-  if (r === 1) return w;
-  const formula = appDb.e1rmFormula || 'epley';
-  if (formula === 'brzycki') { if (r >= 37) return w; return Math.round(w * (36 / (37 - r)) * 10) / 10; }
-  if (formula === 'wathan')  { return Math.round(100 * w / (48.8 + 53.8 * Math.exp(-0.075 * r)) * 10) / 10; }
-  return Math.round(w * (1 + r / 30) * 10) / 10;
-}
+// Estimates are calculated exactly by the shared statistics path (stats-exact.js,
+// statsSetEvidence below): the selected formula, its existing limits, no
+// rounding before comparing (PR-E1RM-SPEC-R4 §7.4).
 
-function roundToIncrement(val) {
-  const inc = appDb.unit === 'kg' ? 1.25 : 2.5;
+function roundToIncrement(val, unit) {
+  const inc = (unit || appDb.unit) === 'kg' ? 1.25 : 2.5;
   return Math.ceil(val / inc) * inc;
 }
 
-// ==================== STAGE 4a: RECORDED UNITS AND STATISTICS CLASSES ====================
-// Draft 7 §3.4 / §11.2. Stage 4a writes no unit, but it must read workouts a
-// later version (4b) wrote with one -- e.g. after a rollback -- without
-// misreading them.
-//
+// ==================== RECORDED UNITS ====================
 // A workout's unit state, from the workout ITSELF (never the preference):
-//   'none'     -- no unit recorded (every workout today): unchanged behaviour,
-//                 its numbers are read in the account's unit, as always;
-//   'recorded' -- 'lb' or 'kg': its numbers are in THAT unit, whatever the
-//                 account's display preference is now;
+//   'none'     -- no unit recorded (every workout before units were recorded);
+//   'recorded' -- 'lb' or 'kg': its numbers are in THAT unit;
 //   'invalid'  -- a unit field that is neither: its numbers' unit is unknown.
 function workoutUnitState(w) {
   if (!w || w.unit === undefined || w.unit === null) return 'none';
@@ -307,68 +297,249 @@ function recordedWorkoutUnit(w) { return workoutUnitState(w) === 'recorded' ? w.
 // The app spells the account unit 'lbs' / 'kg'; records spell it 'lb' / 'kg'.
 function appUnitToRecorded(u) { return u === 'kg' ? 'kg' : (u === 'lbs' || u === 'lb') ? 'lb' : null; }
 function recordedUnitToApp(u) { return u === 'kg' ? 'kg' : 'lbs'; }
+// PR-E1RM-SPEC-R4 §2.2: how logged numbers are read. One read-only profile in
+// code, never a stored setting. Records are never rewritten because of it.
+const STATS_INTERPRETATION = Object.freeze({
+  legacyUnit: 'lb',                        // C1: records and references with no stored unit are pounds
+  weightMeans: 'totalExternalLoad',        // C2: one 25 lb dumbbell = 25; two = 50
+  bodyweightWeightMeans: 'addedLoad',      // C3: bodyweight exercises record the added weight
+  alternatingReps: 'perArm'                // C4: documented only; no calculation changes reps
+});
+// The unit a stored value (reference or record) is in: its own, else pounds (C1).
+function statsValueUnit(u) { return (u === undefined || u === null || u === '') ? STATS_INTERPRETATION.legacyUnit : appUnitToRecorded(u); }
 // The label for one workout's numbers, in the app's own spelling ("lbs"/"kg").
-// No unit recorded -> the account unit, exactly as today.
+// No unit recorded -> pounds (C1).
 function workoutUnitLabel(w) {
   const st = workoutUnitState(w);
   if (st === 'recorded') return recordedUnitToApp(w.unit);
   if (st === 'invalid') return 'unit?';
-  return appDb.unit;
+  return recordedUnitToApp(STATS_INTERPRETATION.legacyUnit);
 }
-// May a value whose unit is `valueUnit` ('lb'/'kg'/'lbs', or missing) be put
-// into workout `w` as a number? A workout with no recorded unit: yes, exactly
-// as today. A workout with a recorded unit: only when the value carries that
-// same unit -- never converted, never guessed.
+// May a value whose unit is `valueUnit` ('lb'/'kg'/'lbs', or missing = pounds)
+// be put into workout `w` as a number? Only in the same unit -- never
+// converted, never guessed. A workout with no recorded unit is in pounds.
 function workoutAcceptsValueUnit(w, valueUnit) {
   const st = workoutUnitState(w);
-  if (st === 'none') return true;
   if (st === 'invalid') return false;
-  return appUnitToRecorded(valueUnit) === w.unit;
+  const wu = st === 'recorded' ? w.unit : STATS_INTERPRETATION.legacyUnit;
+  return statsValueUnit(valueUnit) === wu;
 }
-// The statistics class of one exercise row of a stored workout (§11.2.2):
-//   L legacy  -- the workout has no unit: compared only with other L, raw, as today;
-//   V verified -- unit, implement count and (if 2) basis all recorded;
-//   C convention unknown -- anything else with a unit field: never compared.
-// From the record's own fields only. A missing implement count is never 1.
-function statsRowClass(w, e) {
-  const st = workoutUnitState(w);
-  if (st === 'none') return 'L';
-  if (st === 'invalid') return 'C';
-  return IronStatsCompat.classify({ unit: w.unit, implements: e ? e.implements : undefined, basis: e ? e.basis : undefined });
+
+// ==================== RECORDING UNITS AND IDS ====================
+// Each new workout records its unit, and each row and set a stable id.
+// Nothing about the loading convention is asked or recorded (PR-E1RM-SPEC-R4 §12).
+const STAGE4B_RECORDING = true;
+// 12 random letters/digits, unique within `used` (a Set), never reused.
+function recordNewId(used) {
+  const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  for (;;) {
+    const b = new Uint8Array(12); (window.crypto || window.msCrypto).getRandomValues(b);
+    let id = ''; for (let i = 0; i < 12; i++) id += A[b[i] % 62];
+    if (!used.has(id)) { used.add(id); return id; }
+  }
 }
-function statsLegacyRow(w, e) { return statsRowClass(w, e) === 'L'; }
-// V only: the set's per-implement load in whole grams (exact lb/kg conversion).
-function statsVerifiedGrams(w, e, weight) {
-  return IronStatsCompat.perImplementGrams(weight, { unit: w.unit, implements: e.implements, basis: e.basis });
+const recordIdOk = v => typeof v === 'string' && /^[A-Za-z0-9]{12}$/.test(v);
+// Start recording a NEW workout: its unit (the logger's unit now) and the row
+// and set ids. Never applied to a workout that has no unit already (an older
+// workout keeps its format).
+function recordBeginWorkout(w) {
+  if (!STAGE4B_RECORDING || !w || 'unit' in w) return;
+  w.unit = appUnitToRecorded(appDb.unit) || 'lb';
+  recordEnsureIds(w);
 }
-// How many performed sets of this exercise the legacy statistics leave out
-// because they were recorded with a unit (V or C). 0 for every account today.
-function statsUncomparedSetCount(exId) {
-  let n = 0;
-  appDb.workouts.forEach(w => (w.exercises || []).forEach(e => {
-    if (e.exerciseId !== exId || statsLegacyRow(w, e)) return;
-    (e.sets || []).forEach(s => { if (planRunSetHasRecordedPerformance(s)) n++; });
-  }));
-  return n;
-}
-// V only (PR flags): the best per-implement grams / best E1RM on grams among
-// OTHER workouts' verified rows of this exercise. Mirrors getBestWeight /
-// getBest1RM, class V instead of L.
-function statsBestVerified(exId, excludeId) {
-  let bestW = 0, best1 = 0;
-  appDb.workouts.forEach(w => {
-    if (excludeId && w.id === excludeId) return;
-    (w.exercises || []).forEach(e => {
-      if (e.exerciseId !== exId || statsRowClass(w, e) !== 'V') return;
-      (e.sets || []).forEach(s => {
-        if (!planRunSetHasRecordedPerformance(s)) return;
-        const wt = +s.weight; if (!(wt > 0) || !Number.isFinite(wt)) return;
-        const g = statsVerifiedGrams(w, e, wt); if (g > bestW) bestW = g;
-        const r = +s.reps; if (r > 0 && Number.isFinite(r)) { const v = calc1RM(g, r); if (v > best1) best1 = v; }
-      });
+// Give every row and set of a RECORDING workout its id. A copied id (a row or
+// set copied from another) is replaced, so ids stay unique and are never reused.
+function recordEnsureIds(w) {
+  if (!STAGE4B_RECORDING || !w || workoutUnitState(w) !== 'recorded' || !Array.isArray(w.exercises)) return;
+  const seenRows = new Set(), seenSets = new Set(), used = new Set();
+  w.exercises.forEach(e => { if (recordIdOk(e.rowId)) used.add(e.rowId); (e.sets || []).forEach(s => { if (recordIdOk(s.setId)) used.add(s.setId); }); });
+  w.exercises.forEach(e => {
+    if (!recordIdOk(e.rowId) || seenRows.has(e.rowId)) e.rowId = recordNewId(used);
+    seenRows.add(e.rowId);
+    (e.sets || []).forEach(s => {
+      if (!recordIdOk(s.setId) || seenSets.has(s.setId)) s.setId = recordNewId(used);
+      seenSets.add(s.setId);
     });
   });
-  return { weight: bestW, e1rm: best1 };
+}
+
+// ==================== UNIFIED STATISTICS (PR-E1RM-SPEC-R4 §3–§7) ====================
+// ONE path for every figure, badge, chart point and suggestion. Exact
+// arithmetic lives in stats-exact.js (IronStatsExact). Imported sets are not
+// read here (§8.1: they keep today's behaviour until activation is approved).
+const SX = () => IronStatsExact;
+function statsFormula() { const f = appDb.e1rmFormula; return f === 'brzycki' || f === 'wathan' ? f : 'epley'; }
+// Which load figures an exercise has: 'weighted' (Weight + Reps), 'bodyweight'
+// (Bodyweight + Reps: added load), or null (time-based: none). An exercise
+// that no longer exists is read as weighted, as before.
+function statsLoadKind(exId) {
+  const ex = typeof getExercise === 'function' ? getExercise(exId) : null;
+  const t = ex ? ex.tracking : 'weight_reps';
+  return t === 'bodyweight_reps' ? 'bodyweight' : (t === 'weight_reps' || !t) ? 'weighted' : null;
+}
+// The unit a workout's numbers are in: recorded, else pounds (C1); an invalid
+// unit field is unknown, so its sets aren't load evidence.
+function statsWorkoutUnit(w) { const st = workoutUnitState(w); return st === 'recorded' ? w.unit : st === 'none' ? STATS_INTERPRETATION.legacyUnit : null; }
+// §7.2 step 1: the existing field check, unchanged (app-core.js).
+function statsEligible(v) { return coercePositiveFiniteNumber(v); }
+function statsRead(v) {
+  try { return SX().read(v, statsEligible); }
+  catch (e) { if (typeof console !== 'undefined') console.error(e); return null; }
+}
+// §5.1 chronological key: date, createdAt (else the date), id (plain string), row, set.
+function statsCreatedNs(w, dateMs) {
+  const c = w && w.createdAt;
+  if (c && Number.isInteger(c.seconds) && Number.isInteger(c.nanoseconds)) return BigInt(c.seconds) * 1000000000n + BigInt(c.nanoseconds);
+  if (c && typeof c.toMillis === 'function') { const m = c.toMillis(); if (Number.isFinite(m)) return BigInt(Math.round(m)) * 1000000n; }
+  return BigInt(Math.round(dateMs)) * 1000000n;
+}
+function statsWorkoutKey(w) {
+  const d = +w.date, date = Number.isFinite(d) ? d : 0;
+  return { date, created: statsCreatedNs(w, date), id: String(w.id == null ? '' : w.id) };
+}
+function statsKeyCmp(a, b) {
+  const x = a.key, y = b.key;
+  if (x.date !== y.date) return x.date < y.date ? -1 : 1;
+  if (x.created !== y.created) return x.created < y.created ? -1 : 1;
+  if (x.id !== y.id) return x.id < y.id ? -1 : 1;
+  if (a.rowIdx !== b.rowIdx) return a.rowIdx - b.rowIdx;
+  return a.setIdx - b.setIdx;
+}
+// One set as load evidence (§3.2), or null.
+function statsSetEvidence(w, row, rowIdx, s, setIdx, kind, formula) {
+  if (!planRunSetHasRecordedPerformance(s)) return null;
+  const unit = statsWorkoutUnit(w); if (!unit) return null;
+  const wq = statsRead(s.weight), rq = statsRead(s.reps);
+  if (!wq || !rq) return null;
+  const X = SX(), g = X.toGrams(wq, unit);
+  return { w, row, rowIdx, s, setIdx, unit, wq, rq, g, single: X.cmp(rq, X.ONE) === 0,
+    e: kind === 'bodyweight' ? null : X.mul(g, X.factor(formula, rq)) };
+}
+function statsWorkoutEvidence(w, exId, kind, formula, out) {
+  if (!w || !Array.isArray(w.exercises)) return;
+  const key = statsWorkoutKey(w);
+  w.exercises.forEach((row, ri) => {
+    if (!row || row.exerciseId !== exId || !Array.isArray(row.sets)) return;
+    row.sets.forEach((s, si) => { const ev = statsSetEvidence(w, row, ri, s, si, kind, formula); if (ev) { ev.key = key; out.push(ev); } });
+  });
+}
+// Saved workouts' evidence, cached for one pass (cleared after the current
+// task, and explicitly by statsInvalidate at every rendering entry point).
+let statsCache = null;
+function statsInvalidate() { statsCache = null; }
+function statsSavedEvidence(exId) {
+  const kind = statsLoadKind(exId); if (!kind) return [];
+  const formula = statsFormula(), k = exId + '|' + formula;
+  if (!statsCache) { const c = statsCache = new Map(); Promise.resolve().then(() => { if (statsCache === c) statsCache = null; }); }
+  if (statsCache.has(k)) return statsCache.get(k);
+  const out = []; (appDb.workouts || []).forEach(w => statsWorkoutEvidence(w, exId, kind, formula, out));
+  out.sort(statsKeyCmp); statsCache.set(k, out); return out;
+}
+// The sorted evidence for one exercise. `open`: a workout (e.g. the one being
+// logged) placed at its own date, replacing any saved copy with the same id.
+function statsEvidence(exId, open) {
+  const saved = statsSavedEvidence(exId);
+  if (!open) return saved;
+  const kind = statsLoadKind(exId); if (!kind) return [];
+  const mine = []; statsWorkoutEvidence(open, exId, kind, statsFormula(), mine);
+  return saved.filter(ev => ev.w.id !== open.id).concat(mine).sort(statsKeyCmp);
+}
+// §5.2: one walk per metric. The first qualifying observation is the
+// baseline (no badge); a later one strictly greater than the running best
+// earns the badge; a tie never does and never replaces the holder.
+function statsWalk(list, valueOf, include) {
+  const X = SX(); let best = null, holder = null; const badged = new Set();
+  for (const ev of list) {
+    if (include && !include(ev)) continue;
+    const v = valueOf(ev); if (v === null) continue;
+    if (best === null) { best = v; holder = ev; continue; }
+    if (X.cmp(v, best) > 0) { best = v; holder = ev; badged.add(ev); }
+  }
+  return { best, holder, badged };
+}
+function statsAnalyse(list, exId) {
+  const bw = statsLoadKind(exId) === 'bodyweight';
+  return {
+    pr: statsWalk(list, ev => ev.g),
+    e1: bw ? { best: null, holder: null, badged: new Set() } : statsWalk(list, ev => ev.e),
+    one: statsWalk(list, ev => ev.g, ev => ev.single)
+  };
+}
+// Exact-rep best for n reps (§4).
+function statsRepBest(list, n) { const X = SX(), nq = X.Q(BigInt(n)); return statsWalk(list, ev => ev.g, ev => X.cmp(ev.rq, nq) === 0); }
+// §5.4 derived badges of one workout: Map set -> {pr, e1, one} (true flags only).
+function statsBadgesForWorkout(w, isOpen) {
+  const out = new Map(); if (!w || !Array.isArray(w.exercises)) return out;
+  const ids = []; w.exercises.forEach(e => { if (e && ids.indexOf(e.exerciseId) === -1) ids.push(e.exerciseId); });
+  ids.forEach(exId => {
+    const list = isOpen ? statsEvidence(exId, w) : statsEvidence(exId);
+    const a = statsAnalyse(list, exId);
+    list.forEach(ev => {
+      if (ev.w !== w) return;
+      const b = { pr: a.pr.badged.has(ev), e1: a.e1.badged.has(ev), one: a.one.badged.has(ev) };
+      if (b.pr || b.e1 || b.one) out.set(ev.s, Object.assign(b, { ev }));
+    });
+  });
+  return out;
+}
+// The §4 figures of one exercise (saved workouts), each with the record that set it.
+function statsFigures(exId) {
+  const list = statsEvidence(exId), a = statsAnalyse(list, exId);
+  return { kind: statsLoadKind(exId), count: list.length, heaviest: a.pr.holder, one: a.one.holder,
+    rm5: statsRepBest(list, 5).holder, rm10: statsRepBest(list, 10).holder, e1: a.e1.holder, e1Value: a.e1.best };
+}
+// One chart point per workout: the best E1RM over every row of the exercise
+// in that workout, in `unit` (approximate number: for drawing only).
+function statsE1RMSeries(exId, unit) {
+  const X = SX(), list = statsEvidence(exId); if (statsLoadKind(exId) !== 'weighted') return [];
+  const byW = new Map(), order = [];
+  list.forEach(ev => { const cur = byW.get(ev.w); if (!cur) { byW.set(ev.w, ev); order.push(ev.w); } else if (X.cmp(ev.e, cur.e) > 0) byW.set(ev.w, ev); });
+  return order.map(w => { const ev = byW.get(w); return { date: w.date, value: X.approx(X.gramsTo(ev.e, unit)), ev }; });
+}
+// A load figure (exact grams) as text in `unit`, e.g. "264.55".
+function statsGramsText(g, unit, dp) { return SX().short(SX().gramsTo(g, unit), dp); }
+// An evidence record's load as people see it: as logged, in its own unit, with
+// the account-unit equivalent when that differs ("120 kg (264.55 lbs)").
+function statsLoadText(ev) {
+  const acct = appUnitToRecorded(appDb.unit) || 'lb';
+  let t = String(ev.s.weight).trim() + ' ' + recordedUnitToApp(ev.unit);
+  if (ev.unit !== acct) t += ' (' + statsGramsText(ev.g, acct, 2) + ' ' + recordedUnitToApp(acct) + ')';
+  return t;
+}
+// A logged weight as HISTORY shows it: a workout with no recorded unit, in an
+// account that is in pounds, exactly as before (the bare number); otherwise
+// with its unit, and the account-unit equivalent when the unit differs.
+function historyWeightText(w, weight) {
+  const unit = statsWorkoutUnit(w), acct = appUnitToRecorded(appDb.unit) || 'lb';
+  if (!unit) return String(weight) + ' ' + workoutUnitLabel(w);
+  if (workoutUnitState(w) === 'none' && unit === acct) return String(weight);
+  let t = String(weight) + ' ' + recordedUnitToApp(unit);
+  if (unit !== acct) { const q = statsRead(weight); if (q) t += ' (' + statsGramsText(SX().toGrams(q, unit), acct, 2) + ' ' + recordedUnitToApp(acct) + ')'; }
+  return t;
+}
+// Bodyweight exercises (§9): the added load, labelled as added, e.g. "+25 lbs added".
+function statsAddedText(ev) {
+  const acct = appUnitToRecorded(appDb.unit) || 'lb';
+  let t = '+' + String(ev.s.weight).trim() + ' ' + recordedUnitToApp(ev.unit) + ' added';
+  if (ev.unit !== acct) t += ' (' + statsGramsText(ev.g, acct, 2) + ' ' + recordedUnitToApp(acct) + ')';
+  return t;
+}
+// An E1RM (exact grams) as text: 1 decimal in the record's unit, plus the
+// account-unit equivalent when it differs.
+function statsE1RMText(e, unit) {
+  const acct = appUnitToRecorded(appDb.unit) || 'lb';
+  let t = statsGramsText(e, unit, 1) + ' ' + recordedUnitToApp(unit);
+  if (unit !== acct) t += ' (' + statsGramsText(e, acct, 1) + ' ' + recordedUnitToApp(acct) + ')';
+  return t;
+}
+// §11.1: the Best E1RM as a one-tap suggestion for a destination in `destUnit`
+// ('lbs'/'kg'/'lb'): offered only when the record it comes from is in that unit.
+// {value: whole number in destUnit, text, offer} or null when there is none.
+function statsE1RMSuggestion(exId, destUnit) {
+  if (statsLoadKind(exId) !== 'weighted') return null;
+  const f = statsFigures(exId); if (!f.e1) return null;
+  const X = SX(), du = appUnitToRecorded(destUnit) || 'lb', offer = f.e1.unit === du;
+  return { offer, unit: f.e1.unit, value: offer ? Number(X.fixed(X.gramsTo(f.e1Value, du), 0)) : null, text: statsE1RMText(f.e1Value, f.e1.unit), exact: f.e1Value };
 }
 
 // ==================== PERFORMANCE STATS HELPERS ====================
@@ -400,84 +571,9 @@ function getPreviousPerfInfo(exId) {
   return { text: `${s.weight} × ${s.reps||s.time}`, unitState: workoutUnitState(prev), unit: recordedWorkoutUnit(prev) };
 }
 
-// BEST-PERFORMANCE FILTERING CORRECTION (ROUND 6) -- these seven functions
-// (getBest1RM, getBestWeight, getBestTime, getBestReps,
-// getBestE1RMForExercise, getBestNRM, getE1RMHistory) are the only real
-// best-performance/PR/E1RM consumers that still scanned every stored
-// exercises[].sets[] entry directly, independent of the shared
-// planRunSetHasRecordedPerformance predicate that getPreviousPerf and
-// getExerciseStats (above) and the History/search/export consumers
-// (app-core.js) already use. Round 5 fixed the predicate itself (requiring
-// completed===true, not merely a truthy prefilled value) and fixed every
-// consumer Round 5's own integration test actually exercised, but Round 5's
-// claim that this covered every PR/E1RM consumer was inaccurate -- these
-// seven were missed. As a direct result, an untouched prescribed row saved
-// with prefilled targets (e.g. "135 x 5") but completed:false could still
-// establish an imaginary best weight, inflate estimated 1RM, pollute the
-// E1RM history graph, or become a false 1-/5-/10-rep PR, and could affect
-// later PR comparisons and weight suggestions (addPRSet, checkSetPR,
-// onSetChecked, the Active-1RM prompt, the exercise-profile stats, all in
-// app-core.js/app-library.js -- see the Round 6 traceability document for
-// the full caller list).
-//
-// The fix adds `planRunSetHasRecordedPerformance(s) &&` as an additional
-// gate in front of each function's own existing metric-specific numeric
-// check. It does not replace or loosen any of those existing checks:
-// - a completed weighted set with valid weight and reps still contributes
-//   to weight/1RM calculations exactly as before;
-// - a completed bodyweight set with zero/blank external weight and genuine
-//   reps still contributes wherever that function's own bodyweight
-//   calculation already supported it (getBestE1RMForExercise's second
-//   branch, unchanged);
-// - a completed timed set still contributes to time records;
-// - an unchecked set now never contributes, even with prefilled weight,
-//   reps, or time left untouched;
-// - a checked-but-blank set still never contributes (no weight/reps/time
-//   survives planRunSetHasRecordedPerformance's own evidence check);
-// - malformed/non-finite values still never contribute (same reason);
-// - supplemental and prescribed sets are treated identically here, exactly
-//   as before -- planRunSetHasRecordedPerformance does not distinguish
-//   them, and neither did any of these seven functions previously.
-// No progression, Finish, rules, persistence, or logger behavior is
-// touched by this correction -- it is confined to these seven read-only
-// aggregation functions.
-//
-// Compatibility note (traced, not assumed -- see the Round 6 rollback/
-// compatibility analysis for the full citation trail): every real
-// set-creation path in this codebase (addSet, addExToWorkout, addPRSet,
-// startNewWorkout, and the Program-Run planSetToLoggerSet/
-// planRunLoggerBuildWorkoutDoc pair) always initializes `completed` as an
-// explicit boolean -- it is never left undefined. No defensive "missing
-// completed" fallback exists anywhere in the ordinary (non-canonical)
-// workout code, unlike the explicit legacy-string fallbacks this same file
-// has for categories/movementStructure/executionStyle (above) -- meaning
-// nothing in this codebase's own history indicates `completed` was ever
-// optional on an ordinary logged set. No live Firestore data was inspected
-// this round (not permitted); this conclusion rests entirely on tracing
-// every real save/import code path, not on direct inspection.
-
-// STAGE 4a (Draft 7 §11.2): every helper below that compares LOADS reads only
-// class L rows -- workouts with no recorded unit -- so their numbers are
-// compared raw, exactly as today. Rows recorded with a unit (V or C) are left
-// out rather than compared as raw numbers: 100 kg is never "less than" 150 lb.
-// For an account with only older workouts (all L) nothing changes.
-// getBestTime / getBestReps compare seconds and reps, not loads: unchanged.
-function getBest1RM(exId, excludeId) {
-  let best = 0;
-  appDb.workouts.filter(w => excludeId ? w.id !== excludeId : true)
-    .forEach(w => w.exercises.filter(e => e.exerciseId===exId && statsLegacyRow(w, e))
-      .forEach(e => e.sets.forEach(s => { if(planRunSetHasRecordedPerformance(s)&&s.weight&&s.reps){const v=calc1RM(+s.weight,+s.reps);if(v>best)best=v;} })));
-  return best;
-}
-
-function getBestWeight(exId, excludeId) {
-  let best = 0;
-  appDb.workouts.filter(w => excludeId ? w.id !== excludeId : true)
-    .forEach(w => w.exercises.filter(e => e.exerciseId===exId && statsLegacyRow(w, e))
-      .forEach(e => e.sets.forEach(s => { if(planRunSetHasRecordedPerformance(s)&&+s.weight>best)best=+s.weight; })));
-  return best;
-}
-
+// ==================== BEST TIME / REPS ====================
+// Seconds and reps, not loads (unchanged). getBestReps is no longer offered
+// as a bodyweight "+ PR Set" target (PR-E1RM-SPEC-R4 §9).
 function getBestTime(exId) {
   let best = 0;
   appDb.workouts.forEach(w => w.exercises.filter(e=>e.exerciseId===exId)
@@ -491,71 +587,6 @@ function getBestReps(exId) {
     .forEach(e => e.sets.forEach(s=>{if(planRunSetHasRecordedPerformance(s)&&+s.reps>best)best=+s.reps;})));
   return best || null;
 }
-
-function getBestE1RMForExercise(exId, bw) {
-  let best = 0;
-  appDb.workouts.forEach(w => w.exercises.filter(e=>e.exerciseId===exId && statsLegacyRow(w, e)).forEach(e => e.sets.forEach(s=>{
-    if(!planRunSetHasRecordedPerformance(s)) return;
-    if(s.weight&&+s.weight>0&&s.reps){const v=calc1RM(+s.weight,+s.reps);if(v>best)best=v;}
-    if((!s.weight||+s.weight===0)&&s.reps&&bw){const v=calc1RM(bw,+s.reps);if(v>best)best=v;}
-  })));
-  return best;
-}
-
-// Get best N-rep performance (used for PRs on profile)
-function getBestNRM(exId, targetReps) {
-  let best = 0;
-  appDb.workouts.forEach(w => w.exercises.filter(e => e.exerciseId === exId && statsLegacyRow(w, e)).forEach(e => e.sets.forEach(s => {
-    if (planRunSetHasRecordedPerformance(s) && s.weight && s.reps && +s.reps === targetReps && +s.weight > best) best = +s.weight;
-  })));
-  return best || null;
-}
-
-// Get all E1RM data points for graph (one per workout session, best set per session)
-function getE1RMHistory(exId) {
-  const points = [];
-  const sorted = [...appDb.workouts].sort((a,b) => a.date - b.date);
-  sorted.forEach(w => {
-    const ex = w.exercises.find(e => e.exerciseId === exId && statsLegacyRow(w, e));
-    if (!ex) return;
-    let best = 0;
-    ex.sets.forEach(s => {
-      if (planRunSetHasRecordedPerformance(s) && s.weight && s.reps) {
-        const v = calc1RM(+s.weight, +s.reps);
-        if (v > best) best = v;
-      }
-    });
-    if (best > 0) points.push({ date: w.date, value: best });
-  });
-  return points;
-}
-
-// PARTIAL-WORKOUT CORRECTION ROUND 4 (finding 1) -- this function is not
-// currently called anywhere in the app (confirmed by search); fixed anyway
-// for consistency with every other exercises[].sets[] consumer, at zero
-// behavioral risk since nothing depends on it today. `all` previously
-// pushed every stored set unconditionally, including a blank/untouched
-// canonical placeholder, which would have inflated totalSets and polluted
-// recentSets with ghost entries if this were ever wired up.
-function getExerciseStats(exId) {
-  const all = [];
-  appDb.workouts.forEach(w => {
-    const ex = w.exercises.find(e => e.exerciseId === exId && statsLegacyRow(w, e));
-    if (ex) ex.sets.forEach(s => { if (planRunSetHasRecordedPerformance(s)) all.push(s); });
-  });
-  appDb.importedSets.filter(s => s.exerciseId === exId).forEach(s => all.push(s));
-  if (!all.length) return null;
-  let bestW = 0, best1 = 0;
-  all.forEach(s => {
-    if (+s.weight > bestW) bestW = +s.weight;
-    if (s.weight && s.reps) { const v = calc1RM(+s.weight, +s.reps); if (v > best1) best1 = v; }
-  });
-  const recent = all.slice(-3).reverse().map(s =>
-    `${s.weight ? s.weight + appDb.unit + ' × ' : ''}${s.reps || s.time || '?'}${s.rpe ? ' @ RPE ' + s.rpe : ''}`
-  );
-  return { bestWeight: bestW || null, best1rm: best1 ? Math.round(best1) : null, totalSets: all.length, recentSets: recent };
-}
-
 // ==================== SET HISTORY (Exercise Profile) ====================
 // Read-only. Nothing below writes, saves, or changes any workout.
 //
@@ -566,8 +597,11 @@ function getExerciseStats(exId) {
 // Callers pass only sets that already passed planRunSetHasRecordedPerformance.
 // STAGE 4a: pass the set's workout `w` and a workout that recorded its unit
 // shows its own unit; without `w`, or with no unit recorded, as today.
-function formatPerformedSetLine(s, w) {
+// PR-E1RM-SPEC-R4 §3.4: pass the exercise id and a Weight + Reps set with no
+// weight shows "0 lbs × 8"; "BW × n" is only for bodyweight exercises.
+function formatPerformedSetLine(s, w, exId) {
   if (s.weight && +s.weight > 0) return `${s.weight}${w ? workoutUnitLabel(w) : appDb.unit} × ${s.reps||s.time||'—'}`;
+  if (s.reps && exId && statsLoadKind(exId) === 'weighted') return `0${w ? workoutUnitLabel(w) : appDb.unit} × ${s.reps}`;
   if (s.reps) return `BW × ${s.reps}`;
   if (s.time) return `${s.time}s`;
   return '—';

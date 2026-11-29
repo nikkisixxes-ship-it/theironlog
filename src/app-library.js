@@ -688,17 +688,18 @@ function renderProfilePage(ex) {
     ? new Date(lastUsed).toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' })
     : 'Never';
 
-  // Stats
-  const currentE1RM = getBest1RM(ex.id, null);
-  const pr1  = getBestNRM(ex.id, 1)  || getBestWeight(ex.id, null) || null;
-  const pr5  = getBestNRM(ex.id, 5)  || null;
-  const pr10 = getBestNRM(ex.id, 10) || null;
-  const e1rmHistory = getE1RMHistory(ex.id);
+  // Stats -- PR-E1RM-SPEC-R4 §4: one set of figures per exercise, from the
+  // shared statistics path (app-data.js). Bodyweight exercises: added load
+  // only, no estimate figures (§9). Time-based exercises: no load figures.
+  statsInvalidate();
+  const fig = statsFigures(ex.id);
+  const acctU = appUnitToRecorded(appDb.unit) || 'lb';
+  const isBWProf = fig.kind === 'bodyweight';
+  const loadTxt = ev => !ev ? '—' : isBWProf ? statsAddedText(ev) : statsLoadText(ev);
+  const heavyTxt = ev => !ev ? '—' : loadTxt(ev) + ' × ' + String(ev.s.reps).trim();
+  const e1rmTxt = fig.kind === 'weighted' && fig.e1 ? statsE1RMText(fig.e1Value, fig.e1.unit) : '—';
+  const e1rmHistory = fig.kind === 'weighted' ? statsE1RMSeries(ex.id, acctU) : [];
   const hasGraph = e1rmHistory.length >= 3;
-  // STAGE 4a: the figures above read older (no-unit) records only; say so when
-  // any set was recorded with a unit. Never shown for older data alone.
-  const uncomparedSets = statsUncomparedSetCount(ex.id);
-
   const badgesHtml = cats
     .filter(c => CATEGORY_ABBREV[c])
     .map(c => `<span class="prof-cat-badge">${CATEGORY_ABBREV[c]}</span>`)
@@ -736,26 +737,27 @@ function renderProfilePage(ex) {
 
     <div class="prof-divider"></div>
 
-    <!-- Performance -->
-    <div class="prof-section">
-      <div class="prof-e1rm-block">
-        <div class="prof-e1rm-label">Current E1RM</div>
-        <div class="prof-e1rm-value">${currentE1RM ? Math.round(currentE1RM) + ' ' + appDb.unit : '—'}</div>
+    <!-- Performance (PR-E1RM-SPEC-R4 §4) -->
+    <div class="prof-section" data-testid="prof-figures">
+      ${fig.kind === 'weighted' ? `<div class="prof-e1rm-block">
+        <div class="prof-e1rm-label">Best E1RM</div>
+        <div class="prof-e1rm-value" data-testid="prof-e1rm">${escapeHtml(e1rmTxt)}</div>
       </div>
+      <div class="rec-key" data-testid="prof-e1rm-note">E1RM is an estimate from one set (${escapeHtml({ epley: 'Epley', brzycki: 'Brzycki', wathan: 'Wathan' }[statsFormula()])} formula).</div>` : ''}
 
       <div class="prof-prs">
         <div class="prof-pr-label">PR's</div>
         <div class="prof-pr-table">
-          <div class="prof-pr-row"><span class="prof-pr-key">1RM</span><span class="prof-pr-val">${pr1 ? pr1 + ' ' + appDb.unit : '—'}</span></div>
-          <div class="prof-pr-row"><span class="prof-pr-key">5RM</span><span class="prof-pr-val">${pr5 ? pr5 + ' ' + appDb.unit : '—'}</span></div>
-          <div class="prof-pr-row"><span class="prof-pr-key">10RM</span><span class="prof-pr-val">${pr10 ? pr10 + ' ' + appDb.unit : '—'}</span></div>
+          <div class="prof-pr-row"><span class="prof-pr-key">Heaviest</span><span class="prof-pr-val" data-testid="prof-heaviest">${escapeHtml(heavyTxt(fig.heaviest))}</span></div>
+          <div class="prof-pr-row"><span class="prof-pr-key">1RM</span><span class="prof-pr-val" data-testid="prof-1rm">${escapeHtml(loadTxt(fig.one))}</span></div>
+          <div class="prof-pr-row"><span class="prof-pr-key">5RM</span><span class="prof-pr-val" data-testid="prof-5rm">${escapeHtml(loadTxt(fig.rm5))}</span></div>
+          <div class="prof-pr-row"><span class="prof-pr-key">10RM</span><span class="prof-pr-val" data-testid="prof-10rm">${escapeHtml(loadTxt(fig.rm10))}</span></div>
         </div>
+        ${fig.kind ? '<div class="rec-key" data-testid="prof-1rm-note">1RM is your heaviest completed single (1 rep).</div>' : ''}
       </div>
-      ${uncomparedSets ? `<div class="prof-empty-state" data-testid="prof-uncompared-note" style="text-align:left;margin-top:8px">These figures and the chart use older records (unit not recorded), compared as written. ${uncomparedSets} set${uncomparedSets === 1 ? '' : 's'} recorded with a unit ${uncomparedSets === 1 ? 'is' : 'are'} not included: this version doesn’t compare them. They’re listed under Set History with their own unit.</div>` : ''}
-
       ${hasGraph ? `
       <div class="prof-graph-section">
-        <div class="prof-section-label">Progress</div>
+        <div class="prof-section-label">Progress (Best E1RM per workout)</div>
         <div class="prof-graph-wrap">
           <canvas id="e1rm-chart" height="160"></canvas>
         </div>
@@ -819,8 +821,19 @@ function buildProfileSetHistoryHtml(exId) {
   const visible = groups.slice(0, profileSetHistoryShown);
   const groupsHtml = visible.map(g => {
     const d = new Date(g.date).toLocaleDateString('en-US', { weekday:'short', month:'short', day:'numeric', year:'numeric' });
+    // PR-E1RM-SPEC-R4 §5.4/§7.8: each set as logged (its own unit, with the
+    // account-unit equivalent when that differs) and its derived badges.
+    const gw = appDb.workouts.find(x => x.id === g.workoutId);
+    const wb = gw ? statsBadgesForWorkout(gw, false) : new Map();
+    const acctU = appUnitToRecorded(appDb.unit) || 'lb', gu = gw ? statsWorkoutUnit(gw) : null;
+    const conv = s => { if (!gw || !gu || gu === acctU || !(s.weight && +s.weight > 0)) return ''; const q = statsRead(s.weight); return q ? ' (' + statsGramsText(IronStatsExact.toGrams(q, gu), acctU, 2) + ' ' + recordedUnitToApp(acctU) + ')' : ''; };
+    const tags = s => { const b = wb.get(s); if (!b) return ''; const t = [];
+      if (b.pr) t.push('<span class="prof-sethist-badge prof-sethist-badge-pr" data-testid="sethist-badge-pr">PR</span>');
+      if (b.e1) t.push(`<span class="prof-sethist-badge prof-sethist-badge-e1rm" data-testid="sethist-badge-e1rm">E1RM ${IronStatsExact.fixed(IronStatsExact.gramsTo(b.ev.e, b.ev.unit), 1)}</span>`);
+      if (b.one) t.push('<span class="prof-sethist-badge prof-sethist-badge-pr" data-testid="sethist-badge-1rm">1RM</span>');
+      return t.length ? ' ' + t.join(' ') : ''; };
     const setsHtml = g.sets.map((s, i) => `
-        <div class="prof-sethist-set"><span class="prof-sethist-num">${i + 1}</span><span class="prof-sethist-val">${escapeHtml(formatPerformedSetLine(s, appDb.workouts.find(x => x.id === g.workoutId)) + formatSetRpeSuffix(s))}</span></div>`).join('');
+        <div class="prof-sethist-set"><span class="prof-sethist-num">${i + 1}</span><span class="prof-sethist-val">${escapeHtml(formatPerformedSetLine(s, gw, exId) + conv(s) + formatSetRpeSuffix(s))}${tags(s)}</span></div>`).join('');
     return `
       <div class="prof-sethist-group" data-testid="prof-set-history-group" data-workout-id="${escapeHtml(String(g.workoutId))}">
         <div class="prof-sethist-head"><span class="prof-sethist-name">${escapeHtml(String(g.name || 'Workout'))}</span><span class="prof-sethist-date">${d}</span></div>

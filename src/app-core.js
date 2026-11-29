@@ -728,6 +728,7 @@ function getActivePrograms() {
 }
 
 function renderHome() {
+  statsInvalidate();   // badges are derived from the current history
   renderHomeCarousel();
   // SLICE 1 ADDITION -- canonical Program Runs. Since the carousel
   // integration this starts (or refreshes) the canonical Run list; its
@@ -1066,6 +1067,10 @@ function finalizeStartActiveWorkout(activeId, mi, si) {
     sets: (ex.sets && ex.sets.length ? ex.sets : [{}]).map(s => planSetToLoggerSet(s, ex.exerciseId, active, ex.progression)),
     perfVideos: []
   }));
+  // Record the unit and the row/set ids; values saved in another unit never
+  // fill this workout as numbers (a value with no unit is pounds, C1).
+  recordBeginWorkout(currentWorkout);
+  recordCheckActiveFills(active);
 
   document.getElementById('workout-exercises').innerHTML = '';
   const nameDisplay = document.getElementById('log-session-name-display');
@@ -1089,15 +1094,132 @@ function getActiveTrainingMax(active, exerciseId) {
 // No unit recorded on the workout: yes, as today. Otherwise only the same unit;
 // if not, the lifter is told once and the sets are left alone.
 function loggerAcceptsProgramValue(stored, label) {
-  if (!currentWorkout || workoutUnitState(currentWorkout) === 'none') return true;
+  if (!currentWorkout) return true;
   if (workoutAcceptsValueUnit(currentWorkout, stored && stored.unit)) return true;
-  showToast(`Saved. This workout was recorded in ${workoutUnitLabel(currentWorkout)}, so its weights weren’t refilled from the ${label}. Enter them by hand.`, 'error');
+  showToast(`Saved. This workout is in ${workoutUnitLabel(currentWorkout)}, so its weights weren’t refilled from the ${label} (saved in ${recordedUnitToApp(statsValueUnit(stored && stored.unit))}). Converting between units comes in a later update; enter them by hand.`, 'error');
   return false;
 }
-function setActiveTrainingMax(active, exerciseId, value) {
+// The unit of a value typed in the logger: the open workout's unit (recorded,
+// or pounds for a workout from before units were recorded); with no workout
+// open, the account unit.
+function loggerEntryUnit() { return (typeof currentWorkout !== 'undefined' && currentWorkout && workoutUnitState(currentWorkout) !== 'invalid') ? workoutUnitLabel(currentWorkout) : appDb.unit; }
+// PR-E1RM-SPEC-R4 §11.1: the Best E1RM for a destination in `destUnit`. One
+// tap fills it only when the record it comes from is in that unit; otherwise
+// it is shown for information. Bodyweight exercises: none (§9).
+// Returns { value (whole number, or null), line (HTML) } -- line '' when there is no E1RM.
+function loggerE1RMOffer(exId, destUnit) {
+  const sg = statsE1RMSuggestion(exId, destUnit);
+  if (!sg) return { value: null, line: '' };
+  if (sg.offer) return { value: sg.value, line: `<div class="tm-display" data-testid="e1rm-line">Best E1RM: ${escapeHtml(sg.text)}</div>` };
+  return { value: null, line: `<div class="tm-display" style="color:var(--text3)" data-testid="e1rm-not-offered">Best E1RM: ${escapeHtml(sg.text)}. It isn’t filled in: it comes from a record in ${escapeHtml(recordedUnitToApp(sg.unit))} and this is in ${escapeHtml(recordedUnitToApp(appUnitToRecorded(destUnit) || 'lb'))}.</div>` };
+}
+// ==================== STAGE 4b r2: EDITING AN EXISTING TM / 1RM / WORKING LOAD ====================
+// The three logger edit dialogs (Set / Edit Training Max, 1RM, Working Load).
+// - An existing value is shown and edited IN ITS OWN SAVED UNIT (never under
+//   the workout's unit). Opening and saving it unchanged writes nothing.
+// - When that unit differs from the workout's, the dialog says so: the value
+//   won't fill this workout (converting comes in a later update). The lifter can
+//   choose "Enter a new value in <workout unit>", which empties the box: the
+//   number must be typed in the unit shown. Nothing is converted.
+// - A value saved without a unit is in pounds (C1): shown as lbs, no question,
+//   and nothing is written unless it is changed and saved.
+// - No value yet: entered in the workout's unit (as revision 1).
+// - Bound to the account and workout that opened it; Cancel changes nothing.
+const ACTIVE_REF_EDIT = {
+  tm:  { store: 'trainingMaxes', modal: 'modal-active-tm-edit',  pre: 'active-tm-edit',  label: 'Training Max', refill: 'updateCurrentWorkoutForTM' },
+  orm: { store: 'oneRepMaxes',   modal: 'modal-active-1rm-edit', pre: 'active-1rm-edit', label: '1RM',          refill: 'updateCurrentWorkoutFor1RM' },
+  wl:  { store: 'workingLoads',  modal: 'modal-active-wl-edit',  pre: 'active-wl-edit',  label: 'Working Load', refill: 'updateCurrentWorkoutForWorkingLoad' }
+};
+let activeRefEditState = null;
+function activeRefRefill(kind, exId, active) { if (kind === 'tm') updateCurrentWorkoutForTM(exId, active); else if (kind === 'orm') updateCurrentWorkoutFor1RM(exId, active); else updateCurrentWorkoutForWorkingLoad(exId, active); }
+const activeRefUnitSame = (a, b) => !!a && !!b && appUnitToRecorded(a) === appUnitToRecorded(b);
+function activeRefEditCtx() { return currentWorkout ? { owner: (typeof auth !== 'undefined' && auth.currentUser) ? auth.currentUser.uid : null, workoutId: currentWorkout.id } : null; }
+function activeRefEditCtxOk(c) { return !!c && !!currentWorkout && currentWorkout.id === c.workoutId && ((typeof auth !== 'undefined' && auth.currentUser) ? auth.currentUser.uid : null) === c.owner; }
+async function activeRefEditOpen(kind, idx) {
+  const K = ACTIVE_REF_EDIT[kind];
+  if (!currentWorkout?.activeProgramId) return;
+  const ex = currentWorkout.exercises[idx]; if (!ex) return;
+  const activeId = currentWorkout.activeProgramId, exId = ex.exerciseId;
+  const exData = getExercise(exId), name = exData ? exData.name : exId;
+  const ctx = activeRefEditCtx();
+  const active = appDb.programs.find(p => p.id === activeId);
+  const entry = active && active[K.store] ? active[K.store][exId] : null;
+  const has = !!entry && entry.value != null && entry.value !== '' && !isNaN(parseFloat(entry.value));
+  // Its own unit; a value saved without a unit is in pounds (C1).
+  const origUnit = has ? recordedUnitToApp(statsValueUnit(entry.unit)) : null;
+  activeRefEditState = { kind, ctx, activeId, exId, idx, origValue: has ? parseFloat(entry.value) : null, origUnit, origEntry: has ? JSON.stringify(entry) : null, unit: origUnit || loggerEntryUnit() };
+  document.getElementById(K.pre + '-title').textContent = name + ' ' + K.label;
+  document.getElementById(K.pre + '-input').value = has ? parseFloat(entry.value) : '';
+  if (kind === 'orm') active1RMEditSource = 'manual';
+  activeRefEditRender(kind);
+  openModal(K.modal);
+}
+// Unit label, the "saved in another unit" note, the switch and (1RM) the E1RM suggestion.
+function activeRefEditRender(kind) {
+  const K = ACTIVE_REF_EDIT[kind], st = activeRefEditState; if (!st || st.kind !== kind) return;
+  const wu = loggerEntryUnit(), differs = !activeRefUnitSame(st.unit, wu);
+  document.getElementById(K.pre + '-unit').textContent = st.unit;
+  let note = document.getElementById(K.pre + '-note');
+  if (!note) { note = document.createElement('div'); note.id = K.pre + '-note'; note.dataset.testid = K.pre + '-note'; note.style.cssText = 'font-size:13px;color:var(--text3);margin:-4px 0 12px'; document.getElementById(K.pre + '-input').closest('.form-group').after(note); }
+  const replacing = st.origValue != null && !activeRefUnitSame(st.unit, st.origUnit);
+  note.innerHTML = differs
+    ? `This ${escapeHtml(K.label)} is saved in <b>${escapeHtml(st.unit)}</b>. This workout is in <b>${escapeHtml(wu)}</b>, so it won’t fill these sets. Converting between units comes in a later update.` +
+      ` <button class="tm-use-e1rm" data-testid="${K.pre}-switch" onclick="activeRefEditSwitch('${kind}')">Enter a new value in ${escapeHtml(wu)}</button>`
+    : replacing ? `Enter the new value in <b>${escapeHtml(st.unit)}</b>. It replaces the saved ${escapeHtml(String(st.origValue))} ${escapeHtml(st.origUnit)} when you tap Save.` : '';
+  note.style.display = note.innerHTML ? '' : 'none';
+  if (kind === 'orm') {
+    // Best E1RM, in the unit of the value being entered here only (§11.1). Bodyweight exercises: not shown (§9).
+    const sg = currentWorkout ? statsE1RMSuggestion(st.exId, st.unit) : null;
+    active1RMEditCurrentE1RM = sg && sg.offer ? sg.value : null;
+    const line = document.getElementById('active-1rm-edit-e1rm-line');
+    line.textContent = !sg ? (statsLoadKind(st.exId) === 'weighted' ? 'No estimated 1RM available' : '') : sg.offer ? `Best E1RM: ${sg.text}` : `Best E1RM: ${sg.text}. It isn’t filled in: it comes from a record in ${recordedUnitToApp(sg.unit)} and this value is in ${st.unit}.`;
+    line.style.display = line.textContent ? '' : 'none';
+    const useBtn = document.getElementById('active-1rm-edit-use-e1rm-btn'); if (useBtn) useBtn.style.display = active1RMEditCurrentE1RM != null ? '' : 'none';
+  }
+}
+// Switch to entering a NEW value in the workout's unit: the box empties (never relabels the number).
+function activeRefEditSwitch(kind) {
+  const K = ACTIVE_REF_EDIT[kind], st = activeRefEditState; if (!st || st.kind !== kind) return;
+  st.unit = loggerEntryUnit();
+  document.getElementById(K.pre + '-input').value = '';
+  if (kind === 'orm') active1RMEditSource = 'manual';
+  activeRefEditRender(kind);
+  document.getElementById(K.pre + '-input').focus();
+}
+function activeRefEditSave(kind) {
+  const K = ACTIVE_REF_EDIT[kind], st = activeRefEditState;
+  if (!st || st.kind !== kind || !activeRefEditCtxOk(st.ctx) || currentWorkout.activeProgramId !== st.activeId) {
+    activeRefEditState = null; closeModal(K.modal); if (st) showToast('This workout changed, so nothing was saved.', 'error'); return;
+  }
+  const val = parseFloat(document.getElementById(K.pre + '-input').value);
+  if (isNaN(val) || val <= 0) { showToast(`Enter a valid ${K.label}`, 'error'); return; }
+  const active = appDb.programs.find(p => p.id === st.activeId);
+  if (!active) { activeRefEditState = null; closeModal(K.modal); return; }
+  const now = active[K.store] ? active[K.store][st.exId] : null;
+  if ((now ? JSON.stringify(now) : null) !== st.origEntry && !(st.origEntry === null && !now)) {
+    showToast(`The ${K.label} changed while this was open. Nothing was saved; open it again to see the current value.`, 'error');
+    activeRefEditState = null; closeModal(K.modal); return;
+  }
+  // Unchanged (same number, same unit): nothing to write.
+  if (st.origValue != null && val === st.origValue && activeRefUnitSame(st.unit, st.origUnit)) { activeRefEditState = null; closeModal(K.modal); showToast(`${K.label} unchanged`, ''); return; }
+  if (kind === 'tm') setActiveTrainingMax(active, st.exId, val, st.unit);
+  else if (kind === 'orm') setActiveOneRepMax(active, st.exId, val, active1RMEditSource, st.unit);
+  else setActiveWorkingLoad(active, st.exId, val, 'manual', st.unit);
+  activeRefEditState = null;
+  closeModal(K.modal);
+  activeRefRefill(kind, st.exId, active);   // fills only in the workout's own unit (explains otherwise)
+  renderWorkoutExercises();
+  showToast(`${K.label} updated (${val} ${st.unit})`, 'success');
+}
+// A stored reference as a logger badge: its unit is shown whenever it isn't the workout's.
+function loggerRefBadgeValue(entry, value) {
+  if (!currentWorkout || !entry) return String(value);
+  return workoutAcceptsValueUnit(currentWorkout, entry.unit) ? String(value) : value + ' ' + recordedUnitToApp(statsValueUnit(entry.unit));
+}
+function setActiveTrainingMax(active, exerciseId, value, unit) {
   if (!active) return;
   if (!active.trainingMaxes) active.trainingMaxes = {};
-  active.trainingMaxes[exerciseId] = { value, unit: appDb.unit, updatedAt: Date.now() };
+  active.trainingMaxes[exerciseId] = { value, unit: unit || appDb.unit, updatedAt: Date.now() };
   active.updatedAt = Date.now();
   fsSaveProgram(active);
 }
@@ -1154,7 +1276,7 @@ function showActiveTMPrompt(activeId, missingExercises, continueCallback) {
     <div class="tm-ex-block" id="atm-block-${m.exerciseId}">
       <div class="tm-ex-name">${m.exData ? escapeHtml(m.exData.name) : m.exerciseId}</div>
       <div class="tm-input-row">
-        <input type="number" id="atm-input-${m.exerciseId}" placeholder="Training Max (${appDb.unit})" step="2.5">
+        <input type="number" id="atm-input-${m.exerciseId}" placeholder="Training Max (${loggerEntryUnit()})" step="2.5">
       </div>
     </div>
   `).join('');
@@ -1169,7 +1291,7 @@ function activeTMPromptSaveContinue() {
       const val = parseFloat(input.value);
       if (!isNaN(val) && val > 0) {
         const exerciseId = input.id.replace('atm-input-', '');
-        setActiveTrainingMax(active, exerciseId, val);
+        setActiveTrainingMax(active, exerciseId, val, loggerEntryUnit());   // in the unit the prompt shows
       }
     });
   }
@@ -1184,31 +1306,9 @@ function activeTMPromptSkip() {
   if (cb) cb();
 }
 
-function openActiveTMEditModal(idx) {
-  if (!currentWorkout?.activeProgramId) return;
-  activeTMEditExIdx = idx;
-  const ex = currentWorkout.exercises[idx];
-  const exData = getExercise(ex.exerciseId);
-  const active = appDb.programs.find(p => p.id === currentWorkout.activeProgramId);
-  const current = active ? getActiveTrainingMax(active, ex.exerciseId) : null;
-  document.getElementById('active-tm-edit-title').textContent = (exData ? exData.name : ex.exerciseId) + ' Training Max';
-  document.getElementById('active-tm-edit-input').value = current != null ? current : '';
-  document.getElementById('active-tm-edit-unit').textContent = appDb.unit;
-  openModal('modal-active-tm-edit');
-}
+function openActiveTMEditModal(idx) { return activeRefEditOpen('tm', idx); }
 
-function saveActiveTMEdit() {
-  if (activeTMEditExIdx === null || !currentWorkout?.activeProgramId) { closeModal('modal-active-tm-edit'); return; }
-  const val = parseFloat(document.getElementById('active-tm-edit-input').value);
-  if (isNaN(val) || val <= 0) { showToast('Enter a valid Training Max', 'error'); return; }
-  const active = appDb.programs.find(p => p.id === currentWorkout.activeProgramId);
-  if (!active) { closeModal('modal-active-tm-edit'); return; }
-  const exId = currentWorkout.exercises[activeTMEditExIdx].exerciseId;
-  setActiveTrainingMax(active, exId, val);
-  updateCurrentWorkoutForTM(exId, active);
-  closeModal('modal-active-tm-edit');
-  showToast('Training Max updated', 'success');
-}
+function saveActiveTMEdit() { return activeRefEditSave('tm'); }
 
 // Re-resolves %TM weights for the given exercise in the CURRENT workout only —
 // and only for sets that are still auto-filled (i.e. the user hasn't typed a
@@ -1247,10 +1347,10 @@ function getActiveOneRepMax(active, exerciseId) {
   return !isNaN(val) ? val : null;
 }
 
-function setActiveOneRepMax(active, exerciseId, value, source) {
+function setActiveOneRepMax(active, exerciseId, value, source, unit) {
   if (!active) return;
   if (!active.oneRepMaxes) active.oneRepMaxes = {};
-  active.oneRepMaxes[exerciseId] = { value, unit: appDb.unit, source: source || 'manual', updatedAt: Date.now() };
+  active.oneRepMaxes[exerciseId] = { value, unit: unit || appDb.unit, source: source || 'manual', updatedAt: Date.now() };
   active.updatedAt = Date.now();
   fsSaveProgram(active);
 }
@@ -1296,17 +1396,15 @@ function showActive1RMPrompt(activeId, missingExercises, continueCallback) {
   active1RMPromptSourceTags = {};
   document.getElementById('modal-active-1rm-prompt').dataset.activeId = activeId;
   document.getElementById('active-1rm-prompt-body').innerHTML = missingExercises.map(m => {
-    const e1rm = getBest1RM(m.exerciseId, null);
-    const e1rmLine = e1rm > 0
-      ? `<div class="tm-display">Current E1RM: ${Math.round(e1rm)} ${appDb.unit}</div>`
-      : `<div class="tm-display" style="color:var(--text3)">No estimated 1RM available</div>`;
-    const useBtn = e1rm > 0 ? `<button class="tm-use-e1rm" onclick="useE1RMForPrompt('${m.exerciseId}',${Math.round(e1rm)})">Use E1RM</button>` : '';
+    const off = loggerE1RMOffer(m.exerciseId, loggerEntryUnit());
+    const e1rmLine = off.line || (statsLoadKind(m.exerciseId) === 'weighted' ? `<div class="tm-display" style="color:var(--text3)">No estimated 1RM available</div>` : '');
+    const useBtn = off.value != null ? `<button class="tm-use-e1rm" onclick="useE1RMForPrompt('${m.exerciseId}',${off.value})">Use E1RM</button>` : '';
     return `
     <div class="tm-ex-block" id="orm-block-${m.exerciseId}">
       <div class="tm-ex-name">${m.exData ? escapeHtml(m.exData.name) : m.exerciseId}</div>
       ${e1rmLine}
       <div class="tm-input-row">
-        <input type="number" id="orm-input-${m.exerciseId}" placeholder="1RM Value (${appDb.unit})" step="2.5" oninput="delete active1RMPromptSourceTags['${m.exerciseId}']">
+        <input type="number" id="orm-input-${m.exerciseId}" placeholder="1RM Value (${loggerEntryUnit()})" step="2.5" oninput="delete active1RMPromptSourceTags['${m.exerciseId}']">
         ${useBtn}
       </div>
     </div>`;
@@ -1329,7 +1427,7 @@ function active1RMPromptSaveContinue() {
       if (!isNaN(val) && val > 0) {
         const exerciseId = input.id.replace('orm-input-', '');
         const source = active1RMPromptSourceTags[exerciseId] === 'e1rm' ? 'e1rm' : 'manual';
-        setActiveOneRepMax(active, exerciseId, val, source);
+        setActiveOneRepMax(active, exerciseId, val, source, loggerEntryUnit());   // in the unit the prompt shows
       }
     });
   }
@@ -1344,24 +1442,7 @@ function active1RMPromptSkip() {
   if (cb) cb();
 }
 
-function openActive1RMEditModal(idx) {
-  if (!currentWorkout?.activeProgramId) return;
-  active1RMEditExIdx = idx;
-  active1RMEditSource = 'manual';
-  const ex = currentWorkout.exercises[idx];
-  const exData = getExercise(ex.exerciseId);
-  const active = appDb.programs.find(p => p.id === currentWorkout.activeProgramId);
-  const current = active ? getActiveOneRepMax(active, ex.exerciseId) : null;
-  const e1rm = getBest1RM(ex.exerciseId, null);
-  active1RMEditCurrentE1RM = e1rm > 0 ? e1rm : null;
-  document.getElementById('active-1rm-edit-title').textContent = (exData ? exData.name : ex.exerciseId) + ' 1RM';
-  document.getElementById('active-1rm-edit-input').value = current != null ? current : '';
-  document.getElementById('active-1rm-edit-unit').textContent = appDb.unit;
-  document.getElementById('active-1rm-edit-e1rm-line').textContent = e1rm > 0 ? `Current E1RM: ${Math.round(e1rm)} ${appDb.unit}` : 'No estimated 1RM available';
-  const useBtn = document.getElementById('active-1rm-edit-use-e1rm-btn');
-  if (useBtn) useBtn.style.display = e1rm > 0 ? '' : 'none';
-  openModal('modal-active-1rm-edit');
-}
+function openActive1RMEditModal(idx) { return activeRefEditOpen('orm', idx); }
 
 function use1RMEditE1RM() {
   if (active1RMEditCurrentE1RM == null) return;
@@ -1369,18 +1450,7 @@ function use1RMEditE1RM() {
   active1RMEditSource = 'e1rm';
 }
 
-function saveActive1RMEdit() {
-  if (active1RMEditExIdx === null || !currentWorkout?.activeProgramId) { closeModal('modal-active-1rm-edit'); return; }
-  const val = parseFloat(document.getElementById('active-1rm-edit-input').value);
-  if (isNaN(val) || val <= 0) { showToast('Enter a valid 1RM value', 'error'); return; }
-  const active = appDb.programs.find(p => p.id === currentWorkout.activeProgramId);
-  if (!active) { closeModal('modal-active-1rm-edit'); return; }
-  const exId = currentWorkout.exercises[active1RMEditExIdx].exerciseId;
-  setActiveOneRepMax(active, exId, val, active1RMEditSource);
-  updateCurrentWorkoutFor1RM(exId, active);
-  closeModal('modal-active-1rm-edit');
-  showToast('1RM updated', 'success');
-}
+function saveActive1RMEdit() { return activeRefEditSave('orm'); }
 
 // Re-resolves %1RM weights for the given exercise in the CURRENT workout only —
 // and only for sets that are still auto-filled (manual edits already clear
@@ -1421,10 +1491,10 @@ function getActiveWorkingLoad(active, exerciseId) {
   return !isNaN(val) ? val : null;
 }
 
-function setActiveWorkingLoad(active, exerciseId, value, source) {
+function setActiveWorkingLoad(active, exerciseId, value, source, unit) {
   if (!active) return;
   if (!active.workingLoads) active.workingLoads = {};
-  active.workingLoads[exerciseId] = { value, unit: appDb.unit, source: source || 'manual', updatedAt: Date.now() };
+  active.workingLoads[exerciseId] = { value, unit: unit || appDb.unit, source: source || 'manual', updatedAt: Date.now() };
   active.updatedAt = Date.now();
   fsSaveProgram(active);
 }
@@ -1477,32 +1547,47 @@ function hasWorkingLoadTarget(exIdx) {
 // Priority 2: the most recent completed weighted set for this exercise, any workout.
 // Returns null if no usable evidence exists — never invents a suggestion.
 function getWorkingLoadSuggestion(exerciseId, prog) {
+  // PR-E1RM-SPEC-R4 §11.1: the latest qualifying load from the saved history,
+  // whatever unit it was recorded in. The caller fills it only when it is in
+  // the destination's unit (`unit`; no unit recorded = pounds, C1).
   const workoutsWithEx = appDb.workouts
-    .filter(w => w.exercises.some(e => e.exerciseId === exerciseId))
-    .sort((a, b) => b.date - a.date);
+    .filter(w => w && Array.isArray(w.exercises) && w.exercises.some(e => e.exerciseId === exerciseId) && statsWorkoutUnit(w))
+    .map(w => ({ w, key: statsWorkoutKey(w), rowIdx: 0, setIdx: 0 }))
+    .sort((a, b) => statsKeyCmp(b, a))
+    .map(x => x.w);
   if (!workoutsWithEx.length) return null;
 
-  function usable(s) {
-    if (!s || !s.completed) return null;
-    const w = parseFloat(s.weight);
-    if (isNaN(w) || w <= 0) return null;
-    return { weight: w, reps: s.reps || null, time: s.time || null };
+  // The shared load-evidence rule (§3.2): a performed set of a Weight + Reps or
+  // Bodyweight + Reps exercise whose weight AND reps pass the existing check, in a
+  // workout whose unit is known. A weight alone never qualifies. Weight + Time
+  // exercises have no load evidence: their suggestion (as before) needs a weight
+  // and a time that both pass the same check. The weight as stored.
+  const kind = statsLoadKind(exerciseId), tracking = (getExercise(exerciseId) || {}).tracking;
+  function usable(s, w, row) {
+    if (!s || !row) return null;
+    if (kind) {
+      const ev = statsSetEvidence(w, row, 0, s, 0, kind, statsFormula());
+      return ev ? { weight: String(s.weight).trim(), reps: s.reps, time: s.time || null, unit: ev.unit } : null;
+    }
+    if (tracking !== 'weight_time' || !planRunSetHasRecordedPerformance(s) || !statsWorkoutUnit(w) || statsRead(s.weight) === null || statsRead(s.time) === null) return null;
+    return { weight: String(s.weight).trim(), reps: null, time: s.time, unit: statsWorkoutUnit(w) };
   }
 
   if (prog && prog.evaluationType === 'gateway') {
     const mostRecent = workoutsWithEx[0];
     const loggedEx = mostRecent.exercises.find(e => e.exerciseId === exerciseId);
     const gatewayIdx = prog.gatewaySetIndex || 0;
-    const found = usable(loggedEx && loggedEx.sets ? loggedEx.sets[gatewayIdx] : null);
+    const found = usable(loggedEx && loggedEx.sets ? loggedEx.sets[gatewayIdx] : null, mostRecent, loggedEx);   // falls back below when it doesn't qualify
     if (found) return { ...found, date: mostRecent.date, workoutId: mostRecent.id };
   }
 
   for (const w of workoutsWithEx) {
-    const ex = w.exercises.find(e => e.exerciseId === exerciseId);
-    if (!ex || !ex.sets) continue;
-    for (const s of ex.sets) {
-      const found = usable(s);
-      if (found) return { ...found, date: w.date, workoutId: w.id };
+    for (const ex of w.exercises) {
+      if (!ex || ex.exerciseId !== exerciseId || !ex.sets) continue;
+      for (const s of ex.sets) {
+        const found = usable(s, w, ex);
+        if (found) return { ...found, date: w.date, workoutId: w.id };
+      }
     }
   }
   return null;
@@ -1511,7 +1596,7 @@ function getWorkingLoadSuggestion(exerciseId, prog) {
 function showActiveWorkingLoadPrompt(activeId, missingExercises, continueCallback) {
   activeWLPromptContinue = continueCallback;
   activeWLPromptSourceTags = {};
-  const unit = appDb.unit;
+  const unit = loggerEntryUnit();
   document.getElementById('modal-active-wl-prompt').dataset.activeId = activeId;
   document.getElementById('active-wl-prompt-body').innerHTML = missingExercises.map(m => {
     const suggestion = getWorkingLoadSuggestion(m.exerciseId, m.prog);
@@ -1520,9 +1605,13 @@ function showActiveWorkingLoadPrompt(activeId, missingExercises, continueCallbac
     if (suggestion) {
       const dateStr = new Date(suggestion.date).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
       const repsOrTime = suggestion.reps ? `${suggestion.reps} reps` : (suggestion.time ? `${suggestion.time}s` : '');
-      evidenceHtml = `<div class="tm-display">Last completed: ${suggestion.weight} ${unit}${repsOrTime ? ' × ' + repsOrTime : ''}, ${dateStr}</div>`;
-      suggestionHtml = `<div class="tm-display" style="margin-top:3px">Suggested Working Load: ${suggestion.weight} ${unit}</div>`;
-      prefill = suggestion.weight;
+      const sUnit = recordedUnitToApp(suggestion.unit), same = appUnitToRecorded(unit) === suggestion.unit;
+      evidenceHtml = `<div class="tm-display">Last completed: ${escapeHtml(suggestion.weight)} ${sUnit}${repsOrTime ? ' × ' + escapeHtml(String(repsOrTime)) : ''}, ${dateStr}</div>`;
+      // §11.1: filled only in the same unit; otherwise shown for information.
+      suggestionHtml = same ? `<div class="tm-display" style="margin-top:3px">Suggested Working Load: ${escapeHtml(suggestion.weight)} ${unit}</div>`
+        : `<div class="tm-display" style="margin-top:3px;color:var(--text3)" data-testid="wl-not-offered">Not filled in: it was recorded in ${sUnit} and this is in ${unit}.</div>`;
+      prefill = same ? escapeHtml(suggestion.weight) : '';
+      if (!same) activeWLPromptSourceTags[m.exerciseId] = 'manual';
     } else {
       evidenceHtml = `<div class="tm-display" style="color:var(--text3)">No completed working-load history available.</div>`;
       suggestionHtml = '';
@@ -1550,7 +1639,7 @@ function activeWLPromptSaveContinue() {
       if (!isNaN(val) && val > 0) {
         const exerciseId = input.id.replace('awl-input-', '');
         const source = activeWLPromptSourceTags[exerciseId] === 'history' ? 'history' : 'manual';
-        setActiveWorkingLoad(active, exerciseId, val, source);
+        setActiveWorkingLoad(active, exerciseId, val, source, loggerEntryUnit());   // in the unit the prompt shows
       }
     });
   }
@@ -1565,31 +1654,9 @@ function activeWLPromptSkip() {
   if (cb) cb();
 }
 
-function openActiveWorkingLoadEditModal(idx) {
-  if (!currentWorkout?.activeProgramId) return;
-  activeWLEditExIdx = idx;
-  const ex = currentWorkout.exercises[idx];
-  const exData = getExercise(ex.exerciseId);
-  const active = appDb.programs.find(p => p.id === currentWorkout.activeProgramId);
-  const current = active ? getActiveWorkingLoad(active, ex.exerciseId) : null;
-  document.getElementById('active-wl-edit-title').textContent = (exData ? exData.name : ex.exerciseId) + ' Working Load';
-  document.getElementById('active-wl-edit-input').value = current != null ? current : '';
-  document.getElementById('active-wl-edit-unit').textContent = appDb.unit;
-  openModal('modal-active-wl-edit');
-}
+function openActiveWorkingLoadEditModal(idx) { return activeRefEditOpen('wl', idx); }
 
-function saveActiveWorkingLoadEdit() {
-  if (activeWLEditExIdx === null || !currentWorkout?.activeProgramId) { closeModal('modal-active-wl-edit'); return; }
-  const val = parseFloat(document.getElementById('active-wl-edit-input').value);
-  if (isNaN(val) || val <= 0) { showToast('Enter a valid Working Load', 'error'); return; }
-  const active = appDb.programs.find(p => p.id === currentWorkout.activeProgramId);
-  if (!active) { closeModal('modal-active-wl-edit'); return; }
-  const exId = currentWorkout.exercises[activeWLEditExIdx].exerciseId;
-  setActiveWorkingLoad(active, exId, val, 'manual');
-  updateCurrentWorkoutForWorkingLoad(exId, active);
-  closeModal('modal-active-wl-edit');
-  showToast('Working Load updated', 'success');
-}
+function saveActiveWorkingLoadEdit() { return activeRefEditSave('wl'); }
 
 // Re-resolves Working-Load weights for the given exercise in the CURRENT workout
 // only — and only for sets that are still auto-filled and NOT completed (manual
@@ -1618,8 +1685,10 @@ function updateCurrentWorkoutForWorkingLoad(exerciseId, active) {
 
 // Only ever mutates active.workingLoads — never active.microcycles, never the
 // sourceSnapshot, never the Plan template, never a completed workout.
-function applyWorkingLoadSuggestion(active, exerciseId, newValue) {
-  setActiveWorkingLoad(active, exerciseId, newValue, 'progression');
+function applyWorkingLoadSuggestion(active, exerciseId, newValue, unit) {
+  // In the unit of the value it replaces (no unit = pounds, C1); never relabels a number.
+  const prevWL = active && active.workingLoads ? active.workingLoads[exerciseId] : null;
+  setActiveWorkingLoad(active, exerciseId, newValue, 'progression', unit || (prevWL ? recordedUnitToApp(statsValueUnit(prevWL.unit)) : undefined));
 }
 
 // Whether any future unfinished session still has an eligible blank fixed-load
@@ -1640,16 +1709,31 @@ function renderHistoryStats() {
   // as a performed set. Now counts only sets carrying genuine recorded
   // performance (shared predicate, plan-run-model.js).
   const totalSets = appDb.workouts.reduce((a,w) => a + w.exercises.reduce((b,e) => b + e.sets.filter(planRunSetHasRecordedPerformance).length, 0), 0) + appDb.importedSets.length;
-  let totalVol = 0;
-  // UNPERFORMED-EXERCISE HISTORY CORRECTION: Total Volume now uses the same
-  // shared predicate as Total Sets on the line above -- an unchecked,
-  // prefilled target weight x reps was previously counted as lifted volume.
-  // STAGE 4a: only rows with no recorded unit (class L) are summed, raw, as
-  // today -- a kg number is never added to a lb number. Rows recorded with a
-  // unit are counted separately and the box says so (never for older data).
-  let uncomparedVolSets = 0;
-  appDb.workouts.forEach(w => w.exercises.forEach(e => { const legacy = statsLegacyRow(w, e); e.sets.forEach(s => { if (!(planRunSetHasRecordedPerformance(s) && s.weight && s.reps)) return; if (legacy) totalVol += (+s.weight) * (+s.reps); else uncomparedVolSets++; }); }));
-  appDb.importedSets.forEach(s => { if (s.weight && s.reps) totalVol += (+s.weight) * (+s.reps); });
+  // UNPERFORMED-EXERCISE HISTORY CORRECTION: Total Volume uses the same
+  // shared predicate as Total Sets on the line above.
+  // PR-E1RM-SPEC-R4 §4: ONE total, in the account unit: each performed set's
+  // weight (read exactly, in its own unit; no unit = pounds) x reps, both
+  // passing the existing check. Imported sets are added exactly as before (§8.1).
+  statsInvalidate();
+  const X = IronStatsExact, acct = appUnitToRecorded(appDb.unit) || 'lb';
+  let volQ = X.Q(0n), volOdd = 0;
+  appDb.workouts.forEach(w => { const u = statsWorkoutUnit(w); if (!u) return; (w.exercises || []).forEach(e => (e.sets || []).forEach(s => {
+    if (!planRunSetHasRecordedPerformance(s)) return;
+    const wq = statsRead(s.weight), rq = statsRead(s.reps); if (!wq || !rq) return;
+    volQ = X.add(volQ, X.mul(X.gramsTo(X.toGrams(wq, u), acct), rq));
+  })); });
+  // Imported sets: exactly the same ones as before count (weight and reps
+  // present), with no deduplication or activation (§8.1). Their numbers are
+  // pounds (C1), so their volume is converted to the account unit before it is
+  // added -- exactly, when both numbers are plain values; a malformed one is
+  // added as before, converted with the same exact factor.
+  appDb.importedSets.forEach(s => {
+    if (!(s.weight && s.reps)) return;
+    const wq = statsRead(s.weight), rq = statsRead(s.reps);
+    if (wq && rq) volQ = X.add(volQ, X.mul(X.gramsTo(X.toGrams(wq, STATS_INTERPRETATION.legacyUnit), acct), rq));
+    else volOdd += (+s.weight) * (+s.reps);
+  });
+  let totalVol = X.approx(volQ) + (volOdd ? volOdd * X.approx(X.gramsTo(X.toGrams(X.ONE, STATS_INTERPRETATION.legacyUnit), acct)) : 0);
   const totalSecs = appDb.workouts.reduce((a,w) => a + (w.duration||0), 0);
   const totalHours = totalSecs / 3600;
   let timeDisplay, timeLabel;
@@ -1660,11 +1744,11 @@ function renderHistoryStats() {
   let volDisplay;
   if (totalVol >= 1000000) volDisplay = (Math.floor(totalVol / 100000) / 10).toFixed(1) + 'm';
   else if (totalVol >= 1000) volDisplay = (Math.floor(totalVol / 100) / 10).toFixed(1) + 'k';
-  else volDisplay = totalVol;
+  else volDisplay = Math.round(totalVol * 100) / 100;
   document.getElementById('history-stats').innerHTML = `
     <div class="stat-box"><div class="stat-label">Total Workouts</div><div class="stat-value">${total}</div></div>
     <div class="stat-box"><div class="stat-label">Total Sets</div><div class="stat-value">${totalSetsFormatted}</div></div>
-    <div class="stat-box"><div class="stat-label">${unitLabel} Lifted</div><div class="stat-value" style="font-size:${totalVol>=10000?'22px':'28px'}">${volDisplay}</div>${uncomparedVolSets ? `<div data-testid="history-volume-note" style="font-size:10px;color:var(--text3);margin-top:2px">Older records only · ${uncomparedVolSets} set${uncomparedVolSets === 1 ? '' : 's'} with a recorded unit not included</div>` : ''}</div>
+    <div class="stat-box"><div class="stat-label">${unitLabel} Lifted</div><div class="stat-value" style="font-size:${totalVol>=10000?'22px':'28px'}">${volDisplay}</div></div>
     <div class="stat-box"><div class="stat-label">Training Time</div><div class="stat-value">${timeDisplay}<span style="font-size:16px;font-weight:600;color:var(--accent);margin-left:3px">${timeLabel}</span></div></div>`;
 }
 
@@ -1810,6 +1894,7 @@ function awDraftWrite(forOwnerOnAuthChange) {
   if (!awDraftLiveWorkoutOpen() || !awDraftOwnerUid) return;
   if (!forOwnerOnAuthChange && awDraftAuthUid() !== awDraftOwnerUid) return;
   let body;
+  recordEnsureIds(currentWorkout);   // STAGE 4b: every saved recovery copy carries the ids
   try { body = awDraftEncode(awDraftBody()); } catch (e) { awDraftReportStorageFailure(); return; }
   if (body === awDraftLastBody) return;
   const store = awDraftStore();
@@ -2722,9 +2807,9 @@ function getExercisesNeedingTMSetup() {
 function showTMPrompt(exercises) {
   if (!exercises.length) return;
   document.getElementById('tm-prompt-exercises').innerHTML = exercises.map(ex => {
-    const e1rm = getBest1RM(ex.exerciseId, null); const e1rmText = e1rm > 0 ? `Use E1RM (est. ${Math.round(e1rm)}${appDb.unit})` : null;
+    const off = loggerE1RMOffer(ex.exerciseId, loggerEntryUnit()); const e1rm = off.value; const e1rmText = e1rm != null ? `Use E1RM (est. ${e1rm} ${loggerEntryUnit()})` : null;
     const typeLabel = ex.hasPctProg ? '% Progression' : `Rep Goal (${ex.repGoalTarget} reps)`;
-    return `<div class="tm-ex-block" id="tm-block-${ex.exerciseId}"><div class="tm-ex-name">${ex.exData ? ex.exData.name : ex.exerciseId}</div><div class="tm-ex-type">Type: <span>${typeLabel}</span></div><div class="tm-input-row"><input type="number" id="tm-input-${ex.exerciseId}" placeholder="${ex.hasPctProg?'Training Max':'Starting Weight'} (${appDb.unit})" step="2.5">${e1rmText && ex.hasPctProg ? `<button class="tm-use-e1rm" onclick="useTME1RM('${ex.exerciseId}',${Math.round(e1rm)})">Use E1RM</button>` : ''}</div><span class="tm-skip" onclick="skipTMSetup('${ex.exerciseId}')">Skip for now</span><div class="tm-warning" id="tm-warn-${ex.exerciseId}">No baseline set — weight will not auto-fill.</div></div>`;
+    return `<div class="tm-ex-block" id="tm-block-${ex.exerciseId}"><div class="tm-ex-name">${ex.exData ? ex.exData.name : ex.exerciseId}</div><div class="tm-ex-type">Type: <span>${typeLabel}</span></div><div class="tm-input-row"><input type="number" id="tm-input-${ex.exerciseId}" placeholder="${ex.hasPctProg?'Training Max':'Starting Weight'} (${loggerEntryUnit()})" step="2.5">${e1rmText && ex.hasPctProg ? `<button class="tm-use-e1rm" onclick="useTME1RM('${ex.exerciseId}',${e1rm})">Use E1RM</button>` : ''}</div>${e1rm == null && ex.hasPctProg ? off.line : ''}<span class="tm-skip" onclick="skipTMSetup('${ex.exerciseId}')">Skip for now</span><div class="tm-warning" id="tm-warn-${ex.exerciseId}">No baseline set — weight will not auto-fill.</div></div>`;
   }).join('');
   document.getElementById('tm-prompt-overlay').classList.add('open');
 }
@@ -2742,8 +2827,10 @@ function closeTMPrompt() {
     const hasRepGoal = ex.sets && ex.sets.some(s => s.progression === 'rep_goal');
     const repGoalTarget = hasRepGoal ? +ex.sets.find(s => s.progression === 'rep_goal')?.progressionValue : null;
     const bw = getWorkoutBW(); const exData = getExercise(ex.exerciseId); const isBW = exData && exData.tracking === 'bodyweight_reps';
-    if (hasPctProg) setProgTM(prog, ex.exerciseId, { value: val, lockedBW: isBW ? bw : null });
-    else if (hasRepGoal) setProgTM(prog, ex.exerciseId, { repGoalBase: val, repGoalTarget, repGoalProgressions: 0 });
+    // A value typed for a workout that records its unit is in that unit (the prompt shows it).
+    const tmUnit = workoutUnitState(currentWorkout) === 'recorded' ? { unit: recordedUnitToApp(currentWorkout.unit) } : {};
+    if (hasPctProg) setProgTM(prog, ex.exerciseId, Object.assign({ value: val, lockedBW: isBW ? bw : null }, tmUnit));
+    else if (hasRepGoal) setProgTM(prog, ex.exerciseId, Object.assign({ repGoalBase: val, repGoalTarget, repGoalProgressions: 0 }, tmUnit));
   }
   document.getElementById('tm-prompt-overlay').classList.remove('open');
   autoFillProgramWeights(); renderWorkoutExercises();
@@ -2757,34 +2844,43 @@ function openSingleTMPrompt(exIdx) {
   const hasPctProg = sessEx.sets && sessEx.sets.some(s => s.progression === 'pct1rm');
   const hasRepGoal = sessEx.sets && sessEx.sets.some(s => s.progression === 'rep_goal');
   const repGoalTarget = hasRepGoal ? +sessEx.sets.find(s => s.progression === 'rep_goal')?.progressionValue : null;
-  const exData = getExercise(ex.exerciseId); const e1rm = getBest1RM(ex.exerciseId, null);
+  const exData = getExercise(ex.exerciseId); const off = loggerE1RMOffer(ex.exerciseId, loggerEntryUnit()); const e1rm = off.value;
   const typeLabel = hasPctProg ? '% Progression' : `Rep Goal (${repGoalTarget} reps)`;
-  const e1rmText = e1rm > 0 && hasPctProg ? `Use E1RM (est. ${Math.round(e1rm)}${appDb.unit})` : null;
-  document.getElementById('tm-prompt-exercises').innerHTML = `<div class="tm-ex-block" id="tm-block-${ex.exerciseId}"><div class="tm-ex-name">${exData ? exData.name : ex.exerciseId}</div><div class="tm-ex-type">Type: <span>${typeLabel}</span></div><div class="tm-input-row"><input type="number" id="tm-input-${ex.exerciseId}" placeholder="${hasPctProg?'Training Max':'Starting Weight'} (${appDb.unit})" step="2.5">${e1rmText ? `<button class="tm-use-e1rm" onclick="useTME1RM('${ex.exerciseId}',${Math.round(e1rm)})">Use E1RM</button>` : ''}</div><span class="tm-skip" onclick="skipTMSetup('${ex.exerciseId}')">Skip</span><div class="tm-warning" id="tm-warn-${ex.exerciseId}">No baseline set.</div></div>`;
+  const e1rmText = e1rm != null && hasPctProg ? `Use E1RM (est. ${e1rm} ${loggerEntryUnit()})` : null;
+  // STAGE 4b r2: the saved value is shown in its own unit; a number typed here is a NEW value in the unit shown.
+  const curTM = getProgTM(prog, ex.exerciseId); const curVal = curTM ? (hasPctProg ? curTM.value : curTM.repGoalBase) : null;
+  const curLine = curVal != null && curVal !== '' ? `<div class="tm-display" data-testid="tm-current-line">Saved: ${escapeHtml(String(curVal))} ${escapeHtml(recordedUnitToApp(statsValueUnit(curTM.unit)))}${!workoutAcceptsValueUnit(currentWorkout, curTM.unit) ? ' — another unit than this workout, so it doesn’t fill it (converting comes in a later update). A value typed below replaces it in ' + escapeHtml(loggerEntryUnit()) + '.' : ''}</div>` : '';
+  document.getElementById('tm-prompt-exercises').innerHTML = `<div class="tm-ex-block" id="tm-block-${ex.exerciseId}"><div class="tm-ex-name">${exData ? exData.name : ex.exerciseId}</div><div class="tm-ex-type">Type: <span>${typeLabel}</span></div>${curLine}<div class="tm-input-row"><input type="number" id="tm-input-${ex.exerciseId}" placeholder="${hasPctProg?'Training Max':'Starting Weight'} (${loggerEntryUnit()})" step="2.5">${e1rmText ? `<button class="tm-use-e1rm" onclick="useTME1RM('${ex.exerciseId}',${e1rm})">Use E1RM</button>` : ''}</div>${e1rm == null && hasPctProg ? off.line : ''}<span class="tm-skip" onclick="skipTMSetup('${ex.exerciseId}')">Skip</span><div class="tm-warning" id="tm-warn-${ex.exerciseId}">No baseline set.</div></div>`;
   document.getElementById('tm-prompt-overlay').classList.add('open');
 }
-function autoFillProgramWeights() {
+function autoFillProgramWeights(onlyExIds) {
   if (!currentWorkout?.programId) return;
-  // STAGE 4a: these Training Maxes have no unit, so they never fill a workout
-  // that recorded one (nothing is guessed). Without a recorded unit: as today.
-  if (workoutUnitState(currentWorkout) !== 'none') { showToast(`This workout was recorded in ${workoutUnitLabel(currentWorkout)}; the program’s Training Max has no unit, so weights weren’t filled. Enter them by hand.`, 'error'); return; }
   const prog = appDb.programs.find(p => p.id === currentWorkout.programId); if (!prog) return;
   const session = prog.microcycles[currentWorkout.microcycleIdx]?.sessions[currentWorkout.sessionIdx]; if (!session) return;
+  // A Training Max fills only a workout in its own unit; one saved without a
+  // unit is pounds (C1). Another unit leaves the weights for the lifter.
+  const otherUnit = [];
   currentWorkout.exercises.forEach(ex => {
+    if (onlyExIds && onlyExIds.indexOf(ex.exerciseId) === -1) return;
     const sessEx = session.exercises.find(e => e.exerciseId === ex.exerciseId); if (!sessEx) return;
     const tmData = getProgTM(prog, ex.exerciseId); if (!tmData) return;
+    const usesTM = (ex.sets || []).some((s, si) => { const ss = sessEx.sets ? sessEx.sets[si] : null; return ss && ((ss.progression === 'pct1rm' && ss.progressionValue && tmData.value) || (ss.progression === 'rep_goal' && tmData.repGoalBase != null)); });
+    if (!usesTM) return;
+    if (!workoutAcceptsValueUnit(currentWorkout, tmData.unit)) { otherUnit.push((getExercise(ex.exerciseId) || {}).name || 'an exercise'); return; }
+    const unit = recordedUnitToApp(statsValueUnit(tmData.unit));
     ex.sets.forEach((s, si) => {
-      const sessSet = sessEx.sets ? sessEx.sets[si] : null; if (!sessSet) return;
+      const sessSet = sessEx.sets ? sessEx.sets[si] : null; if (!sessSet || s.completed) return;
       if (sessSet.progression === 'pct1rm' && sessSet.progressionValue && tmData.value) {
         const pct = parseFloat(sessSet.progressionValue); if (!pct) return;
-        s.weight = String(roundToIncrement((pct / 100) * tmData.value)); s.autoFilled = true; s.autoType = 'pct';
+        s.weight = String(roundToIncrement((pct / 100) * tmData.value, unit)); s.autoFilled = true; s.autoType = 'pct';
       } else if (sessSet.progression === 'rep_goal' && tmData.repGoalBase != null) {
-        const inc = appDb.unit === 'kg' ? 1.25 : 2.5;
+        const inc = unit === 'kg' ? 1.25 : 2.5;
         s.weight = String(tmData.repGoalBase + ((tmData.repGoalProgressions||0) * inc));
         s.reps = String(sessSet.progressionValue || tmData.repGoalTarget || ''); s.autoFilled = true; s.autoType = 'rep_goal';
       }
     });
   });
+  if (otherUnit.length) showToast(`Left blank: the Training Max for ${otherUnit.join(', ')} is in another unit than this workout (${workoutUnitLabel(currentWorkout)}). Converting comes in a later update; enter those weights by hand.`, 'error');
 }
 function updateRepGoalProgressions(prog, workout) {
   if (!prog || !workout) return;
@@ -3088,6 +3184,8 @@ function startNewWorkout(programId, microcycleIdx, sessionIdx) {
   clearAllPRDebounceTimers();
   const name = (programId != null) ? getProgramSessionName(programId, microcycleIdx, sessionIdx) : '';
   currentWorkout = { id: uid(), name, date: Date.now(), exercises: [], rpeEnabled: false, duration: 0, bodyweight: null, programId: programId||null, microcycleIdx: microcycleIdx!=null?microcycleIdx:null, sessionIdx: sessionIdx!=null?sessionIdx:null };
+  // A new workout records the logger's unit now (and its row/set ids).
+  recordBeginWorkout(currentWorkout);
   if (programId != null) {
     const prog = appDb.programs.find(p => p.id === programId);
     if (prog) {
@@ -3108,6 +3206,7 @@ function getProgramSessionName(progId, mi, si) { const prog = appDb.programs.fin
 // ==================== RENDER WORKOUT ====================
 function renderWorkoutExercises() {
   const c = document.getElementById('workout-exercises');
+  recordEnsureIds(currentWorkout);   // new rows and sets get their ids
   // Duplicate weight-PR correction: every full render (start, recovery,
   // split/restore/substitute/delete exercise, reorder, ...) shows PR badges
   // from the one first-new-maximum rule, never from stale per-set flags.
@@ -3130,13 +3229,13 @@ function renderWorkoutExercises() {
 // unit as this workout's column (today's look); otherwise with its own unit,
 // or "unit not recorded", so a number is never read in the wrong unit.
 function loggerLastBadgeText(prev, info) {
-  const cur = workoutUnitState(currentWorkout);
   if (!info) return prev.replace(appDb.unit,'').replace(appDb.unit.toLowerCase(),'').trim();
-  if (info.unitState === 'none' && cur === 'none') return prev.replace(appDb.unit,'').replace(appDb.unit.toLowerCase(),'').trim();
-  if (info.unitState === 'recorded' && cur === 'recorded' && info.unit === currentWorkout.unit) return info.text;
-  if (info.unitState === 'recorded') return info.text.replace(' × ', ' ' + recordedUnitToApp(info.unit) + ' × ');
-  if (info.unitState === 'none') return info.text + ' (unit not recorded)';
-  return info.text + ' (unit unknown)';
+  // Information only (§11.1). A record with no unit is pounds (C1); its unit is
+  // shown whenever it isn't this workout's.
+  const pu = info.unitState === 'recorded' ? info.unit : info.unitState === 'none' ? STATS_INTERPRETATION.legacyUnit : null;
+  if (!pu) return info.text + ' (unit unknown)';
+  if (pu === statsWorkoutUnit(currentWorkout)) return info.text;
+  return info.text.replace(' × ', ' ' + recordedUnitToApp(pu) + ' × ');
 }
 function buildExerciseBlock(ex, idx) {
   const exData = getExercise(ex.exerciseId); const name = exData ? exData.name : ex.exerciseId;
@@ -3155,22 +3254,22 @@ function buildExerciseBlock(ex, idx) {
     const prog = appDb.programs.find(p => p.id === currentWorkout.programId);
     if (prog) {
       const tmData = getProgTM(prog, ex.exerciseId);
-      if (tmData && tmData.value) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openSingleTMPrompt(${idx})">TM: ${tmData.value}</span>`;
-      else if (tmData && tmData.repGoalBase != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openSingleTMPrompt(${idx})">Base: ${tmData.repGoalBase}</span>`;
+      if (tmData && tmData.value) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openSingleTMPrompt(${idx})">TM: ${escapeHtml(loggerRefBadgeValue(tmData, tmData.value))}</span>`;
+      else if (tmData && tmData.repGoalBase != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openSingleTMPrompt(${idx})">Base: ${escapeHtml(loggerRefBadgeValue(tmData, tmData.repGoalBase))}</span>`;
     }
   } else if (currentWorkout.activeProgramId) {
     const active = appDb.programs.find(p => p.id === currentWorkout.activeProgramId);
     if (active && hasActiveTMTarget(idx)) {
       const tmVal = getActiveTrainingMax(active, ex.exerciseId);
-      if (tmVal != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openActiveTMEditModal(${idx})">TM: ${tmVal}</span>`;
+      if (tmVal != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openActiveTMEditModal(${idx})">TM: ${escapeHtml(loggerRefBadgeValue(active.trainingMaxes[ex.exerciseId], tmVal))}</span>`;
     }
     if (active && hasActive1RMTarget(idx)) {
       const ormVal = getActiveOneRepMax(active, ex.exerciseId);
-      if (ormVal != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openActive1RMEditModal(${idx})">1RM: ${ormVal}</span>`;
+      if (ormVal != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openActive1RMEditModal(${idx})">1RM: ${escapeHtml(loggerRefBadgeValue(active.oneRepMaxes[ex.exerciseId], ormVal))}</span>`;
     }
     if (active && hasWorkingLoadTarget(idx)) {
       const wlVal = getActiveWorkingLoad(active, ex.exerciseId);
-      if (wlVal != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openActiveWorkingLoadEditModal(${idx})">WL: ${wlVal}</span>`;
+      if (wlVal != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openActiveWorkingLoadEditModal(${idx})">WL: ${escapeHtml(loggerRefBadgeValue(active.workingLoads[ex.exerciseId], wlVal))}</span>`;
     }
   }
   const hasVideos = (ex.perfVideos||[]).length > 0;
@@ -3224,7 +3323,7 @@ function buildExerciseBlock(ex, idx) {
     <div style="margin-top:24px">
       <div class="${hdrCls}"><div class="set-label">✓</div><div class="set-label">${col2Label}</div><div class="set-label">${col3Label}</div>${rpe ? '<div class="set-label">RPE</div>' : ''}</div>
       <div id="sets-container-${idx}">${buildSetsHTML(ex, idx, isTime, rpe)}</div>
-      <div class="ex-action-row"><button class="btn btn-ghost" style="background:#222222;border-color:#5C5C5C" onclick="addSet(${idx})">+ Set</button><button class="btn btn-ghost" onclick="addPRSet(${idx})" style="background:#222222;color:var(--accent2);border-color:rgba(255,170,0,0.4)">+ PR Set</button></div>
+      <div class="ex-action-row"><button class="btn btn-ghost" style="background:#222222;border-color:#5C5C5C" onclick="addSet(${idx})">+ Set</button>${isBW ? '' : `<button class="btn btn-ghost" onclick="addPRSet(${idx})" style="background:#222222;color:var(--accent2);border-color:rgba(255,170,0,0.4)">+ PR Set</button>`}</div>
     </div>
   </div>`;
 }
@@ -3252,7 +3351,7 @@ function buildSetsHTML(ex, exIdx, isTime, rpe) {
     // file still stamps it, exactly as before) -- only this visual tag is
     // gone. A Set the person added now looks and behaves like an ordinary
     // Set in every way the person can see.
-    const badgesHtml = buildSetBadgesHtml(s);
+    const badgesHtml = buildSetBadgesHtml(s, ex);
     const gridCols = rpe ? `40px 1fr 1fr 64px${badgesHtml ? ' auto' : ''}` : `40px 1fr 1fr${badgesHtml ? ' auto' : ''}`;
     return `<div class="${wrapCls}" id="set-wrap-${exIdx}-${si}">
       <div class="${rowCls}" id="set-row-${exIdx}-${si}" style="grid-template-columns:${gridCols}">
@@ -3284,11 +3383,21 @@ function toggleSetNote(exIdx, si) {
   if (!el) return;
   el.style.display = el.style.display === 'none' ? 'block' : 'none';
 }
-function buildSetBadgesHtml(s) {
+// PR-E1RM-SPEC-R4 §5: a set's badges, derived from the whole chronological
+// history (applyWorkoutPRFlags settles them for the open workout).
+//   PR    -- heavier than every earlier set of the exercise (shown as logged);
+//   E1RM  -- a higher estimate than every earlier set (an estimate, 1 decimal);
+//   1RM   -- an actual single heavier than every earlier actual single.
+// The first qualifying set of each kind is the baseline and has no badge.
+const loggerOneRMBadges = new WeakSet();
+function buildSetBadgesHtml(s, row) {
   if (!s.completed) return '';
   let html = '';
-  if (s.isPR && s.weight) html += `<span class="set-badge-pr">PR: ${s.weight}</span>`;
-  if (s.isNew1RM && s.weight && s.reps) html += `<span class="set-badge-1rm">1RM: ${Math.round(calc1RM(+s.weight, +s.reps))}</span>`;
+  const ev = (s.isPR || s.isNew1RM || loggerOneRMBadges.has(s)) && currentWorkout && row ? statsSetEvidence(currentWorkout, row, 0, s, 0, statsLoadKind(row.exerciseId), statsFormula()) : null;
+  if (!ev) return '';
+  if (s.isPR) html += `<span class="set-badge-pr">PR: ${escapeHtml(String(s.weight).trim())}</span>`;
+  if (s.isNew1RM && ev.e) html += `<span class="set-badge-1rm">E1RM: ${IronStatsExact.fixed(IronStatsExact.gramsTo(ev.e, ev.unit), 1)}</span>`;
+  if (loggerOneRMBadges.has(s)) html += `<span class="set-badge-pr set-badge-actual1rm" data-testid="set-badge-1rm">1RM: ${escapeHtml(String(s.weight).trim())}</span>`;
   return html;
 }
 function attachSwipeToSet(exIdx, si) {
@@ -3318,194 +3427,49 @@ function coercePositiveFiniteNumber(v) {
   const n = +v;
   return (Number.isFinite(n) && n > 0) ? n : null;
 }
-// ONE CONSISTENT RULE (this round, Round 8): `onSetChecked` and
-// `checkSetPR` previously each carried their OWN copy of the same
-// "completed && weight && reps" truthiness gate and their own copy of the
-// same two comparison lines -- two subtly-independent places that could
-// drift. This is now the single synchronous source of truth both of them
-// (and every pre-save recompute -- see recomputeAllSetPRFlags below) route
-// through. It never touches the DOM and never schedules anything -- it is
-// a pure function of (set, exerciseId, excludeId) that always returns a
-// definite `{isPR, isNew1RM}` pair, explicitly false whenever the Set is
-// not genuinely completed and valid, exactly matching the required
-// invariant: isPR/isNew1RM may be true only when the set is completed, its
-// required values are valid finite positive numbers, and a synchronous
-// comparison against genuine historical performance currently shows the
-// flag is deserved. `excludeId` is passed straight through to
-// getBestWeight/getBest1RM, respecting the exact same self-exclusion
-// behavior those two already-corrected functions have always had.
-function computeSetPRFlags(s, exerciseId, excludeId) {
-  const completed = s && s.completed === true;
-  const weight = completed ? coercePositiveFiniteNumber(s.weight) : null;
-  const reps = completed ? coercePositiveFiniteNumber(s.reps) : null;
-  if (!completed || weight === null || reps === null) {
-    return { isPR: false, isNew1RM: false };
-  }
-  return {
-    isNew1RM: calc1RM(weight, reps) > getBest1RM(exerciseId, excludeId),
-    isPR: weight > getBestWeight(exerciseId, excludeId)
-  };
-}
-// FIRST-NEW-MAXIMUM PR RULE (duplicate weight-PR correction). A weight PR
-// marks the MOMENT a completed set establishes a new maximum weight -- not
-// every later repetition of that maximum. computeSetPRFlags above still
-// answers the per-set question "is this set heavier than every OTHER
-// saved workout?" (its isNew1RM likewise for estimated 1RM). Its
-// isPR answer alone, though, cannot see earlier sets of the SAME workout,
-// which is why four completed 70 lb sets each used to show "PR: 70". The
-// rule below is the ONE definition of which sets are weight PRs; every
-// reader goes through it:
-//   - Logger (live badges, debounced recompute, Finish/pre-save, recovered
-//     drafts, both ordinary and Program Run): applyWorkoutPRFlags.
-//   - History (card PR totals, expanded per-set badges, Export):
-//     storedWorkoutPRSets -- read-only, no write, no migration.
+// PR-E1RM-SPEC-R4 §5.2 / §5.4 / §5.5. Badges are DERIVED from the whole
+// chronological history of the exercise (statsBadgesForWorkout, app-data.js)
+// every time they are shown: the open workout is placed at its own date, so
+// backdating, editing and deleting give the same answer everywhere. Each
+// metric has its own baseline (no badge) and a later strictly greater set
+// earns its badge, also later in the same workout; ties never do.
+// The stored isPR / isNew1RM flags are still written on save (older app
+// versions and the Program Run record require them), computed by this same
+// rule at that moment. They are never read for display. The actual-single
+// 1RM badge has no stored field.
 //
-// prSetWeight -- the weight a set contributes, or null when it does not
-// take part at all: unchecked, blank, malformed, zero or non-finite
-// weight/reps never participate (the same gate computeSetPRFlags uses).
-function prSetWeight(s) {
-  if (!s || s.completed !== true) return null;
-  const weight = coercePositiveFiniteNumber(s.weight);
-  const reps = coercePositiveFiniteNumber(s.reps);
-  return (weight === null || reps === null) ? null : weight;
+// computeSetPRFlags: one set's flags within the open workout (false for a set
+// that isn't completed with a weight and reps that pass the existing check).
+function computeSetPRFlags(s, exerciseId, excludeId) {
+  const qualifies = !!s && s.completed === true && coercePositiveFiniteNumber(s.weight) !== null && coercePositiveFiniteNumber(s.reps) !== null;
+  const w = currentWorkout;
+  if (!qualifies || !w || !Array.isArray(w.exercises) || !w.exercises.some(e => e && e.exerciseId === exerciseId && (e.sets || []).indexOf(s) !== -1)) return { isPR: false, isNew1RM: false };
+  const b = statsBadgesForWorkout(w, true).get(s);
+  return { isPR: !!(b && b.pr), isNew1RM: !!(b && b.e1) };
 }
-// One ordered set list per exercise, in visible workout order. Several
-// truthful rows for the same exercise (e.g. a split/restored Program Run
-// exercise, or an added row) form ONE sequence, so PR qualification is
-// never restarted per row.
-function workoutExerciseSetSequences(workout) {
-  const seqs = new Map();
-  ((workout && workout.exercises) || []).forEach(e => {
-    if (!e || !Array.isArray(e.sets)) return;
-    if (!seqs.has(e.exerciseId)) seqs.set(e.exerciseId, []);
-    e.sets.forEach(s => seqs.get(e.exerciseId).push(s));
-  });
-  return seqs;
-}
-// STAGE 4a (Draft 7 §11.2): the same sequences, split by statistics class.
-// Rows of a workout with no recorded unit are all class L, so a workout today
-// gives exactly the sequences above (same exercises, same order). A workout
-// recorded with a unit may hold V rows (compared on per-implement grams) and
-// C rows (never compared, never flagged). Each class walks on its own.
-function workoutExerciseClassSequences(workout) {
-  const seqs = new Map();
-  ((workout && workout.exercises) || []).forEach(e => {
-    if (!e || !Array.isArray(e.sets)) return;
-    const cls = statsRowClass(workout, e), key = e.exerciseId + '|' + cls;
-    if (!seqs.has(key)) seqs.set(key, { exerciseId: e.exerciseId, cls, sets: [], rowOf: new Map() });
-    const q = seqs.get(key);
-    e.sets.forEach(s => { q.sets.push(s); q.rowOf.set(s, e); });
-  });
-  return [...seqs.values()];
-}
-// What a set measures inside its class: L the raw number (as today), V
-// per-implement grams. C has none.
-function classSeqWeightOf(workout, seq) {
-  if (seq.cls === 'L') return prSetWeight;
-  if (seq.cls === 'V') return s => { const w = prSetWeight(s); return w === null ? null : statsVerifiedGrams(workout, seq.rowOf.get(s), w); };
-  return () => null;
-}
-function classSeqE1RMOf(workout, seq) {
-  if (seq.cls === 'L') return prSetE1RM;
-  const wOf = classSeqWeightOf(workout, seq);
-  return s => { const v = wOf(s); return v === null ? null : calc1RM(v, coercePositiveFiniteNumber(s.reps)); };
-}
-// THE RULE. Walk the sequence keeping a running maximum that starts at
-// `startingMax`. A participating set strictly above the running maximum
-// is a PR and raises it; an equal or lower set is not. With
-// `requireStoredFlag`, a set must ALSO already carry a stored isPR:true
-// (History's read-side mode -- see storedWorkoutPRSets).
-// DUPLICATE E1RM CORRECTION: the walk now takes WHAT it measures
-// (valueOf) and which stored flag History requires (storedFlagKey), so the
-// estimated-1RM badge uses this same machinery instead of a second system.
-function firstNewMaximumSets(orderedSets, valueOf, startingMax, storedFlagKey) {
-  const hits = new Set();
-  let runningMax = startingMax;
-  orderedSets.forEach(s => {
-    const v = valueOf(s);
-    if (v === null || !(v > runningMax)) return;
-    if (!storedFlagKey || s[storedFlagKey] === true) hits.add(s);
-    runningMax = v;
-  });
-  return hits;
-}
-// Weight PRs -- unchanged behavior (same gate, same comparison).
-function firstNewMaximumPRSets(orderedSets, startingMax, requireStoredFlag) {
-  return firstNewMaximumSets(orderedSets, prSetWeight, startingMax, requireStoredFlag ? 'isPR' : null);
-}
-// Estimated-1RM badges (isNew1RM): the set's E1RM by the existing calc1RM
-// (same formula/setting, same rounding), over exactly the same
-// participation gate as weight PRs and computeSetPRFlags -- completed,
-// positive finite weight and reps. Anything else never takes part.
-function prSetE1RM(s) {
-  const weight = prSetWeight(s);
-  return weight === null ? null : calc1RM(weight, coercePositiveFiniteNumber(s.reps));
-}
-function firstNewMaximumE1RMSets(orderedSets, startingMax, requireStoredFlag) {
-  return firstNewMaximumSets(orderedSets, prSetE1RM, startingMax, requireStoredFlag ? 'isNew1RM' : null);
-}
-// Logger: the running maximum starts at the genuine historical best from
-// every OTHER saved workout -- exactly getBestWeight(exerciseId, workout.id),
-// the same self-excluding comparison the app has always used. Sets isPR on
-// every set of the workout. DUPLICATE E1RM CORRECTION: isNew1RM is settled
-// here too, by the same walk over the set's estimated 1RM, starting at the
-// existing self-excluding getBest1RM(exerciseId, workout.id).
+// Logger (live badges, debounced recompute, Finish / pre-save, recovered
+// drafts, ordinary and Program Run): settles every set's flags of the workout.
 function applyWorkoutPRFlags(workout) {
   if (!workout || !Array.isArray(workout.exercises)) return;
-  const prs = new Set();
-  const e1rms = new Set();
-  // STAGE 4a: per class. L: exactly as before (getBestWeight/getBest1RM now
-  // read L rows only, which is every row today). V: against other workouts'
-  // V rows on per-implement grams. C: no flags.
-  workoutExerciseClassSequences(workout).forEach(seq => {
-    if (seq.cls === 'L') {
-      firstNewMaximumPRSets(seq.sets, getBestWeight(seq.exerciseId, workout.id), false).forEach(s => prs.add(s));
-      firstNewMaximumE1RMSets(seq.sets, getBest1RM(seq.exerciseId, workout.id), false).forEach(s => e1rms.add(s));
-    } else if (seq.cls === 'V') {
-      const best = statsBestVerified(seq.exerciseId, workout.id);
-      firstNewMaximumSets(seq.sets, classSeqWeightOf(workout, seq), best.weight, null).forEach(s => prs.add(s));
-      firstNewMaximumSets(seq.sets, classSeqE1RMOf(workout, seq), best.e1rm, null).forEach(s => e1rms.add(s));
-    }
-  });
-  workout.exercises.forEach(e => (e.sets || []).forEach(s => { s.isPR = prs.has(s); s.isNew1RM = e1rms.has(s); }));
+  statsInvalidate();
+  const b = statsBadgesForWorkout(workout, true);
+  workout.exercises.forEach(e => (e.sets || []).forEach(s => {
+    const x = b.get(s); s.isPR = !!(x && x.pr); s.isNew1RM = !!(x && x.e1);
+    if (x && x.one) loggerOneRMBadges.add(s); else loggerOneRMBadges.delete(s);
+  }));
 }
-// History (read-only): which stored sets display/count as a PR. A stored
-// isPR:true already means "heavier than the earlier best when it was
-// saved", so applying the same walk from 0 and keeping only sets that
-// still carry that stored flag gives exactly the Logger's answer --
-// stored && weight > every earlier participating set in this workout.
-// Older workouts saved with duplicate flags therefore show and count one
-// PR per new maximum. This only ever hides a stored flag, never adds one,
-// and never writes.
-function storedWorkoutPRSets(workout) {
-  const prs = new Set();
-  // STAGE 4a: within each class (L raw as before; V grams; C never shown).
-  workoutExerciseClassSequences(workout).forEach(seq => {
-    if (seq.cls === 'C') return;
-    firstNewMaximumSets(seq.sets, classSeqWeightOf(workout, seq), 0, 'isPR').forEach(s => prs.add(s));
-  });
-  return prs;
-}
-// DUPLICATE E1RM CORRECTION -- History/Export (read-only): the same
-// read-side normalization for stored isNew1RM flags. A stored true means
-// "estimated 1RM above the earlier best when saved"; keeping it only where
-// the set's E1RM also beats every earlier participating set of that
-// exercise in this workout gives the Logger's answer. Only ever hides a
-// stored flag, never adds one, never writes.
-function storedWorkoutNew1RMSets(workout) {
-  const hits = new Set();
-  workoutExerciseClassSequences(workout).forEach(seq => {
-    if (seq.cls === 'C') return;
-    firstNewMaximumSets(seq.sets, classSeqE1RMOf(workout, seq), 0, 'isNew1RM').forEach(s => hits.add(s));
-  });
-  return hits;
-}
+// Saved workouts (HISTORY cards, the expanded view, export): derived, read-only.
+function storedWorkoutBadges(workout) { return statsBadgesForWorkout(workout, false); }
+function storedWorkoutBadgeSet(workout, key) { const out = new Set(); storedWorkoutBadges(workout).forEach((b, s) => { if (b[key]) out.add(s); }); return out; }
+function storedWorkoutPRSets(workout) { return storedWorkoutBadgeSet(workout, 'pr'); }
+function storedWorkoutNew1RMSets(workout) { return storedWorkoutBadgeSet(workout, 'e1'); }
+function storedWorkoutActual1RMSets(workout) { return storedWorkoutBadgeSet(workout, 'one'); }
 // Logger badge refresh: one set's PR/1RM badge area, exactly as the
 // previous per-set patch did (same HTML, same grid-column handling).
 function patchSetBadges(exIdx, si, s) {
   const badgesEl = document.getElementById(`set-badges-${exIdx}-${si}`);
   if (!badgesEl) return;
-  const html = buildSetBadgesHtml(s);
+  const html = buildSetBadgesHtml(s, currentWorkout && currentWorkout.exercises[exIdx]);
   badgesEl.innerHTML = html;
   const rowEl = document.getElementById(`set-row-${exIdx}-${si}`);
   if (rowEl && html && !rowEl.style.gridTemplateColumns.includes('auto')) {
@@ -3534,16 +3498,7 @@ function refreshCurrentWorkoutPRBadges() {
 // completed state, not a value from before the most recent edit.
 function recomputeAllSetPRFlags(workout) {
   if (!workout || !Array.isArray(workout.exercises)) return;
-  workout.exercises.forEach(ex => {
-    (ex.sets || []).forEach(s => {
-      const flags = computeSetPRFlags(s, ex.exerciseId, workout.id);
-      s.isPR = flags.isPR;
-      s.isNew1RM = flags.isNew1RM;
-    });
-  });
-  // Duplicate weight-PR correction: isPR is then settled by the one
-  // first-new-maximum rule, so what is saved is exactly what the Logger
-  // shows. DUPLICATE E1RM CORRECTION: isNew1RM is settled the same way.
+  // Every set's flags are settled by the one rule (what is saved is exactly what the Logger shows).
   applyWorkoutPRFlags(workout);
 }
 // STALE-TIMER / OWNERSHIP-TRANSITION DEFENSE (this round, Round 8, Finding
@@ -3739,27 +3694,24 @@ function addPRSet(idx) {
   if (planRunLoggerIsCanonicalRunSession()) { showToast('Program Run Sessions don\'t support + PR Set. Use + Set to add an extra set instead.', 'error'); return; }
   const ex = currentWorkout.exercises[idx]; const exData = getExercise(ex.exerciseId); if (!exData) return;
   const isTime = exData.tracking === 'time' || exData.tracking === 'weight_time'; const isBW = exData.tracking === 'bodyweight_reps';
-  // STAGE 4a: + PR Set suggests a weight from older (no-unit) records only; it
-  // can't safely do that for a workout that recorded its unit, so it says so.
-  if (!isTime && workoutUnitState(currentWorkout) !== 'none') { showToast('+ PR Set can’t suggest a weight for this workout: it was recorded in ' + workoutUnitLabel(currentWorkout) + ' and older records have no unit. Add a set with + Set instead.', 'error'); return; }
-  const inc = appDb.unit === 'kg' ? 1.25 : 2.5;
+  // PR-E1RM-SPEC-R4 §9: not offered for bodyweight exercises (no estimate-based target).
+  if (isBW) { showToast('+ PR Set isn’t available for bodyweight exercises. Add a set with + Set instead.', 'error'); return; }
   let newSet = { weight: '', reps: '', time: '', rpe: '', completed: false }; let targetInfo = '';
   if (isTime) {
     const best = getBestTime(ex.exerciseId); if (!best) { showToast('No previous time found', 'error'); return; }
     newSet.time = String(best + 5); ex.sets.push(newSet); targetInfo = `Target: ${best+5}s (best: ${best}s)`;
-  } else if (isBW) {
-    const bw = getWorkoutBW(); const currentE1RM = getBestE1RMForExercise(ex.exerciseId, bw);
-    if (currentE1RM > 0 && bw) {
-      const result = calcPRWeightReps(currentE1RM + 1, inc, bw); if (!result) { showToast('No PR found', 'error'); return; }
-      newSet.weight = result.addedWeight > 0 ? String(result.addedWeight) : ''; newSet.reps = String(result.reps); ex.sets.push(newSet); targetInfo = `Target E1RM: ${Math.round(currentE1RM+1)}${appDb.unit}`;
-    } else {
-      const bestReps = getBestReps(ex.exerciseId); if (!bestReps) { showToast('No PR found', 'error'); return; }
-      newSet.reps = String(bestReps + 1); ex.sets.push(newSet); targetInfo = `Target: ${bestReps+1} reps`;
-    }
   } else {
-    const currentE1RM = getBest1RM(ex.exerciseId, null); if (!currentE1RM) { showToast('No PR found', 'error'); return; }
-    const result = calcPRWeightReps(currentE1RM + 1, inc, 0); if (!result) { showToast('No PR found', 'error'); return; }
-    newSet.weight = String(result.addedWeight); newSet.reps = String(result.reps); ex.sets.push(newSet); targetInfo = `Target E1RM: ${Math.round(currentE1RM+1)}${appDb.unit}`;
+    // §11.1: from the Best E1RM, only when its record is in this workout's unit.
+    const unit = loggerEntryUnit(), sg = statsE1RMSuggestion(ex.exerciseId, unit);
+    if (!sg) { showToast('No PR found', 'error'); return; }
+    if (!sg.offer) { showToast(`+ PR Set can’t suggest a weight here: your Best E1RM (${sg.text}) comes from a record in ${recordedUnitToApp(sg.unit)} and this workout is in ${unit}. Add a set with + Set instead.`, 'error'); return; }
+    const X = IronStatsExact, du = appUnitToRecorded(unit) || 'lb';
+    const target = X.add(X.gramsTo(sg.exact, du), X.ONE);                    // Best E1RM + 1, in this unit, exact
+    const inc = du === 'kg' ? X.Q(5n, 4n) : X.Q(5n, 2n);                       // 1.25 kg / 2.5 lb steps
+    const result = calcPRWeightReps(target, inc);
+    if (!result) { showToast('No PR found', 'error'); return; }
+    newSet.weight = X.short(result.weight, 4); newSet.reps = String(result.reps); ex.sets.push(newSet);
+    targetInfo = `Target E1RM: ${X.fixed(target, 1)} ${unit}`;
   }
   const newSi = ex.sets.length - 1;
   const container = document.getElementById(`sets-container-${idx}`); const isTimeEx = exData.tracking === 'time' || exData.tracking === 'weight_time';
@@ -3768,20 +3720,28 @@ function addPRSet(idx) {
   awDraftSaveNow(); // ACTIVE-WORKOUT RECOVERY: partial re-render path
   if (targetInfo) setTimeout(() => { const line = document.getElementById(`pr-line-${idx}-${newSi}`); if (line) { line.textContent = targetInfo; line.classList.add('visible'); } }, 50);
 }
-function calcPRWeightReps(targetE1RM, inc, bwOffset) {
-  let bestResult = null, bestExcess = Infinity;
+// The lightest weight (a multiple of `inc`) and its reps (2–15) whose E1RM,
+// by the SELECTED formula, reaches `target` (exact fractions, the record's
+// unit): each candidate weight is the formula's own inverse at those reps,
+// rounded up to the step. Smallest excess wins; equal excess: fewer reps.
+function calcPRWeightReps(target, inc) {
+  const X = IronStatsExact, formula = statsFormula();
+  let best = null;
   for (let r = 2; r <= 15; r++) {
-    const rawWeight = targetE1RM / (1 + r / 30) - bwOffset; if (rawWeight < 0) continue;
-    const roundedWeight = Math.ceil(rawWeight / inc) * inc;
-    const actualE1RM = calc1RM(roundedWeight + bwOffset, r); const excess = actualE1RM - targetE1RM; if (excess < 0) continue;
-    if (excess < bestExcess || (excess === bestExcess && r < (bestResult?.reps || 99))) { bestExcess = excess; bestResult = { addedWeight: roundedWeight, reps: r, actualE1RM }; }
+    const f = X.factor(formula, X.Q(BigInt(r)));
+    const w = X.ceilTo(X.mul(target, X.Q(f.d, f.n)), inc);
+    if (X.cmp(w, X.Q(0n)) <= 0) continue;
+    const excess = X.add(X.mul(w, f), X.Q(-target.n, target.d));
+    if (X.cmp(excess, X.Q(0n)) < 0) continue;
+    if (!best || X.cmp(excess, best.excess) < 0) best = { weight: w, reps: r, excess };
   }
-  return bestResult;
+  return best;
 }
 
 // ==================== FINISH / CANCEL ====================
 function finishWorkout() {
   if (!currentWorkout) return;
+  recordEnsureIds(currentWorkout);   // STAGE 4b
   const nameDisplay = document.getElementById('log-session-name-display'); const nm = nameDisplay ? nameDisplay.textContent.trim() : '';
   currentWorkout.name = (nm && nm !== 'NEW WORKOUT') ? nm : `Workout ${new Date(currentWorkout.date).toLocaleDateString('en-US',{month:'short',day:'numeric'})}`;
   // PARTIAL-WORKOUT CORRECTION (production finding: "+ Set did nothing for
@@ -3961,9 +3921,54 @@ function getProgReviewContext() {
   return { active, pending };
 }
 
+// The unit of each Training Max / Working Load row (PR-E1RM-SPEC-R4 §11.2):
+// the unit of the reference it changes (no unit = pounds, C1), captured when
+// the review opens, so a change of the account unit meanwhile changes nothing.
+// Every number of the row -- current value, proposal, Edit field, applied
+// result and message -- is in that unit. Nothing is converted or relabelled.
+// `changed`: the reference was changed after this workout was evaluated, so
+// its proposal is out of date and can only be skipped. Before an answer is
+// applied the reference is read again and must still be exactly as captured.
+// Kept in memory only (never saved with the program).
+const progReviewRefs = new Map();
+function progReviewRefKind(r) { return r && r.adjustmentType === 'increaseTM' ? 'tm' : r && r.loadReferenceType === 'workingLoad' ? 'wl' : null; }
+function progReviewRefEntry(active, r) {
+  const k = progReviewRefKind(r), store = k === 'tm' ? active.trainingMaxes : k === 'wl' ? active.workingLoads : null;
+  return store && store[r.exerciseId] ? store[r.exerciseId] : null;
+}
+// A row's unit is known only while the reference still holds the value the row
+// is about (the value it proposes from, or for an applied row the value it
+// applied) and, for an undecided row, wasn't changed after the workout was
+// evaluated. Once known it is kept. When it can't be known (the reference
+// changed since), the row's old numbers are shown without a unit, never under
+// the reference's new unit.
+function progReviewRefCapture(active, pending) {
+  (pending.results || []).forEach((r, idx) => {
+    const k = progReviewRefKind(r); if (!k) return;
+    const key = pending.id + '|' + idx, prev = progReviewRefs.get(key);
+    const e = progReviewRefEntry(active, r);
+    const applied = r.decision && r.decision !== 'skipped';
+    const expected = applied ? (k === 'tm' ? r.appliedTM : r.appliedWorkingLoad) : (k === 'tm' ? r.currentTM : r.currentWorkingLoad);
+    const later = !applied && !!e && Number.isFinite(e.updatedAt) && Number.isFinite(pending.completedAt) && e.updatedAt > pending.completedAt;
+    const sameUnit = !(prev && prev.unit) || recordedUnitToApp(statsValueUnit(e && e.unit)) === prev.unit;
+    const holds = !!e && parseFloat(e.value) === expected && !later && sameUnit;
+    const unit = prev && prev.unit ? prev.unit : holds ? recordedUnitToApp(statsValueUnit(e.unit)) : null;
+    progReviewRefs.set(key, { unit, json: JSON.stringify(e), changed: !r.decision && !holds,
+      nowValue: e ? e.value : null, nowUnit: e ? recordedUnitToApp(statsValueUnit(e.unit)) : null });
+  });
+}
+// fresh = re-check against the program now (used when drawing); Apply/Edit use
+// the record from the last draw, so a change in between is caught.
+function progReviewRef(active, pending, idx, fresh) {
+  const key = pending.id + '|' + idx;
+  if (fresh || !progReviewRefs.has(key)) progReviewRefCapture(active, pending);
+  return progReviewRefs.get(key) || null;
+}
+
 function showProgressionReview(active, pendingEntry) {
   progReviewActiveId = active.id;
   progReviewPendingId = pendingEntry.id;
+  progReviewRefCapture(active, pendingEntry);
   renderProgressionReview();
   openModal('modal-progression-review');
 }
@@ -3987,7 +3992,10 @@ function renderProgressionReview() {
 }
 
 function buildProgressionReviewRow(r, idx, pending, active) {
-  const unit = appDb.unit === 'kg' ? 'kg' : 'lb';
+  // Training Max / Working Load rows: the reference's own unit, captured when the
+  // review opened. Fixed-increment rows: the account unit, as before.
+  const ref = progReviewRefKind(r) ? progReviewRef(active, pending, idx, true) : null;
+  const unit = ref ? (ref.unit || '') : (appDb.unit === 'kg' ? 'kg' : 'lb');   // '' = not knowable any more (shown without a unit)
   const evalLabel = r.evaluationType === 'volume' ? 'Volume Total' : r.evaluationType === 'gateway' ? 'Gateway Set' : 'Strict Match';
   const statusColor = r.status === 'passed' ? 'var(--green)' : r.status === 'failed' ? 'var(--red)' : 'var(--text3)';
   const statusLabel = r.status === 'passed' ? 'Passed' : r.status === 'failed' ? 'Failed' : 'Not Evaluable';
@@ -4002,6 +4010,7 @@ function buildProgressionReviewRow(r, idx, pending, active) {
     if (isTM) refLine = `<div class="prog-review-detail" style="margin-top:4px">Training Max: ${r.currentTM} → ${r.suggestedTM} ${unit}</div>`;
     else if (isWL) refLine = `<div class="prog-review-detail" style="margin-top:4px">Working Load: ${r.currentWorkingLoad} → ${r.suggestedWorkingLoad} ${unit}</div>`;
     detailHtml = `<div class="prog-review-detail">${targetLine}</div>${refLine}`;
+    if (ref && ref.changed && !r.decision) detailHtml += `<div class="prog-review-detail" data-testid="prog-review-stale" style="margin-top:4px;color:var(--text3)">The ${isTM ? 'Training Max' : 'Working Load'} was changed after this workout (now ${ref.nowValue == null ? 'removed' : escapeHtml(String(ref.nowValue)) + ' ' + ref.nowUnit}), so this suggestion is out of date. Skip it; nothing else changes.</div>`;
   } else {
     detailHtml = `<div class="prog-review-detail">${escapeHtml(r.message || '')}</div>`;
   }
@@ -4021,7 +4030,9 @@ function buildProgressionReviewRow(r, idx, pending, active) {
     else tagText = noMatch ? 'No matching future sets found' : `Applied: +${r.appliedIncrease} ${unit} to ${r.affectedSetCount} set${r.affectedSetCount !== 1 ? 's' : ''}`;
     controlsHtml = `<div class="${tagClass}">${tagText}</div>`;
   } else if (r.status === 'passed' && canSuggest) {
-    if (active.status === 'complete') {
+    if (ref && ref.changed) {
+      controlsHtml = `<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn btn-ghost btn-sm" onclick="skipProgressionSuggestion('${pending.id}',${idx})">Skip</button></div>`;
+    } else if (active.status === 'complete') {
       controlsHtml = `<div class="prog-review-detail" style="color:var(--text3);font-style:italic;margin-top:6px">Program complete — no future sessions to update.</div>`;
     } else if (r._editing) {
       if (isTM) {
@@ -4137,7 +4148,19 @@ function runProgressionDecision(pendingId, idx, customValue) {
     return;
   }
 
-  if (r.adjustmentType === 'increaseTM') {
+  // Training Max / Working Load: the reference must still be exactly as it was
+  // when the review opened (value and unit); otherwise nothing is applied.
+  const kind = progReviewRefKind(r);
+  if (kind) {
+    const ref = progReviewRef(active, pending, idx), label = kind === 'tm' ? 'Training Max' : 'Working Load';
+    if (!ref || ref.changed || !ref.unit || JSON.stringify(progReviewRefEntry(active, r)) !== ref.json) {
+      showToast(`The ${label} changed elsewhere while this was open. Nothing was applied; the review now shows the current value.`, 'error');
+      delete r._editing; progReviewRefCapture(active, pending); renderProgressionReview();
+      return;
+    }
+    if (kind === 'tm') runTMProgressionDecision(active, pending, r, customValue, ref.unit);
+    else runWorkingLoadProgressionDecision(active, pending, r, customValue, ref.unit);
+  } else if (r.adjustmentType === 'increaseTM') {
     runTMProgressionDecision(active, pending, r, customValue);
   } else if (r.loadReferenceType === 'workingLoad') {
     runWorkingLoadProgressionDecision(active, pending, r, customValue);
@@ -4171,7 +4194,7 @@ function runLoadProgressionDecision(active, pending, r, customIncrease) {
 
 // customTM (when set) is the user's edited NEW Training Max value directly —
 // not an increment — per the Build 5 spec's preferred Edit UX.
-function runTMProgressionDecision(active, pending, r, customTM) {
+function runTMProgressionDecision(active, pending, r, customTM, refUnit) {
   const newTM = (customTM != null && !isNaN(customTM) && customTM > 0) ? customTM : r.suggestedTM;
   if (newTM == null) return;
   const previousTM = r.currentTM;
@@ -4181,7 +4204,10 @@ function runTMProgressionDecision(active, pending, r, customTM) {
 
   // Reuses the same active-instance TM storage as the Build 4 manual edit control —
   // there is only ever one Training Max per exercise per active instance.
-  setActiveTrainingMax(active, r.exerciseId, newTM);
+  // In the unit of the Training Max it replaces, the unit the review showed (no unit = pounds, C1); never relabels a number.
+  const prevTMEntry = active && active.trainingMaxes ? active.trainingMaxes[r.exerciseId] : null;
+  const tmUnit = refUnit || recordedUnitToApp(statsValueUnit(prevTMEntry && prevTMEntry.unit));
+  setActiveTrainingMax(active, r.exerciseId, newTM, tmUnit);
 
   r.decision = (customTM != null && customTM !== r.suggestedTM) ? 'edited' : 'applied';
   r.appliedTM = newTM;
@@ -4191,15 +4217,14 @@ function runTMProgressionDecision(active, pending, r, customTM) {
   logProgressionDecision(active, pending, r, { previousTM, appliedTM: newTM, futureSessionCount });
   fsSaveProgram(active);
 
-  const unit = appDb.unit === 'kg' ? 'kg' : 'lb';
-  showToast(`Applied: TM updated to ${newTM} ${unit}`, 'success');
+  showToast(`Applied: TM updated to ${newTM} ${tmUnit}`, 'success');
 }
 
 // customWL (when set) is the user's edited NEW Working Load value directly — not
 // an increment — matching the same Edit UX used for Training Max. Never touches
 // active.microcycles or any future set's stored percent/weight — only the single
 // active.workingLoads[exerciseId] value that future occurrences resolve from.
-function runWorkingLoadProgressionDecision(active, pending, r, customWL) {
+function runWorkingLoadProgressionDecision(active, pending, r, customWL, refUnit) {
   const newWL = (customWL != null && !isNaN(customWL) && customWL > 0) ? customWL : r.suggestedWorkingLoad;
   if (newWL == null) return;
   const previousWorkingLoad = r.currentWorkingLoad;
@@ -4207,7 +4232,9 @@ function runWorkingLoadProgressionDecision(active, pending, r, customWL) {
     (session.exercises || []).some(ex => ex.exerciseId === r.exerciseId && isWorkingLoadEligibleExercise(ex))
   ).length;
 
-  applyWorkingLoadSuggestion(active, r.exerciseId, newWL);
+  const prevWLEntry = active && active.workingLoads ? active.workingLoads[r.exerciseId] : null;
+  const wlUnit = refUnit || recordedUnitToApp(statsValueUnit(prevWLEntry && prevWLEntry.unit));
+  applyWorkingLoadSuggestion(active, r.exerciseId, newWL, wlUnit);
 
   r.decision = (customWL != null && customWL !== r.suggestedWorkingLoad) ? 'edited' : 'applied';
   r.appliedWorkingLoad = newWL;
@@ -4217,8 +4244,7 @@ function runWorkingLoadProgressionDecision(active, pending, r, customWL) {
   logProgressionDecision(active, pending, r, { previousWorkingLoad, appliedWorkingLoad: newWL, futureSessionCount });
   fsSaveProgram(active);
 
-  const unit = appDb.unit === 'kg' ? 'kg' : 'lb';
-  showToast(`Applied: Working Load updated to ${newWL} ${unit}`, 'success');
+  showToast(`Applied: Working Load updated to ${newWL} ${wlUnit}`, 'success');
 }
 
 function skipProgressionSuggestion(pendingId, idx) {
@@ -4380,7 +4406,7 @@ function openExHistoryModal(exId) {
   body.innerHTML = workoutsWithEx.map(w => {
     const ex = w.exercises.find(e => e.exerciseId === exId); const d = new Date(w.date).toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric',year:'numeric'});
     const performedSets = ex.sets.filter(planRunSetHasRecordedPerformance);
-    return `<div style="margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--border)"><div style="font-family:var(--font-display);font-size:16px;font-weight:800;color:var(--accent);margin-bottom:6px">${w.name}</div><div style="font-size:13px;color:var(--text3);margin-bottom:8px">${d}</div>${performedSets.map((s,i)=>{ const line=`Set ${i+1}: ${formatPerformedSetLine(s, w)}`; return `<div class="history-set-line">${line}</div>`; }).join('')}</div>`;
+    return `<div style="margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--border)"><div style="font-family:var(--font-display);font-size:16px;font-weight:800;color:var(--accent);margin-bottom:6px">${w.name}</div><div style="font-size:13px;color:var(--text3);margin-bottom:8px">${d}</div>${performedSets.map((s,i)=>{ const line=`Set ${i+1}: ${formatPerformedSetLine(s, w, exId)}`; return `<div class="history-set-line">${line}</div>`; }).join('')}</div>`;
   }).join('');
   openModal('modal-ex-history');
 }
@@ -4431,7 +4457,7 @@ function getWorkoutHighlights(w) {
       // prefilled target (e.g. a planned "135 x 5" never actually done)
       // previously could be shown here as if it had been lifted.
       if (!planRunSetHasRecordedPerformance(s)) continue;
-      if (isWeighted && s.weight && +s.weight > 0 && s.reps && +s.reps > 0) { const v = calc1RM(+s.weight, +s.reps); if (v > bestVal) { bestVal = v; bestSet = s; } }
+      if (isWeighted) { const ev = statsSetEvidence(w, e, 0, s, 0, 'weighted', statsFormula()); if (ev && (bestSet === null || bestVal === -1 || IronStatsExact.cmp(ev.e, bestVal) > 0)) { bestVal = ev.e; bestSet = s; } }
       else if (isBW && s.reps && +s.reps > 0) { if (+s.reps > bestVal) { bestVal = +s.reps; bestSet = s; } }
       else if (isTime && s.time && +s.time > 0) { if (+s.time > bestVal) { bestVal = +s.time; bestSet = s; } }
     }
@@ -4471,8 +4497,9 @@ function loadHistoryThenRender(renderFn) {
 }
 
 let historyPageSize = 20, historyShown = 20;
-function renderHistory() { renderHistoryStats(); historyShown = historyPageSize; renderHistoryList(); }
+function renderHistory() { statsInvalidate(); renderHistoryStats(); historyShown = historyPageSize; renderHistoryList(); }
 function renderHistoryList() {
+  statsInvalidate();
   const wks = [...appDb.workouts]; const list = document.getElementById('history-list');
   if (!wks.length) { list.innerHTML = '<div class="empty-state"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><polyline points="12 8 12 12 14 14"/><path d="M3.05 11a9 9 0 1 0 .5-4"/></svg><h3>No Workouts Found</h3><p>Start logging to see history here</p></div>'; return; }
   const visible = wks.slice(0, historyShown);
@@ -4577,13 +4604,15 @@ function workoutHistoryCard(w, compact=false) {
   // DUPLICATE WEIGHT-PR CORRECTION: stored isPR flags are counted through
   // the one first-new-maximum rule (storedWorkoutPRSets, read-only), so an
   // older workout saved with four PR:70 flags counts one PR.
-  const prSets = storedWorkoutPRSets(w);
-  const new1rmSets = storedWorkoutNew1RMSets(w); // duplicate E1RM correction (read-only)
-  const prs = w.exercises.reduce((a,e)=>a+e.sets.filter(s=>planRunSetHasRecordedPerformance(s) && prSets.has(s)).length,0); const new1rms = w.exercises.reduce((a,e)=>a+e.sets.filter(s=>planRunSetHasRecordedPerformance(s) && new1rmSets.has(s)).length,0);
+  // PR-E1RM-SPEC-R4 §5.4: derived from the whole chronological history, read-only.
+  const wb = storedWorkoutBadges(w);
+  const countOf = key => { let n = 0; wb.forEach(b => { if (b[key]) n++; }); return n; };
+  const prs = countOf('pr'), new1rms = countOf('e1'), actual1rms = countOf('one');
   const wid = w.id;
   const prBadge = prs > 0 ? `<span class="recent-badge recent-badge-pr">${prs} PR'S</span>` : '';
   const e1rmBadge = new1rms > 0 ? `<span class="recent-badge recent-badge-1rm">${new1rms} New E1RM${new1rms > 1 ? "'S" : ''}</span>` : '';
-  const badges = prBadge || e1rmBadge ? `<div class="recent-card-badges">${prBadge}${e1rmBadge}</div>` : '';
+  const oneBadge = actual1rms > 0 ? `<span class="recent-badge recent-badge-pr recent-badge-actual1rm" data-testid="card-badge-1rm">${actual1rms} New 1RM${actual1rms > 1 ? "'S" : ''}</span>` : '';
+  const badges = prBadge || e1rmBadge || oneBadge ? `<div class="recent-card-badges">${prBadge}${e1rmBadge}${oneBadge}</div>` : '';
   const metaParts = [`${exercisesWithWork} Exercises`, `${sets} Sets`]; if (dur) metaParts.push(dur);
   const metaHtml = `<div class="recent-card-meta">${metaParts.join('<span class="recent-meta-dot">•</span>')}</div>`;
   if (compact) {
@@ -4625,9 +4654,9 @@ function histProgToggle(btn, ev) {
   box.classList.toggle('open', open);
 }
 function buildRecentExpandedHtml(wid) {
+  statsInvalidate();
   const w = appDb.workouts.find(x => x.id === wid); if (!w) return '';
-  const prSets = storedWorkoutPRSets(w); // duplicate weight-PR correction (read-only)
-  const new1rmSets = storedWorkoutNew1RMSets(w); // duplicate E1RM correction (read-only)
+  const wb = storedWorkoutBadges(w);   // PR-E1RM-SPEC-R4 §5.4: derived, read-only
   // UNPERFORMED-EXERCISE HISTORY CORRECTION: an exercise with no
   // genuinely performed Set (shared predicate) is no longer rendered at all
   // -- previously its name row still appeared with an empty set list (the
@@ -4654,8 +4683,9 @@ function buildRecentExpandedHtml(wid) {
     const setsHtml = e.sets.filter(planRunSetHasRecordedPerformance).map(s => {
       let weightStr = '', xStr = '', repsStr = '';
       // STAGE 4a: a workout that recorded its unit shows it ("100 kg"); older workouts as today.
-      if (s.weight && +s.weight > 0) { weightStr = workoutUnitState(w) === 'none' ? `${s.weight}` : `${s.weight} ${workoutUnitLabel(w)}`; xStr = '×'; repsStr = `${s.reps||s.time||'—'}`; }
-      else if (s.reps) { weightStr = 'BW'; xStr = '×'; repsStr = `${s.reps}`; }
+      // Plus the account-unit equivalent when the workout's unit differs (§7.8).
+      if (s.weight && +s.weight > 0) { weightStr = historyWeightText(w, s.weight); xStr = '×'; repsStr = `${s.reps||s.time||'—'}`; }
+      else if (s.reps) { weightStr = statsLoadKind(e.exerciseId) === 'weighted' ? historyWeightText(w, 0) : 'BW'; xStr = '×'; repsStr = `${s.reps}`; }   // §3.4: "0 lbs × 8" for a weighted exercise
       else if (s.time) { weightStr = `${s.time}s`; }
       // DERIVED-FLAG CORRECTION (this round): defensive backstop, same
       // reasoning as workoutHistoryCard's own PR/new-E1RM counts above --
@@ -4666,9 +4696,13 @@ function buildRecentExpandedHtml(wid) {
       // the write-side correction) is the only thing standing between a
       // stale flag and a visible badge.
       const qualifiesForBadge = planRunSetHasRecordedPerformance(s);
-      const prBadge = qualifiesForBadge && prSets.has(s) ? `<span class="recent-badge recent-badge-pr" style="font-size:10px;padding:1px 6px;display:inline-block;min-width:72px;text-align:center">PR: ${s.weight}</span>` : `<span style="display:inline-block;min-width:72px"></span>`;
-      const e1rmBadge = qualifiesForBadge && new1rmSets.has(s) && s.weight && s.reps ? `<span class="recent-badge recent-badge-1rm" style="font-size:10px;padding:1px 6px;display:inline-block;min-width:72px;text-align:center">E1RM: ${Math.round(calc1RM(+s.weight,+s.reps))}</span>` : (qualifiesForBadge && s.isPR ? `<span style="display:inline-block;min-width:72px"></span>` : '');
-      return `<div class="recent-set-row"><span class="recent-set-weight">${weightStr}</span><span class="recent-set-x">${xStr}</span><span class="recent-set-reps">${repsStr}</span><span class="recent-set-badges">${prBadge}${e1rmBadge}</span></div>`;
+      const bd = qualifiesForBadge ? wb.get(s) : null;
+      const pill = (cls, text, tid) => `<span class="recent-badge ${cls}"${tid ? ` data-testid="${tid}"` : ''} style="font-size:10px;padding:1px 6px;display:inline-block;min-width:72px;text-align:center">${text}</span>`;
+      const gap = `<span style="display:inline-block;min-width:72px"></span>`;
+      const prBadge = bd && bd.pr ? pill('recent-badge-pr', `PR: ${escapeHtml(String(s.weight).trim())}`) : gap;
+      const e1rmBadge = bd && bd.e1 ? pill('recent-badge-1rm', `E1RM: ${IronStatsExact.fixed(IronStatsExact.gramsTo(bd.ev.e, bd.ev.unit), 1)}`) : (bd && bd.one ? gap : '');
+      const oneBadge = bd && bd.one ? pill('recent-badge-pr recent-badge-actual1rm', `1RM: ${escapeHtml(String(s.weight).trim())}`, 'hist-badge-1rm') : '';
+      return `<div class="recent-set-row"><span class="recent-set-weight">${weightStr}</span><span class="recent-set-x">${xStr}</span><span class="recent-set-reps">${repsStr}</span><span class="recent-set-badges">${prBadge}${e1rmBadge}${oneBadge}</span></div>`;
     }).join('');
     return `<div class="recent-ex-block"><div class="recent-ex-name-row"><span class="recent-ex-num">${shownNum}</span><span class="recent-ex-name">${name}</span>${videoIcon}</div><div class="recent-ex-sets">${setsHtml}</div></div>`;
   }).join('');
@@ -4795,7 +4829,7 @@ function programCard(prog) {
 }
 function buildTMSummary(prog) {
   if (!prog.trainingMaxes||!Object.keys(prog.trainingMaxes).length) return '';
-  const lines = Object.entries(prog.trainingMaxes).map(([exId,tmData])=>{ const ex=getExercise(exId); const name=ex?ex.name:exId; if(tmData.value)return`${name}: TM ${tmData.value}${appDb.unit}`; if(tmData.repGoalBase!=null)return`${name}: Base ${tmData.repGoalBase}${appDb.unit} (${tmData.repGoalTarget} reps)`; return null; }).filter(Boolean);
+  const lines = Object.entries(prog.trainingMaxes).map(([exId,tmData])=>{ const ex=getExercise(exId); const name=ex?ex.name:exId; const u=recordedUnitToApp(statsValueUnit(tmData.unit)); /* the Training Max's own unit (no unit = pounds, C1) */ if(tmData.value)return`${name}: TM ${tmData.value}${u}`; if(tmData.repGoalBase!=null)return`${name}: Base ${tmData.repGoalBase}${u} (${tmData.repGoalTarget} reps)`; return null; }).filter(Boolean);
   if (!lines.length) return '';
   return `<div style="margin-top:8px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px"><div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:var(--accent2);margin-bottom:6px">Training Maxes / Baselines</div>${lines.map(l=>`<div style="font-size:13px;color:var(--text2);margin-bottom:3px">${l}</div>`).join('')}</div>`;
 }
@@ -4874,9 +4908,9 @@ function openCopyModal(workoutId){copyWorkoutId=workoutId;copyFormat='phpbb';upd
 function setCopyFormat(fmt){copyFormat=fmt;updateCopyBtns();renderCopyOutput();}
 function updateCopyBtns(){document.getElementById('copy-btn-txt').className=`btn btn-sm ${copyFormat==='txt'?'btn-primary':'btn-secondary'}`;document.getElementById('copy-btn-phpbb').className=`btn btn-sm ${copyFormat==='phpbb'?'btn-primary':'btn-secondary'}`;}
 function renderCopyOutput(){
+  statsInvalidate();
   const w=appDb.workouts.find(x=>x.id===copyWorkoutId);if(!w)return;
-  const prSets=storedWorkoutPRSets(w); // duplicate weight-PR correction: Export reads PRs through the same rule (read-only)
-  const new1rmSets=storedWorkoutNew1RMSets(w); // duplicate E1RM correction: same, for New E1RM (read-only)
+  const wb=storedWorkoutBadges(w); // PR-E1RM-SPEC-R4 §5.4: derived badges, read-only
   const d=new Date(w.date).toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric',year:'numeric'});
   let out='';
   // PARTIAL-WORKOUT CORRECTION ROUND 4 (finding 1) -- both branches
@@ -4895,23 +4929,28 @@ function renderCopyOutput(){
   // (previously its name heading was still printed with nothing under it).
   if(copyFormat==='txt'){
     out+=`${w.name.toUpperCase()}\n${d}\n`;if(w.duration)out+=`Duration: ${fmtDuration(w.duration)}\n`;out+='─'.repeat(40)+'\n\n';
-    w.exercises.forEach(e=>{const performedSets=e.sets.filter(planRunSetHasRecordedPerformance);if(!performedSets.length)return;const ex=getExercise(e.exerciseId);out+=`${ex?ex.name.toUpperCase():e.exerciseId}\n`;const{bestPRIdx,bestE1RMIdx,bestPRWeight,bestE1RM}=getBestPRAndE1RM({sets:performedSets.map(s=>Object.assign({},s,{isPR:prSets.has(s),isNew1RM:new1rmSets.has(s)}))});performedSets.forEach((s,si)=>{let line=formatSetStr(s,w);const parts=[];if(si===bestPRIdx)parts.push(`PR=${bestPRWeight}${workoutUnitLabel(w)}`);if(si===bestE1RMIdx)parts.push(`E1RM=${Math.round(bestE1RM)}${workoutUnitLabel(w)}`);if(parts.length)line+=` - ${parts.join(' / ')}`;out+=line+'\n';});const pv=e.perfVideos||[];if(pv.length)out+=pv.join('\n')+'\n';out+='\n';});
+    w.exercises.forEach(e=>{const performedSets=e.sets.filter(planRunSetHasRecordedPerformance);if(!performedSets.length)return;const ex=getExercise(e.exerciseId);out+=`${ex?ex.name.toUpperCase():e.exerciseId}\n`;const parts=exportBadgeParts(w,performedSets,wb);performedSets.forEach(s=>{let line=formatSetStr(s,w,e.exerciseId);const p=parts.get(s);if(p&&p.length)line+=` - ${p.join(' / ')}`;out+=line+'\n';});const pv=e.perfVideos||[];if(pv.length)out+=pv.join('\n')+'\n';out+='\n';});
   } else {
     out+=`[u][size=200]${w.name}[/size][/u]\n[i]${d}[/i]\n`;if(w.duration)out+=`[i]Duration: ${fmtDuration(w.duration)}[/i]\n`;out+='\n';
-    w.exercises.forEach(e=>{const performedSets=e.sets.filter(planRunSetHasRecordedPerformance);if(!performedSets.length)return;const ex=getExercise(e.exerciseId);out+=`[b][size=125]${ex?ex.name:e.exerciseId}[/b][/size]\n`;const{bestPRIdx,bestE1RMIdx,bestPRWeight,bestE1RM}=getBestPRAndE1RM({sets:performedSets.map(s=>Object.assign({},s,{isPR:prSets.has(s),isNew1RM:new1rmSets.has(s)}))});performedSets.forEach((s,si)=>{let line=formatSetStr(s,w);const parts=[];if(si===bestPRIdx)parts.push(`PR=${bestPRWeight}${workoutUnitLabel(w)}`);if(si===bestE1RMIdx)parts.push(`E1RM=${Math.round(bestE1RM)}${workoutUnitLabel(w)}`);if(parts.length)line+=` - ${parts.join(' / ')}`;out+=line+'\n';});const pv=e.perfVideos||[];if(pv.length)out+=pv.join('\n')+'\n';out+='\n';});
+    w.exercises.forEach(e=>{const performedSets=e.sets.filter(planRunSetHasRecordedPerformance);if(!performedSets.length)return;const ex=getExercise(e.exerciseId);out+=`[b][size=125]${ex?ex.name:e.exerciseId}[/b][/size]\n`;const parts=exportBadgeParts(w,performedSets,wb);performedSets.forEach(s=>{let line=formatSetStr(s,w,e.exerciseId);const p=parts.get(s);if(p&&p.length)line+=` - ${p.join(' / ')}`;out+=line+'\n';});const pv=e.perfVideos||[];if(pv.length)out+=pv.join('\n')+'\n';out+='\n';});
   }
   document.getElementById('copy-output').textContent=out;
 }
 // STAGE 4a: with its workout `w`, a recorded unit is shown as recorded (no unit: as today).
-function formatSetStr(s,w){if(s.weight&&+s.weight>0)return`- ${s.weight}${w?workoutUnitLabel(w):appDb.unit} x ${s.reps||s.time||'?'}`;if(s.reps)return`- BW x ${s.reps}`;if(s.time)return`- ${s.time}s`;return'- —';}
-// DERIVED-FLAG CORRECTION (this round): hardened internally with the same
-// shared predicate, even though both of this function's current callers
-// (renderCopyOutput, below) already pre-filter their input to
-// performedSets before calling this -- an explicit internal gate here
-// means a future caller that forgets to pre-filter cannot silently count
-// a stale flag on an unchecked Set, rather than relying solely on every
-// caller remembering to filter first.
-function getBestPRAndE1RM(ex){let bestPRIdx=-1,bestPRWeight=0,bestE1RMIdx=-1,bestE1RM=0;ex.sets.forEach((s,si)=>{if(!planRunSetHasRecordedPerformance(s))return;if(s.isPR&&+s.weight>bestPRWeight){bestPRWeight=+s.weight;bestPRIdx=si;}if(s.isNew1RM&&s.weight&&s.reps){const v=calc1RM(+s.weight,+s.reps);if(v>bestE1RM){bestE1RM=v;bestE1RMIdx=si;}}});return{bestPRIdx,bestE1RMIdx,bestPRWeight,bestE1RM};}
+function formatSetStr(s,w,exId){if(s.weight&&+s.weight>0)return`- ${s.weight}${w?workoutUnitLabel(w):appDb.unit} x ${s.reps||s.time||'?'}`;if(s.reps&&exId&&statsLoadKind(exId)==='weighted')return`- 0${w?workoutUnitLabel(w):appDb.unit} x ${s.reps}`;if(s.reps)return`- BW x ${s.reps}`;if(s.time)return`- ${s.time}s`;return'- —';}
+// Export annotations for one exercise row (PR-E1RM-SPEC-R4 §5.4): on the
+// highest badged set of each kind in the row -- PR (heaviest, as logged),
+// E1RM (estimate, 1 decimal) and 1RM (an actual single). Map set -> [text].
+function exportBadgeParts(w, performedSets, wb) {
+  const X = IronStatsExact, out = new Map(), lab = workoutUnitLabel(w);
+  const pick = (key, val) => { let best = null; performedSets.forEach(s => { const b = wb.get(s); if (b && b[key] && (!best || X.cmp(val(b.ev), val(best.ev)) > 0)) best = { s, ev: b.ev }; }); return best; };
+  const add = (hit, text) => { if (!hit) return; if (!out.has(hit.s)) out.set(hit.s, []); out.get(hit.s).push(text); };
+  const pr = pick('pr', ev => ev.g), e1 = pick('e1', ev => ev.e), one = pick('one', ev => ev.g);
+  add(pr, pr && `PR=${String(pr.s.weight).trim()}${lab}`);
+  add(e1, e1 && `E1RM=${X.fixed(X.gramsTo(e1.ev.e, e1.ev.unit), 1)}${lab}`);
+  add(one, one && `1RM=${String(one.s.weight).trim()}${lab}`);
+  return out;
+}
 function copyToClipboard(){navigator.clipboard.writeText(document.getElementById('copy-output').textContent).then(()=>showToast('Copied to clipboard','success')).catch(()=>showToast('Select text manually to copy','error'));}
 
 // ==================== MODALS ====================
@@ -5009,7 +5048,10 @@ async function runExport(){
   showToast('Preparing export...', '');
   try {
     const importedSets = await ensureImportedSetsLoaded('export');
-    const rows=['date,workout_name,exercise_name,set_number,weight,reps,rpe,duration_seconds,notes'];
+    // PR-E1RM-SPEC-R4 §6: export carries each value's unit and its derived badges
+    // (two columns at the end; Import reads only the columns before them).
+    statsInvalidate();
+    const rows=['date,workout_name,exercise_name,set_number,weight,reps,rpe,duration_seconds,notes,unit,badges'];
     // PARTIAL-WORKOUT CORRECTION ROUND 4 (finding 1) -- previously exported
     // EVERY stored Set unconditionally (set_number=si+1, with empty
     // weight/reps for a blank/untouched canonical placeholder). Now
@@ -5020,8 +5062,8 @@ async function runExport(){
     // (export is one-way/read-only -- confirmed no import path writes back
     // into this same canonical workout) while nothing untouched is ever
     // presented as performed work.
-    appDb.workouts.forEach(w=>{const d=new Date(w.date);const dateStr=`${d.getMonth()+1}/${d.getDate()}/${d.getFullYear()}`;const dur=w.duration||'';w.exercises.forEach(e=>{const ex=getExercise(e.exerciseId);const exName=ex?ex.name:e.exerciseId;e.sets.filter(planRunSetHasRecordedPerformance).forEach((s,si)=>{rows.push([dateStr,csvEscape(w.name),csvEscape(exName),si+1,s.weight||'',s.reps||s.time||'',s.rpe||'',si===0?dur:'',''].join(','));});});});
-    importedSets.forEach(s=>{const d=new Date(s.date);const dateStr=`${d.getMonth()+1}/${d.getDate()}/${d.getFullYear()}`;const ex=getExercise(s.exerciseId);rows.push([dateStr,csvEscape(s.workoutName||''),csvEscape(ex?ex.name:s.exerciseId),s.setNumber||'',s.weight||'',s.reps||'','','',''].join(','));});
+    appDb.workouts.forEach(w=>{const d=new Date(w.date);const dateStr=`${d.getMonth()+1}/${d.getDate()}/${d.getFullYear()}`;const dur=w.duration||'';const wb=storedWorkoutBadges(w);const wu=statsWorkoutUnit(w)||'';w.exercises.forEach(e=>{const ex=getExercise(e.exerciseId);const exName=ex?ex.name:e.exerciseId;e.sets.filter(planRunSetHasRecordedPerformance).forEach((s,si)=>{const b=wb.get(s);const bt=b?[b.pr?'PR':'',b.e1?'E1RM':'',b.one?'1RM':''].filter(Boolean).join(' '):'';rows.push([dateStr,csvEscape(w.name),csvEscape(exName),si+1,s.weight||'',s.reps||s.time||'',s.rpe||'',si===0?dur:'','',s.weight?wu:'',bt].join(','));});});});
+    importedSets.forEach(s=>{const d=new Date(s.date);const dateStr=`${d.getMonth()+1}/${d.getDate()}/${d.getFullYear()}`;const ex=getExercise(s.exerciseId);rows.push([dateStr,csvEscape(s.workoutName||''),csvEscape(ex?ex.name:s.exerciseId),s.setNumber||'',s.weight||'',s.reps||'','','','',s.weight?STATS_INTERPRETATION.legacyUnit:'',''].join(','));});
     const today=new Date();const datePart=`${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
     triggerDownload(rows.join('\n'),`ironlog-export-${datePart}.csv`,'text/csv');
     closeModal('modal-import-export');

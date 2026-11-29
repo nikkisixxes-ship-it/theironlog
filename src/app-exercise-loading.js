@@ -318,6 +318,6 @@ function elSummaryText(exId) {
   else if (a.source === 'direct') parts.push(elDirectText(a.direct));
   else parts.push('Not set');
   if (r.minimum) parts.push(`minimum ${elFmt(r.minimum.value)} ${r.minimum.unit}`);
-  if (r.implements) parts.push(r.implements === 1 ? 'one implement' : 'two implements' + (r.defaultBasis ? (r.defaultBasis === 'total' ? ', combined' : ', per implement') : ''));
+  // PR-E1RM-SPEC-R4 §10: the implement count and basis are stored but not shown or used.
   return parts.join(' · ');
 }

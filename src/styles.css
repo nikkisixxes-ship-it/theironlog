@@ -702,6 +702,9 @@ input[type=number]::-webkit-outer-spin-button, input[type=number]::-webkit-inner
    button instead of running past the dialog edge. */
 #confirm-box .btns .btn { min-width: 0; white-space: normal; justify-content: center; text-align: center; line-height: 1.2; }
 
+/* Small explanatory line under a figure or a row */
+.rec-key { font-size: 11px; color: var(--text3); margin: 2px 0 6px; }
+
 /* Copy output */
 .copy-output { background: var(--surface2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 14px; font-size: 14px; line-height: 1.7; white-space: pre-wrap; font-family: monospace; color: var(--text); max-height: 300px; overflow-y: auto; }
 .section-label { font-size: 12px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text3); padding: 0 16px; margin-bottom: 8px; }
@@ -1374,6 +1377,10 @@ input[type=number]::-webkit-outer-spin-button, input[type=number]::-webkit-inner
   text-align: right;
 }
 .prof-sethist-val { min-width: 0; overflow-wrap: anywhere; }
+.prof-sethist-badge { display: inline-block; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; padding: 1px 5px; margin-left: 4px; border-radius: 4px; }
+/* PR and actual-single 1RM: the PR green; E1RM: the E1RM blue used in HISTORY */
+.prof-sethist-badge-pr { background: rgba(46,213,115,0.15); color: var(--green); }
+.prof-sethist-badge-e1rm { background: rgba(71,200,255,0.15); color: #47c8ff; }
 .prof-sethist-more { text-align: center; padding: 4px 0 2px; }
 .prof-notes-text {
   font-size: 14px;
