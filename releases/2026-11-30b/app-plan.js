@@ -13778,26 +13778,15 @@ function planM3LineageForStage(lineage, stageWeeks, baseWeeks) {
   Object.keys(lineage.expectedDuplicationManifest || {}).forEach(function (id) { if (due(id)) out.expectedDuplicationManifest[id] = lineage.expectedDuplicationManifest[id]; });
   return any ? out : null;
 }
-// Keep the target's carried order keys in step with the stored program.
-function planM3RefreshOrderKeys(target, baseWeeks) {
-  var keys = {};
-  (baseWeeks || []).forEach(function (w) {
-    keys[w.planMicrocycleId] = w.planOrderKey;
-    (w.sessions || []).forEach(function (s) { keys[s.planSessionId] = s.planOrderKey; (s.exercises || []).forEach(function (e) { keys[e.planOpportunityId] = e.planOrderKey; (e.sets || []).forEach(function (x) { keys[x.planSetId] = x.planOrderKey; }); }); });
-  });
-  function set(o, id) { if (!o) return; if (id && Object.prototype.hasOwnProperty.call(keys, id) && planOrderKeyIsFinite(keys[id])) o.planOrderKey = keys[id]; }
-  (target.microcycles || []).forEach(function (w) {
-    set(w, w.planMicrocycleId);
-    (w.sessions || []).forEach(function (s) { set(s, s.planSessionId); (s.exercises || []).forEach(function (e) { set(e, e.planOpportunityId); (e.sets || []).forEach(function (x) { set(x, x.planSetId); }); }); });
-  });
-}
 // Put the target back on screen over a new stored base; it stays "unsaved"
 // unless the stored program already equals it (then the run is finished).
 function planM3StagedShowTarget(st, staged, storedEs) {
   var target = staged.target;
   if (storedEs && storedEs._priorCanonicalBase) {
+    // The target is kept exactly as the person left it (its carried order
+    // keys included): a step never rewrites it. Keys that went stale are
+    // harmless -- the order is the array order and the key rules keep it.
     target._priorCanonicalBase = storedEs._priorCanonicalBase;
-    planM3RefreshOrderKeys(target, storedEs._priorCanonicalBase.baseMicrocycles);
   }
   var base = target._priorCanonicalBase;
   var lin = planM3LineageForStage(staged.lineage, planM3StageWeeksOf(target), base ? base.baseMicrocycles : []);
