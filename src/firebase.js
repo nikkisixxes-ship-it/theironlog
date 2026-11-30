@@ -1598,7 +1598,8 @@ const fsPlanPersistence = (function () {
   // every approved V1 write path stamps clientSchemaGeneration: 1 (see the
   // Slice 4 harness's own basis fixtures, which cross-check this constant
   // against real written documents).
-  var TEMPLATE_SUMMARY_SUPPORTED_CLIENT_SCHEMA_GENERATIONS = Object.freeze({ 1: true });
+  // R1: accepts 1 (what every release, R1 included, writes on this projection) and 2.
+  var TEMPLATE_SUMMARY_SUPPORTED_CLIENT_SCHEMA_GENERATIONS = Object.freeze({ 1: true, 2: true });
 
   // Slice-4-local copy of the owner-only V1 authorityScope shape check --
   // same contract as app-plan.js's planReaderAuthorityScopeShapeValid, for
@@ -1938,9 +1939,11 @@ const fsPlanPersistence = (function () {
   // relative to any graph this codebase could ever have actually written --
   // this is a documented, independently-chosen defensive bound, not a
   // recomputation of a specific number the specification itself fixes.
+  // R1 (spec 10.1): 96 chunks, 9,600 entries, at most 1,000 distinct writer gateways.
   var READER_SAFETY_CAPS = Object.freeze({
-    maxManifestChunks: 64,
-    maxGraphEntries: 6400
+    maxManifestChunks: 96,
+    maxGraphEntries: 9600,
+    maxWriterGateways: 1000
   });
 
   var TEMPLATE_SUMMARY_PAGE_SIZE = 50;
@@ -1985,24 +1988,44 @@ const fsPlanPersistence = (function () {
   // go further). This still runs entirely inside the one bounded read-only
   // transaction attempt, rebuilt fresh (nothing carried over) on every
   // SDK-driven retry.
-  async function assembleTemplateReadDocs(transaction, ownerUid, templateId, requestedRevisionId, gates) {
+  // R1 (PLAN-SAVE-APPROACH3-SPEC revision 4): bounded parallel reads. Each
+  // reference is still gated before it is followed; independent reads of
+  // already-gated references are issued up to this many at a time.
+  var READER_MAX_READS_IN_FLIGHT = 32;
+  async function readerMapBounded(items, limit, fn) {
+    var results = new Array(items.length), next = 0;
+    async function worker() { while (next < items.length) { var i = next++; results[i] = await fn(items[i], i); } }
+    var workers = []; for (var w = 0; w < Math.min(limit, items.length); w++) workers.push(worker());
+    await Promise.all(workers);
+    return results;
+  }
+
+  // R1: the open is no longer one read-only transaction (spec 5.2). `reader`
+  // is { get(ref) -> snapshot }: plain server reads. The caller re-reads the
+  // program head at the end and retries once if a save committed meanwhile.
+  // trace (optional, R1 rev 1): set trace.templateSubjectRead = true once the head read has actually
+  // happened (whether the document exists or not), so the open can tell "head never read" from "head absent".
+  async function assembleTemplateReadDocs(reader, ownerUid, templateId, requestedRevisionId, gates, trace) {
     var isCurrentRead = (requestedRevisionId === null || requestedRevisionId === undefined);
 
     async function getData(recordType, recordId, label) {
       var ref = readerResolveDocRef(recordType, recordId, ownerUid, label);
-      var snap = await transaction.get(ref);
+      var snap = await reader.get(ref);
       return snap.exists ? snap.data() : null;
     }
 
     var schemaAuthority = null, templateSubject = null;
     var templateRevision = null, manifestRoot = null, manifestChunks = [], operation = null, gateway = null;
-    var childRevisions = {}, childSubjects = {};
+    var childRevisions = {}, childSubjects = {}, writerGateways = {};
+    var manifestFormat = 1;
 
     function freezeAndAssemble() {
       manifestChunks.forEach(function (mc) { if (mc.doc) Object.freeze(mc.doc); });
       Object.freeze(manifestChunks);
       Object.freeze(childRevisions);
       Object.freeze(childSubjects);
+      Object.keys(writerGateways).forEach(function (k) { if (writerGateways[k]) Object.freeze(writerGateways[k]); });
+      Object.freeze(writerGateways);
       if (schemaAuthority) Object.freeze(schemaAuthority);
       if (templateSubject) Object.freeze(templateSubject);
       if (templateRevision) Object.freeze(templateRevision);
@@ -2015,129 +2038,129 @@ const fsPlanPersistence = (function () {
         docs: Object.freeze({
           schemaAuthority: schemaAuthority, templateSubject: templateSubject, templateRevision: templateRevision,
           manifestRoot: manifestRoot, manifestChunks: manifestChunks, operation: operation, gateway: gateway,
-          childRevisions: childRevisions, childSubjects: childSubjects
+          childRevisions: childRevisions, childSubjects: childSubjects, writerGateways: writerGateways
         })
       });
     }
 
-    // ---- Stage 1: schema authority. Gates before the Template subject's
-    // own head reference is ever followed.
-    var schemaAuthoritySnap = await transaction.get(getSchemaAuthorityRef());
+    // Writer evidence: read each distinct gateway once (never the current one again).
+    async function readWriterGateways(ids) {
+      var todo = [];
+      ids.forEach(function (id) {
+        if (typeof id !== 'string' || !id || hasOwnKey(writerGateways, id) || todo.indexOf(id) !== -1) return;
+        if (gateway && id === gateway.gatewayId) { writerGateways[id] = gateway; return; }
+        todo.push(id);
+      });
+      if (Object.keys(writerGateways).length + todo.length > READER_SAFETY_CAPS.maxWriterGateways) {
+        throw new CanonicalPlanReaderIntegrityError('readCanonicalTemplate: distinct writer gateways exceed the maximum supported bound (' + READER_SAFETY_CAPS.maxWriterGateways + ')');
+      }
+      var docs = await readerMapBounded(todo, READER_MAX_READS_IN_FLIGHT, function (id) { return getData('planCommitGateway', id, 'readCanonicalTemplate: writerGatewayRef'); });
+      todo.forEach(function (id, i) { writerGateways[id] = docs[i]; });
+    }
+
+    // ---- Stage 1: schema authority.
+    var schemaAuthoritySnap = await reader.get(getSchemaAuthorityRef());
     schemaAuthority = schemaAuthoritySnap.exists ? schemaAuthoritySnap.data() : null;
-    if (gates.schemaAuthority(schemaAuthority)) {
-      return freezeAndAssemble();
-    }
+    if (gates.schemaAuthority(schemaAuthority)) return freezeAndAssemble();
 
-    // ---- Stage 2: exact Template subject. Gates (identity, owner,
-    // supported schema/encoding, current-read liveness, envelope) before
-    // its headRevisionId reference is ever followed into a templateRevision
-    // read.
+    // ---- Stage 2: exact Template subject.
     templateSubject = await getData('planTemplateSubject', templateId, 'readCanonicalTemplate: templateSubjectRef');
-    if (gates.templateSubject(templateSubject, ownerUid, templateId, !isCurrentRead)) {
-      return freezeAndAssemble();
-    }
-
+    if (trace) trace.templateSubjectRead = true;
+    if (gates.templateSubject(templateSubject, ownerUid, templateId, !isCurrentRead)) return freezeAndAssemble();
     var targetRevisionId = isCurrentRead
       ? (templateSubject && typeof templateSubject.headRevisionId === 'string' ? templateSubject.headRevisionId : null)
       : requestedRevisionId;
-    if (targetRevisionId === null) {
-      return freezeAndAssemble();
-    }
+    if (targetRevisionId === null) return freezeAndAssemble();
 
-    // ---- Stage 3: the selected Template revision. Gates before its
-    // operation/gateway/manifest references are followed.
+    // ---- Stage 3: the selected Template revision.
     templateRevision = await getData('planTemplateRevision', targetRevisionId, 'readCanonicalTemplate: templateRevisionRef');
-    if (gates.templateRevision(templateRevision, ownerUid, templateId, targetRevisionId)) {
-      return freezeAndAssemble();
-    }
+    if (gates.templateRevision(templateRevision, ownerUid, templateId, targetRevisionId)) return freezeAndAssemble();
+    manifestFormat = hasOwnKey(templateRevision, 'manifestFormat') ? templateRevision.manifestFormat : 1;
 
-    if (typeof templateRevision.createdByOperationId === 'string' && templateRevision.createdByOperationId) {
-      operation = await getData('canonicalOperation', templateRevision.createdByOperationId, 'readCanonicalTemplate: operationRef');
-    }
-    if (typeof templateRevision.gatewayId === 'string' && templateRevision.gatewayId) {
-      gateway = await getData('planCommitGateway', templateRevision.gatewayId, 'readCanonicalTemplate: gatewayRef');
-    }
+    var opGw = await Promise.all([
+      (typeof templateRevision.createdByOperationId === 'string' && templateRevision.createdByOperationId) ? getData('canonicalOperation', templateRevision.createdByOperationId, 'readCanonicalTemplate: operationRef') : null,
+      (typeof templateRevision.gatewayId === 'string' && templateRevision.gatewayId) ? getData('planCommitGateway', templateRevision.gatewayId, 'readCanonicalTemplate: gatewayRef') : null
+    ]);
+    operation = opGw[0]; gateway = opGw[1];
 
-    // ---- Stage 4: operation and gateway. Gates before the manifest
-    // reference is followed (also named by templateRevision, but every
-    // downstream chunk cross-checks operationId/gatewayId provenance, so
-    // both must already be established as genuine).
-    if (gates.operationGateway(operation, gateway, ownerUid, templateId, templateRevision)) {
-      return freezeAndAssemble();
-    }
+    // ---- Stage 4: operation and gateway.
+    if (gates.operationGateway(operation, gateway, ownerUid, templateId, templateRevision)) return freezeAndAssemble();
+    writerGateways[gateway.gatewayId] = gateway;
 
     if (typeof templateRevision.manifestId === 'string' && templateRevision.manifestId) {
       manifestRoot = await getData('planGraphManifest', templateRevision.manifestId, 'readCanonicalTemplate: manifestRootRef');
     }
-
-    // ---- Stage 5: the manifest root. Gates before any chunk ID it names
-    // is followed.
-    if (gates.manifestRoot(manifestRoot, ownerUid, templateId, templateRevision, operation, gateway)) {
-      return freezeAndAssemble();
-    }
-
-    var chunkIds = Array.isArray(manifestRoot.chunkIds) ? manifestRoot.chunkIds : [];
-    if (chunkIds.length > READER_SAFETY_CAPS.maxManifestChunks) {
-      throw new CanonicalPlanReaderIntegrityError('readCanonicalTemplate: manifestRoot.chunkIds exceeds the maximum supported chunk count (' + READER_SAFETY_CAPS.maxManifestChunks + ')');
-    }
+    // ---- Stage 5: the manifest root.
+    if (gates.manifestRoot(manifestRoot, ownerUid, templateId, templateRevision, operation, gateway)) return freezeAndAssemble();
 
     var seenEntrySubjectIds = {};
     var totalEntries = 0;
-    for (var ci = 0; ci < chunkIds.length; ci++) {
-      var chunkId = chunkIds[ci];
-
-      // ---- Stage 6: this manifest chunk. Gates (identity, owner, manifest
-      // binding, ordinal, bounds, hash) before any entry it lists is
-      // followed.
-      var chunkDoc = await getData('planGraphManifestChunk', chunkId, 'readCanonicalTemplate: chunkRef');
-      manifestChunks.push({ chunkId: chunkId, doc: chunkDoc });
-      if (gates.manifestChunk(chunkDoc, chunkId, ci, ownerUid, manifestRoot, templateRevision, operation, gateway)) {
-        return freezeAndAssemble();
+    var entriesToRead = [];
+    if (manifestFormat === 1) {
+      var chunkIds = Array.isArray(manifestRoot.chunkIds) ? manifestRoot.chunkIds : [];
+      if (chunkIds.length > READER_SAFETY_CAPS.maxManifestChunks) {
+        throw new CanonicalPlanReaderIntegrityError('readCanonicalTemplate: manifestRoot.chunkIds exceeds the maximum supported chunk count (' + READER_SAFETY_CAPS.maxManifestChunks + ')');
       }
-
-      totalEntries += chunkDoc.entries.length;
-      if (totalEntries > READER_SAFETY_CAPS.maxGraphEntries) {
-        throw new CanonicalPlanReaderIntegrityError('readCanonicalTemplate: manifest graph entry count exceeds the maximum supported bound (' + READER_SAFETY_CAPS.maxGraphEntries + ')');
-      }
-      for (var ei = 0; ei < chunkDoc.entries.length; ei++) {
-        var entry = chunkDoc.entries[ei];
-
-        // ---- Stage 7: this manifest entry. Gates (supported record type,
-        // identity shape, uniqueness) before its child reference is
-        // resolved and read at all -- never used merely as a read-plan
-        // oracle and rejected only after the read it names has already
-        // happened.
-        // Correction round 3 (source review defect #2): the gate now
-        // validates entry.recordId/entry.path against ownerUid before this
-        // entry is ever resolved and read, and marks seenEntrySubjectIds
-        // itself (Template entry included), so there is no separate,
-        // redundant marking step here any more.
-        var entryRejected = gates.manifestEntry(entry, templateId, ownerUid, seenEntrySubjectIds, templateRevision.revisionId);
-        if (entryRejected) {
-          return freezeAndAssemble();
+      // Chunk IDs come from the gated root, so all chunks may be read at once; each is then gated in order.
+      var chunkDocs = await readerMapBounded(chunkIds, READER_MAX_READS_IN_FLIGHT, function (id) { return getData('planGraphManifestChunk', id, 'readCanonicalTemplate: chunkRef'); });
+      // Every read chunk is recorded before any is gated, so the validator sees the full planned set.
+      for (var cp = 0; cp < chunkIds.length; cp++) manifestChunks.push({ chunkId: chunkIds[cp], doc: chunkDocs[cp] });
+      for (var ci = 0; ci < chunkIds.length; ci++) {
+        var chunkDoc = chunkDocs[ci];
+        // ---- Stage 6: this manifest chunk.
+        if (gates.manifestChunk(chunkDoc, chunkIds[ci], ci, ownerUid, manifestRoot, templateRevision, operation, gateway)) return freezeAndAssemble();
+        totalEntries += chunkDoc.entries.length;
+        if (totalEntries > READER_SAFETY_CAPS.maxGraphEntries) {
+          throw new CanonicalPlanReaderIntegrityError('readCanonicalTemplate: manifest graph entry count exceeds the maximum supported bound (' + READER_SAFETY_CAPS.maxGraphEntries + ')');
         }
-        if (entry.subjectId === templateId) continue; // the Template's own manifest entry is cross-validated against templateRevision directly, never separately read
-
-        childRevisions[entry.subjectId] = await getData(entry.recordType, entry.revisionId, 'readCanonicalTemplate: childRevisionRef');
-        if (isCurrentRead) {
-          var subjectRecordType = REVISION_TO_SUBJECT_RECORD_TYPE[entry.recordType];
-          if (subjectRecordType) {
-            childSubjects[entry.subjectId] = await getData(subjectRecordType, entry.subjectId, 'readCanonicalTemplate: childSubjectRef');
-          }
+        for (var ei = 0; ei < chunkDoc.entries.length; ei++) {
+          var entry = chunkDoc.entries[ei];
+          // ---- Stage 7: this manifest entry, gated before its child reference is read.
+          if (gates.manifestEntry(entry, templateId, ownerUid, seenEntrySubjectIds, templateRevision.revisionId)) return freezeAndAssemble();
+          if (entry.subjectId === templateId) continue;
+          entriesToRead.push(entry);
         }
       }
+    } else {
+      if (typeof gates.contentChunk !== 'function') throw new CanonicalPlanReaderIntegrityError('readCanonicalTemplate: manifest format ' + manifestFormat + ' requires the content-chunk gate');
+      var refs = manifestRoot.chunks;
+      if (refs.length > READER_SAFETY_CAPS.maxManifestChunks) {
+        throw new CanonicalPlanReaderIntegrityError('readCanonicalTemplate: manifestRoot.chunks exceeds the maximum supported chunk count (' + READER_SAFETY_CAPS.maxManifestChunks + ')');
+      }
+      var contentDocs = await readerMapBounded(refs, READER_MAX_READS_IN_FLIGHT, function (ref) { return getData('planGraphManifestChunk', ref.chunkId, 'readCanonicalTemplate: chunkRef'); });
+      await readWriterGateways(contentDocs.map(function (d) { return d && d.gatewayId; }));
+      for (var cq = 0; cq < refs.length; cq++) manifestChunks.push({ chunkId: refs[cq].chunkId, doc: contentDocs[cq] });
+      for (var cj = 0; cj < refs.length; cj++) {
+        // ---- Stage 6 (formats 2/3): THE content-chunk validator, writer evidence included.
+        if (gates.contentChunk(contentDocs[cj], refs[cj], cj, ownerUid, templateId, manifestFormat, writerGateways)) return freezeAndAssemble();
+        totalEntries += contentDocs[cj].entries.length;
+        if (totalEntries > READER_SAFETY_CAPS.maxGraphEntries) {
+          throw new CanonicalPlanReaderIntegrityError('readCanonicalTemplate: manifest graph entry count exceeds the maximum supported bound (' + READER_SAFETY_CAPS.maxGraphEntries + ')');
+        }
+        for (var ej = 0; ej < contentDocs[cj].entries.length; ej++) {
+          var centry = contentDocs[cj].entries[ej];
+          if (centry.subjectId === templateId) return freezeAndAssemble();   // the validator reports duplicateManifestEntry
+          if (gates.manifestEntry(centry, templateId, ownerUid, seenEntrySubjectIds, templateRevision.revisionId)) return freezeAndAssemble();
+          entriesToRead.push(centry);
+        }
+      }
+      if (gates.manifestEntry(manifestRoot.templateEntry, templateId, ownerUid, seenEntrySubjectIds, templateRevision.revisionId)) return freezeAndAssemble();
     }
 
-    // Round-9 simplification: rounds 6-8's Stage 8 (bounded historical
-    // corroboration reads for reused children -- fetching each reused
-    // child's ORIGINAL canonicalOperation/planCommitGateway to corroborate
-    // its claimed provenance) is removed entirely. A reused child's
-    // gatewayId/createdByOperationId are validated for presence/shape only
-    // by app-plan.js's planValidateCanonicalTemplateRead, using the
-    // current manifest's own hash binding as evidence -- no additional
-    // reads are issued for it. See slice4-round8-pause-handoff.md and the
-    // round-9 simplification report.
-
+    // Child versions (and, for formats 1 and 2 on a current read, item records), all gated above.
+    var readItems = isCurrentRead && manifestFormat !== 3;
+    var revDocs = await readerMapBounded(entriesToRead, READER_MAX_READS_IN_FLIGHT, function (en) { return getData(en.recordType, en.revisionId, 'readCanonicalTemplate: childRevisionRef'); });
+    entriesToRead.forEach(function (en, i) { childRevisions[en.subjectId] = revDocs[i]; });
+    if (readItems) {
+      var withSubjects = entriesToRead.filter(function (en) { return !!REVISION_TO_SUBJECT_RECORD_TYPE[en.recordType]; });
+      var subjDocs = await readerMapBounded(withSubjects, READER_MAX_READS_IN_FLIGHT, function (en) { return getData(REVISION_TO_SUBJECT_RECORD_TYPE[en.recordType], en.subjectId, 'readCanonicalTemplate: childSubjectRef'); });
+      withSubjects.forEach(function (en, i) { childSubjects[en.subjectId] = subjDocs[i]; });
+    }
+    // Writer evidence for reused versions (every format) and, in format 2, for item records.
+    var writerIds = [];
+    Object.keys(childRevisions).forEach(function (sid) { var d = childRevisions[sid]; if (d && typeof d.gatewayId === 'string') writerIds.push(d.gatewayId); });
+    if (manifestFormat === 2) entriesToRead.forEach(function (en) { writerIds.push(en.subjectWriteGatewayId); });
+    await readWriterGateways(writerIds);
     return freezeAndAssemble();
   }
 
@@ -2156,6 +2179,10 @@ const fsPlanPersistence = (function () {
     var runTransactionFn = deps.runTransaction;
     var getCurrentUidFn = deps.getCurrentUid;
     var onSnapshotFn = deps.onSnapshot;
+    // R1: plain server reads for the open (spec 5.2). Older injected deps without
+    // it fall back to a fresh read-only transaction per document.
+    var plainGetFn = typeof deps.getDocument === 'function' ? deps.getDocument
+      : function (ref) { return runTransactionFn(function (tx) { return tx.get(ref); }); };
     var planValidateCanonicalTemplateReadFn = deps.planValidateCanonicalTemplateRead;
     var planBuildCanonicalTemplateProfileFn = deps.planBuildCanonicalTemplateProfile;
     var planBuildCanonicalTemplateEditSessionFn = deps.planBuildCanonicalTemplateEditSession;
@@ -2177,7 +2204,8 @@ const fsPlanPersistence = (function () {
       operationGateway: deps.planReaderGateOperationGatewayForDiscovery,
       manifestRoot: deps.planReaderGateManifestRootForDiscovery,
       manifestChunk: deps.planReaderGateManifestChunkForDiscovery,
-      manifestEntry: deps.planReaderGateManifestEntryForDiscovery
+      manifestEntry: deps.planReaderGateManifestEntryForDiscovery,
+      contentChunk: deps.planReaderGateContentChunkForDiscovery     // R1: formats 2/3 (optional for older injected deps)
     };
 
     if (typeof runTransactionFn !== 'function') throw new Error('buildCanonicalPlanReaderSuite: deps.runTransaction must be a function');
@@ -2381,16 +2409,43 @@ const fsPlanPersistence = (function () {
         : mode === 'editSession' ? planBuildCanonicalTemplateEditSessionFn
         : planValidateCanonicalTemplateReadFn;
 
+      // R1 (spec 5.2 and C12): a verified, NON-transactional open. Records are
+      // read with plain server reads; the program head is re-read at the end.
+      // A result (valid or not) is returned only if the head was unchanged
+      // across the whole read; otherwise a save committed meanwhile and the
+      // read is retried once. So a competing save is never reported as
+      // damaged data. What this cannot establish: that a record read early
+      // was not changed afterwards by a write that left the head unchanged
+      // (an out-of-protocol or console write); the next save or open sees it.
+      var plainReader = { get: function (ref) { return plainGetFn(ref); } };
+      async function attemptOnce() {
+        var trace = { templateSubjectRead: false };
+        var assembled = await assembleTemplateReadDocs(plainReader, auth.currentUid, templateId, requestedRevisionId, gates, trace);
+        var result = pureFn(assembled);
+        if (requestedRevisionId !== null) return { result: result, stable: true };   // a requested historical revision is immutable
+        // R1 rev 1: discovery stopped before the head was read (schema authority
+        // missing/malformed, read capability disabled, reader generation too old).
+        // There is no head anchor to compare, so this is not a concurrent save:
+        // the early outcome stands as it is.
+        if (!trace.templateSubjectRead) return { result: result, stable: true };
+        var first = assembled.docs.templateSubject;
+        var againSnap = await plainGetFn(readerResolveDocRef('planTemplateSubject', templateId, auth.currentUid, 'readCanonicalTemplate: headRecheckRef'));
+        var again = againSnap.exists ? againSnap.data() : null;
+        var stable = (!first && !again) || (!!first && !!again && first.headRevisionId === again.headRevisionId &&
+          first.headSequence === again.headSequence && first.headOperationId === again.headOperationId && first.headGatewayId === again.headGatewayId);
+        return { result: result, stable: stable };
+      }
       try {
-        return await runTransactionFn(async function (transaction) {
-          var assembled = await assembleTemplateReadDocs(transaction, auth.currentUid, templateId, requestedRevisionId, gates);
-          return pureFn(assembled);
-        });
+        var a1 = await attemptOnce();
+        if (a1.stable) return a1.result;
+        var a2 = await attemptOnce();
+        if (a2.stable) return a2.result;
+        return Object.freeze({ outcome: 'retryableFailure', reason: 'changedDuringRead', sdkCode: null });
       } catch (err) {
         // Correction round (source review defect #2): a genuinely transient
-        // transport/transaction failure is returned as the approved
-        // retryableFailure outcome, not thrown -- see classifyReaderCallFailure.
-        // Every other failure kind continues to reject the call, unchanged.
+        // transport failure is returned as the approved retryableFailure
+        // outcome, not thrown -- see classifyReaderCallFailure. Every other
+        // failure kind continues to reject the call, unchanged.
         return classifyReaderCallFailure(err);
       }
     }
@@ -2680,6 +2735,8 @@ const fsPlanPersistence = (function () {
   function buildProductionCanonicalReaderDeps() {
     return {
       runTransaction: function (updateFn) { return fsDb.runTransaction(updateFn); },
+      // R1: plain reads from the server (never the local cache) for the verified open.
+      getDocument: function (ref) { return ref.get({ source: 'server' }); },
       getCurrentUid: function () { return (auth.currentUser && auth.currentUser.uid) || null; },
       onSnapshot: function (ref, handlers) { return ref.onSnapshot(handlers); },
       planValidateCanonicalTemplateRead: planValidateCanonicalTemplateRead,
@@ -2693,7 +2750,8 @@ const fsPlanPersistence = (function () {
       planReaderGateOperationGatewayForDiscovery: planReaderGateOperationGatewayForDiscovery,
       planReaderGateManifestRootForDiscovery: planReaderGateManifestRootForDiscovery,
       planReaderGateManifestChunkForDiscovery: planReaderGateManifestChunkForDiscovery,
-      planReaderGateManifestEntryForDiscovery: planReaderGateManifestEntryForDiscovery
+      planReaderGateManifestEntryForDiscovery: planReaderGateManifestEntryForDiscovery,
+      planReaderGateContentChunkForDiscovery: planReaderGateContentChunkForDiscovery
     };
   }
 

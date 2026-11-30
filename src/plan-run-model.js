@@ -3398,7 +3398,11 @@ var PLAN_RUN_SAFETY_CAPS = Object.freeze({
   // receipt(1) + Run(1) + slot(1) + conditional pointedRun(1) = 4, which is
   // what this is corrected to, and what planRunPreflightStart now actually
   // checks (below).
-  maxStartTransactionReads: 4,
+  // R1 (PLAN-SAVE spec revision 4, 5.4): Start also reads the program head
+  // inside its transaction (+1), and when the person deliberately starts the
+  // version they have open after another device saved, the pinned template
+  // revision and its gateway (+2): 4 + 1 + 2 = 7 in the worst case.
+  maxStartTransactionReads: 7,
   maxFinishTransactionWrites: 90,
   maxFinishTransactionReads: 130,
   maxEndTransactionWrites: 420,
@@ -3466,7 +3470,22 @@ var PLAN_RUN_SAFETY_CAPS = Object.freeze({
   maxTrainingMaxEstablishTransactionWrites: 2
 });
 
-function planRunPreflightStart(pkg) {
+// R1: the Start freshness context. Kept in memory with the pending Start; it is
+// NEVER persisted on the Run (the published Run rule allows only its fixed
+// field list) and is not part of the package hash.
+//   mode 'current': the program head must still be the validated version.
+//   mode 'pinned':  the person chose to start the version they have open.
+var PLAN_RUN_START_CONTEXT_KEYS = Object.freeze(['headGatewayId', 'headOperationId', 'headSequence', 'mode']);
+function planRunStartContextValid(c) {
+  if (!c || typeof c !== 'object' || Array.isArray(c)) return false;
+  var k = Object.keys(c).sort();
+  if (k.join(',') !== PLAN_RUN_START_CONTEXT_KEYS.join(',')) return false;
+  return (c.mode === 'current' || c.mode === 'pinned') && typeof c.headOperationId === 'string' && !!c.headOperationId &&
+    typeof c.headGatewayId === 'string' && !!c.headGatewayId && Number.isInteger(c.headSequence) && c.headSequence >= 1;
+}
+function planRunStartFreshnessReadCount(c) { return !c ? 0 : (c.mode === 'pinned' ? 3 : 1); }
+
+function planRunPreflightStart(pkg, startContext) {
   var reasons = [];
   var v = planRunValidateStartPackage(pkg);
   if (!v.ok) return { ok: false, reasons: [v.reason] };
@@ -3502,7 +3521,8 @@ function planRunPreflightStart(pkg) {
   // construction today, but is included anyway so a future change to
   // Start's own read pattern cannot silently exceed the declared cap
   // unnoticed.
-  var estimatedReads = 4;
+  var estimatedReads = 4 + planRunStartFreshnessReadCount(startContext);
+  if (startContext !== undefined && !planRunStartContextValid(startContext)) reasons.push('malformedStartContext');
   if (estimatedReads > PLAN_RUN_SAFETY_CAPS.maxStartTransactionReads) reasons.push('tooManyReads');
   return { ok: reasons.length === 0, reasons: reasons, estimatedReads: estimatedReads, estimatedWrites: estimatedWrites, estimatedBytes: estimatedBytes, enabledRuleCount: enabledRuleCount };
 }
@@ -3866,6 +3886,8 @@ if (typeof module !== 'undefined' && module.exports) {
     planRunValidateCancelEndPackage: planRunValidateCancelEndPackage,
     planRunValidateAbandonOccurrencePackage: planRunValidateAbandonOccurrencePackage,
     planRunPreflightStart: planRunPreflightStart,
+    planRunStartContextValid: planRunStartContextValid,
+    planRunStartFreshnessReadCount: planRunStartFreshnessReadCount,
     planRunPreflightFinish: planRunPreflightFinish,
     planRunPreflightEnd: planRunPreflightEnd,
     // ROUND 2 CORRECTION additions (sections 1-3).

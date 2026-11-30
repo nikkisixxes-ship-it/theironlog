@@ -382,8 +382,8 @@ function planRunStartBuildProductionCtx() {
     readCanonicalTemplate: function (input) { return fsPlanPersistence.fsPlanReadCanonicalTemplate(input); },
     initProgressionReferences: function (input) { return fsPlanProgressionPersistence.fsPlanProgressionInitReferences(input); },
     readProgressionState: function (planRuleId) { return fsPlanProgressionPersistence.fsPlanProgressionReadState(planRuleId); },
-    runPreflightStart: function (pkg) { return fsPlanRunPersistence.fsPlanRunPreflightStart(pkg); },
-    runStart: function (pkg) { return fsPlanRunPersistence.fsPlanRunStart(pkg); },
+    runPreflightStart: function (pkg, startContext) { return fsPlanRunPersistence.fsPlanRunPreflightStart(pkg, startContext); },
+    runStart: function (pkg, startContext) { return fsPlanRunPersistence.fsPlanRunStart(pkg, startContext); },
     runCheckStartStatus: function (input) { return fsPlanRunPersistence.fsPlanRunCheckStartStatus(input); }
   };
 }
@@ -454,6 +454,8 @@ function planRunStartHandleClick(event) {
   else if (action === 'check-status') planRunStartCheckStatus();
   else if (action === 'abandon') planRunStartAbandon();
   else if (action === 'go-to-active-run') planRunStartGoToActiveRun();
+  else if (action === 'start-opened') planRunStartChooseOpened();
+  else if (action === 'open-latest') planRunStartChooseLatest();
 }
 function planRunStartHandleInput(event) {
   var el = event.target;
@@ -889,11 +891,14 @@ function planRunStartSubmit() {
   var operationId = uid();
   var pkg = planRunStartBuildPackage(st.profile, planRunId, operationId, progressionInitialValues, undefined, seriesValues);
   var epoch = st.epoch, expectedUid = st.ownerUid, ctx = st.ctx;
+  // R1 (PLAN-SAVE spec 5.4): Start is bound to the validated version. The head
+  // values are compared inside the Start transaction and are never written.
+  var startContext = planRunStartBuildStartContext(st.profile, 'current');
   var pre;
   try {
-    pre = ctx.runPreflightStart(pkg);
+    pre = ctx.runPreflightStart(pkg, startContext);
   } catch (e) {
-    planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid);
+    planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid, startContext);
     return;
   }
   Promise.resolve(pre).then(function (preflight) {
@@ -905,27 +910,46 @@ function planRunStartSubmit() {
       planRunStartRender();
       return;
     }
-    planRunStartAttempt(st, pkg, planRunId, operationId, epoch, expectedUid);
+    planRunStartAttempt(st, pkg, planRunId, operationId, epoch, expectedUid, startContext);
   });
 }
 
-function planRunStartAttempt(st, pkg, planRunId, operationId, epoch, expectedUid) {
+// R1: the freshness context from the validated open (never persisted on the Run).
+function planRunStartBuildStartContext(profile, mode) {
+  var r = profile && profile.verificationReceipt;
+  if (!r) return undefined;
+  return { mode: mode, headSequence: r.headSequence, headOperationId: r.operationId, headGatewayId: r.gatewayId };
+}
+
+function planRunStartAttempt(st, pkg, planRunId, operationId, epoch, expectedUid, startContext) {
+  st.activeOperationId = operationId;   // R1: only the result of THIS pending Start may act on the screen
   var p;
   try {
-    p = st.ctx.runStart(pkg);
+    p = st.ctx.runStart(pkg, startContext);
   } catch (e) {
-    planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid);
+    planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid, startContext);
     return;
   }
   p.then(function (result) {
-    planRunStartApplyStartOutcome(st, pkg, planRunId, operationId, epoch, expectedUid, result);
+    planRunStartApplyStartOutcome(st, pkg, planRunId, operationId, epoch, expectedUid, result, startContext);
   }, function () {
-    planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid);
+    planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid, startContext);
   });
 }
 
-function planRunStartApplyStartOutcome(st, pkg, planRunId, operationId, epoch, expectedUid, result) {
+function planRunStartApplyStartOutcome(st, pkg, planRunId, operationId, epoch, expectedUid, result, startContext) {
   if (!planRunStartIsResponseCurrent(epoch, expectedUid)) return; // navigated away / superseded -- never claim success onto a screen the person already left
+  if (st !== planRunStartState || st.activeOperationId !== operationId) return; // R1: a reply for an older pending Start
+  if (result && result.outcome === 'programChangedOnAnotherDevice') {
+    // R1: nothing was created. Offer the explicit choice, bound to this owner,
+    // screen (epoch), validated version and pending Start operation.
+    st.submitting = false;
+    st.phase = 'changedOnAnotherDevice';
+    st.changedChoice = { pkg: pkg, planRunId: planRunId, operationId: operationId, epoch: epoch, expectedUid: expectedUid,
+      headRevisionId: pkg.headRevisionId, startContext: startContext };
+    planRunStartRender();
+    return;
+  }
   if (result && (result.outcome === 'committed' || result.outcome === 'alreadyCommitted')) {
     planRunStartClose();
     planRunStartGoToTrainAndRefresh();
@@ -950,15 +974,46 @@ function planRunStartApplyStartOutcome(st, pkg, planRunId, operationId, epoch, e
   }
   // Any other/malformed shape from the persistence layer is treated exactly
   // like a thrown failure -- uncertain, never a false success.
-  planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid);
+  planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid, startContext);
 }
 
-function planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid) {
+function planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid, startContext) {
   if (!planRunStartIsResponseCurrent(epoch, expectedUid)) return;
   st.submitting = false;
   st.phase = 'uncertain';
-  st.pending = { pkg: pkg, planRunId: planRunId, operationId: operationId };
+  st.pending = { pkg: pkg, planRunId: planRunId, operationId: operationId, startContext: startContext };
   planRunStartRender();
+}
+
+// R1: "Start the version I have open" -- the validated, immutable content the
+// person already reviewed; the Start transaction confirms those records still
+// exist and match. Same pending operation (nothing was written by the refused attempt).
+function planRunStartChooseOpened() {
+  var st = planRunStartState;
+  var c = st && st.changedChoice;
+  if (!st || st.phase !== 'changedOnAnotherDevice' || st.submitting || !c) return;
+  if (!planRunStartIsResponseCurrent(c.epoch, c.expectedUid)) return;
+  if (!st.profile || !st.profile.verificationReceipt || st.profile.verificationReceipt.headRevisionId !== c.headRevisionId) return;
+  var sc = c.startContext ? Object.assign({}, c.startContext, { mode: 'pinned' }) : undefined;
+  st.submitting = true;
+  planRunStartRender();
+  var pre;
+  try { pre = st.ctx.runPreflightStart(c.pkg, sc); } catch (e) { planRunStartEnterUncertain(st, c.pkg, c.planRunId, c.operationId, c.epoch, c.expectedUid, sc); return; }
+  Promise.resolve(pre).then(function (preflight) {
+    if (!planRunStartIsResponseCurrent(c.epoch, c.expectedUid) || st !== planRunStartState) return;
+    if (!preflight || !preflight.ok) { st.submitting = false; st.phase = 'rejected'; st.rejection = { outcome: 'invalidInput', reasons: (preflight && preflight.reasons) || [] }; planRunStartRender(); return; }
+    planRunStartAttempt(st, c.pkg, c.planRunId, c.operationId, c.epoch, c.expectedUid, sc);
+  });
+}
+
+// R1: "Open the latest" -- a full verified open of the current version (the
+// existing Start flow from the beginning: values are confirmed again).
+function planRunStartChooseLatest() {
+  var st = planRunStartState;
+  var c = st && st.changedChoice;
+  if (!st || st.phase !== 'changedOnAnotherDevice' || st.submitting || !c) return;
+  if (!planRunStartIsResponseCurrent(c.epoch, c.expectedUid)) return;
+  planRunStartOpen(st.templateId, st.ctx);
 }
 
 function planRunStartRetry() {
@@ -966,7 +1021,7 @@ function planRunStartRetry() {
   if (!st || st.phase !== 'uncertain' || !st.pending || st.submitting) return;
   st.submitting = true;
   planRunStartRender();
-  planRunStartAttempt(st, st.pending.pkg, st.pending.planRunId, st.pending.operationId, st.epoch, st.ownerUid);
+  planRunStartAttempt(st, st.pending.pkg, st.pending.planRunId, st.pending.operationId, st.epoch, st.ownerUid, st.pending.startContext);
 }
 
 // STAGE 6 CORRECTION ROUND 2: Retry for the new 'readTimedOut' phase only --
@@ -1202,6 +1257,14 @@ function planRunStartRender() {
     html += '<div style="margin-top:8px"><button type="button" class="btn-primary" data-testid="start-retry-read-btn" data-planrun-start-action="retry-read">Retry</button></div>';
   } else if (st.phase === 'ineligible') {
     html += '<div data-testid="start-ineligible" style="color:var(--text2)">' + escapeHtml(planRunStartIneligibleMessage(st)) + '</div>';
+  } else if (st.phase === 'changedOnAnotherDevice') {
+    // R1 (PLAN-SAVE spec 5.4): another device saved this Program after it was opened here.
+    html += '<div data-testid="start-changed-elsewhere" style="padding:8px;border-radius:6px;background:#ffe;color:#740">This Program was changed on another device after you opened it. Nothing was started.</div>';
+    html += '<div style="margin-top:8px">';
+    html += '<button type="button" class="btn-primary" data-testid="start-opened-version-btn" data-planrun-start-action="start-opened" ' + (st.submitting ? 'disabled' : '') + '>' + (st.submitting ? 'Starting…' : 'Start the version I have open') + '</button> ';
+    html += '<button type="button" class="btn-secondary" data-testid="start-open-latest-btn" data-planrun-start-action="open-latest" ' + (st.submitting ? 'disabled' : '') + '>Open the latest</button> ';
+    html += '<button type="button" class="btn-secondary" data-testid="start-close-btn" data-planrun-start-action="close">Cancel</button>';
+    html += '</div>';
   } else if (st.phase === 'confirmingValues' || st.phase === 'rejected' || st.phase === 'uncertain' || st.phase === 'alreadyRunning') {
     var disabledRows = st.submitting || st.phase !== 'confirmingValues';
     if (st.rules.length === 0) {

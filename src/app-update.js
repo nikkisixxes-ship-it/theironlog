@@ -87,9 +87,13 @@
       // Program decisions (approve / respond after a miss): saving, or a
       // save whose result isn't confirmed.
       if (typeof planRunFailureUi !== 'undefined' && planRunFailureUi && (planRunFailureUi.phase === 'saving' || planRunFailureUi.phase === 'uncertain' || planRunFailureUi.inFlight)) return 'saving';
-      // Starting a Program: values being entered, sending, or unconfirmed.
+      // Starting a Program: values being entered, sending, or unconfirmed --
+      // or (R1) the "changed on another device" choice, which still holds the
+      // prepared Start and the person's values until they pick an option,
+      // cancel or leave (leaving clears it, which releases this guard).
       if (typeof planRunStartState !== 'undefined' && planRunStartState &&
           (planRunStartState.submitting || planRunStartState.phase === 'uncertain' ||
+           (planRunStartState.phase === 'changedOnAnotherDevice' && planRunStartState.changedChoice) ||
            (planRunStartState.phase === 'confirmingValues' && document.getElementById('page-run-start') && document.getElementById('page-run-start').classList.contains('active')))) return 'start';
       // Ending a Program, or setting a Training Max: in flight or unconfirmed.
       if (typeof planRunEndStateByRunId !== 'undefined' && anyPhase(planRunEndStateByRunId, ['pending', 'uncertain', 'uncertainDismissed'])) return 'saving';

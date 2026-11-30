@@ -283,17 +283,22 @@
     // =========================================================================
     // START (spec §6, §13's Start table)
     // =========================================================================
-    async function fsPlanRunPreflightStart(pkg) { return M('planRunPreflightStart')(pkg); }
+    async function fsPlanRunPreflightStart(pkg, startContext) { return M('planRunPreflightStart')(pkg, startContext); }
 
-    async function fsPlanRunStart(pkg) {
+    // R1 (PLAN-SAVE spec revision 4, 5.4): `startContext` (optional for older
+    // callers; the Start screen always passes it) binds Start to the validated
+    // template revision. It is read inside THIS transaction, so the check and
+    // the Run's creation are one atomic step. Nothing in it is written.
+    async function fsPlanRunStart(pkg, startContext) {
       disabledGate();
+      if (startContext !== undefined && !M('planRunStartContextValid')(startContext)) return { outcome: 'invalidInput', reason: 'malformedStartContext' };
       // ROUND 2 CORRECTION (section 3): validate the input's own SHAPE
       // before touching any property of it -- a null/undefined/primitive/
       // array `pkg` must classify as invalidInput, never surface as an
       // uncaught TypeError from `pkg.ownerUid`.
       if (!M('planRunIsPlainObject')(pkg)) return { outcome: 'invalidInput', reason: 'malformedInput' };
       if (pkg.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
-      var preflight = M('planRunPreflightStart')(pkg);
+      var preflight = M('planRunPreflightStart')(pkg, startContext);
       if (!preflight.ok) return { outcome: 'invalidInput', reason: 'preflightRejected', reasons: preflight.reasons };
       var slotId = M('planRunBuildActiveSlotId')(pkg.ownerUid, pkg.planTemplateId);
       if (!slotId) return { outcome: 'invalidInput', reason: 'malformedSlotIdentity' };
@@ -362,6 +367,29 @@
           var claim = M('planRunSlotClaimDecision')({ slotExists: slotExists, slotValid: slotValid, slotActivePlanRunId: slotActivePlanRunId, pointedRun: pointedRun });
           if (claim.result === 'alreadyRunning') return { outcome: 'alreadyRunning', runId: claim.runId };
           if (claim.result === 'integrityConflict') return { outcome: 'integrityConflict', reason: claim.reason };
+
+          // R1: program-head freshness, inside the Start transaction (reads before writes).
+          if (startContext !== undefined) {
+            var headSnap = await tx.get('users/' + pkg.ownerUid + '/planTemplates/' + pkg.planTemplateId);
+            var head = headSnap.exists ? headSnap.data : null;
+            if (!head || typeof head.headSequence !== 'number') return { outcome: 'integrityConflict', reason: 'programHeadMissingOrMalformed' };
+            if (head.headSequence < startContext.headSequence) return { outcome: 'integrityConflict', reason: 'programHeadMovedBackwards' };
+            if (startContext.mode === 'current') {
+              if (head.headRevisionId !== pkg.headRevisionId || head.headSequence !== startContext.headSequence ||
+                head.headOperationId !== startContext.headOperationId || head.headGatewayId !== startContext.headGatewayId) {
+                return { outcome: 'programChangedOnAnotherDevice', latestHeadSequence: head.headSequence };
+              }
+            } else {
+              // pinned: the opened version's immutable records must still exist and match what was validated.
+              var trSnap = await tx.get('users/' + pkg.ownerUid + '/planTemplateRevisions/' + pkg.headRevisionId);
+              var gwSnap = await tx.get('users/' + pkg.ownerUid + '/planCommitGateways/' + startContext.headGatewayId);
+              var trD = trSnap.exists ? trSnap.data : null, gwD = gwSnap.exists ? gwSnap.data : null;
+              if (!trD || !gwD || trD.manifestHash !== pkg.graphHash || trD.manifestId !== pkg.manifestId || trD.gatewayId !== startContext.headGatewayId ||
+                trD.createdByOperationId !== startContext.headOperationId || gwD.manifestHash !== pkg.graphHash || gwD.templateRevisionId !== pkg.headRevisionId) {
+                return { outcome: 'integrityConflict', reason: 'pinnedRevisionUnavailable' };
+              }
+            }
+          }
 
           // Legal, genuinely new Start. Build every write BEFORE issuing any
           // of them (no partial-write risk on a later, hypothetical check).

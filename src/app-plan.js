@@ -4196,6 +4196,7 @@ function planBuildTemplateCommitPackage(draft, basis, ids) {
     if (priorRevisions[subjectId]) return priorRevisions[subjectId];
     return null;
   }
+  var itemRecordsUnchecked = basis.priorManifestFormat === 3;   // R1: see childSubjectRefs below
 
   var envCtx = {
     ownerUid: ownerUid,
@@ -4271,7 +4272,11 @@ function planBuildTemplateCommitPackage(draft, basis, ids) {
       if (manifestResult.entries[je].subjectId === node.subjectId) { entry = manifestResult.entries[je]; break; }
     }
     var existedBefore = !!priorRevisions[node.subjectId];
-    var childExpectedEnvelope = existedBefore
+    // R1: when the opened program is format 3, its item records are not part
+    // of the program (the manifest is the authority), so R1's format-1 save
+    // rewrites them without comparing them to anything.
+    var childUnchecked = existedBefore && itemRecordsUnchecked;
+    var childExpectedEnvelope = (existedBefore && !childUnchecked)
       ? planRequireExpectedEnvelope('basis.priorChildHeadsBySubjectId/priorRevisionsBySubjectId[' + node.subjectId + ']', expectedEnvelopeSourceFor(node.subjectId) && expectedEnvelopeSourceFor(node.subjectId).expectedEnvelope)
       : null;
 
@@ -4280,7 +4285,8 @@ function planBuildTemplateCommitPackage(draft, basis, ids) {
       recordType: node.recordType,
       path: planSubjectPath(ownerUid, node.recordType, node.subjectId),
       expectedAbsent: !existedBefore,
-      expectedHeadRevisionId: existedBefore ? expectedHeadFor(node.subjectId) : null,
+      expectedUnchecked: childUnchecked,
+      expectedHeadRevisionId: (existedBefore && !childUnchecked) ? expectedHeadFor(node.subjectId) : null,
       expectedEnvelope: childExpectedEnvelope
     });
 
@@ -4423,11 +4429,12 @@ function planBuildTemplateCommitPackage(draft, basis, ids) {
   for (var ra = 0; ra < priorAssignmentSubjectIds.length; ra++) {
     var removedId = priorAssignmentSubjectIds[ra];
     if (currentAssignmentSubjectIds[removedId]) continue; // still present: not a removal
-    var removedExpectedEnvelope = planRequireExpectedEnvelope('basis.priorChildHeadsBySubjectId/priorRevisionsBySubjectId[' + removedId + ']', expectedEnvelopeSourceFor(removedId) && expectedEnvelopeSourceFor(removedId).expectedEnvelope);
+    var removedExpectedEnvelope = itemRecordsUnchecked ? null : planRequireExpectedEnvelope('basis.priorChildHeadsBySubjectId/priorRevisionsBySubjectId[' + removedId + ']', expectedEnvelopeSourceFor(removedId) && expectedEnvelopeSourceFor(removedId).expectedEnvelope);
     removedAssignmentRefs.push({
       subjectId: removedId,
       recordType: 'planAssignmentSubject',
       path: planSubjectPath(ownerUid, 'planAssignmentSubject', removedId),
+      expectedUnchecked: itemRecordsUnchecked,     // R1: format-3 base (see childSubjectRefs)
       expectedHeadRevisionId: expectedHeadFor(removedId),
       expectedEnvelope: removedExpectedEnvelope
     });
@@ -4787,7 +4794,8 @@ function planBuildTemplateCommitPackage(draft, basis, ids) {
       sourceGatewayId: ids.gatewayId,
       derivationVersion: 1,
       freshnessCheckpoint: PLAN_SERVER_TIMESTAMP_SENTINEL,
-      rebuildMethod: 'commitSynchronousProjection'
+      rebuildMethod: 'commitSynchronousProjection',
+      clientSchemaGeneration: PLAN_TEMPLATE_SUMMARY_CLIENT_SCHEMA_GENERATION
     })
   });
 
@@ -4840,6 +4848,8 @@ function planBuildTemplateCommitPackage(draft, basis, ids) {
       commitState: 'committed',
       lifecycleState: 'active',
       expectedPredecessorRevisionId: templateSubjectExpectedAbsent ? null : basis.templateSubject.headRevisionId,
+      // R1 (spec 6.2): the gateway records the head sequence it creates.
+      headSequence: templateSubjectExpectedAbsent ? 1 : (basis.templateSubject.headSequence + 1),
       writeSetHash: writeSetHash,
       effectiveBoundary: 'immediate', committedAt: PLAN_SERVER_TIMESTAMP_SENTINEL,
       clientCreatedAt: basis.clientCreatedAt
@@ -5656,6 +5666,7 @@ function planValidateTemplateCommitReads(pkg, docs) {
   for (var cj = 0; cj < readPlan.childSubjectRefs.length; cj++) {
     var ref = readPlan.childSubjectRefs[cj];
     var doc = childSubjects[ref.subjectId];
+    if (ref.expectedUnchecked === true) continue;   // R1: format-3 base -- item records are not part of that program
     if (ref.expectedAbsent) {
       if (doc) {
         return planBlocked('targetCollision', { subjectId: ref.subjectId, recordType: ref.recordType, path: ref.path });
@@ -5712,6 +5723,7 @@ function planValidateTemplateCommitReads(pkg, docs) {
   for (var rmi = 0; rmi < readPlan.removedAssignmentRefs.length; rmi++) {
     var rmRef = readPlan.removedAssignmentRefs[rmi];
     var rmDoc = removedAssignments[rmRef.subjectId];
+    if (rmRef.expectedUnchecked === true) continue;   // R1: format-3 base
     if (!rmDoc) {
       return planBlocked('staleSubjectHead', { subjectId: rmRef.subjectId, recordType: rmRef.recordType, reason: 'subjectMissing' });
     }
@@ -6620,7 +6632,8 @@ var PLAN_READER_SUPPORTED_ENCODING_VERSION = PLAN_CANONICAL_ENCODING_VERSION;
 // silently reusing the writer's field or skipping the check entirely. A
 // schema-authority document that requires a reader generation higher than
 // this reader implements is unsupportedSchema, never silently verified.
-var PLAN_READER_SUPPORTED_GENERATION = 1;
+// R1 (2026-11-29a): reader generation 2 -- reads formats 1, 2 and 3 and client generations 1 and 2.
+var PLAN_READER_SUPPORTED_GENERATION = 2;
 
 // The owner-only V1 authority model this reader enforces, mirroring the
 // writer side's own outright rejection of delegated authority (see
@@ -6840,6 +6853,10 @@ function planReaderCheckAuthorityBasisRefsUnsupported(doc, category) {
 function planReaderCheckClientSchemaGenerationShape(doc, category) {
   if (typeof doc.clientSchemaGeneration !== 'number') {
     return planReaderConflict('clientSchemaGenerationMalformed', { category: category });
+  }
+  // R1: the supported set ({1, 2}; see PLAN_READER_SUPPORTED_CLIENT_SCHEMA_GENERATIONS).
+  if (!PLAN_READER_SUPPORTED_CLIENT_SCHEMA_GENERATIONS[doc.clientSchemaGeneration]) {
+    return planReaderUnsupported('unsupportedClientSchemaGeneration', { category: category, clientSchemaGeneration: doc.clientSchemaGeneration });
   }
   return null;
 }
@@ -7083,8 +7100,13 @@ function planReaderGateTemplateRevisionForDiscovery(templateRevision, ownerUid, 
     (typeof templateRevision.duplicatedFromSubjectId !== 'string' || !templateRevision.duplicatedFromSubjectId)) {
     return planReaderConflict('templateRevisionEnvelopeMalformed', { field: 'duplicatedFromSubjectId' });
   }
-  if (typeof templateRevision.revisionSequence !== 'number') {
+  if (typeof templateRevision.revisionSequence !== 'number' || !Number.isInteger(templateRevision.revisionSequence) || templateRevision.revisionSequence < 1) {
     return planReaderConflict('templateRevisionMissingSequence', {});
+  }
+  // R1: manifest format (absent = 1). Any other value is a format this reader does not know.
+  var trManifestFormat = planReaderManifestFormatOf(templateRevision);
+  if (trManifestFormat !== 1 && trManifestFormat !== 2 && trManifestFormat !== 3) {
+    return planReaderUnsupported('unsupportedManifestFormat', { manifestFormat: trManifestFormat });
   }
   var templateRecomputedPayloadHash = planReaderRecomputePayloadHash(templateRevision, 'planTemplateRevision');
   if (templateRecomputedPayloadHash === null || templateRecomputedPayloadHash !== templateRevision.payloadHash) {
@@ -7249,6 +7271,21 @@ function planReaderGateOperationGatewayForDiscovery(operation, gateway, ownerUid
   if (actualGatewayPredecessor !== expectedGatewayPredecessor) {
     return planReaderConflict('gatewayExpectedPredecessorRevisionIdMismatch', {});
   }
+  // R1 (spec 6.2): the gateway's own headSequence. It MAY be absent only on
+  // the legacy shape -- clientSchemaGeneration 1 AND a format-1 commit, i.e.
+  // every gateway 550479d writes. It is REQUIRED from R1 on (generation 2)
+  // and on every format-2/3 commit, and whenever present it must equal the
+  // template revision's revisionSequence exactly. (Generation agreement with
+  // the template revision and head is checked above, so a newer gateway
+  // cannot pass as legacy by dropping the field and changing its generation.)
+  var gwFormat = planReaderManifestFormatOf(templateRevision);
+  if (planReaderHasOwnKey(gateway, 'headSequence')) {
+    if (gateway.headSequence !== templateRevision.revisionSequence) {
+      return planReaderConflict('gatewayHeadSequenceMismatch', {});
+    }
+  } else if (gwFormat !== 1 || gateway.clientSchemaGeneration !== 1) {
+    return planReaderConflict('gatewayHeadSequenceMissing', {});
+  }
   return null;
 }
 
@@ -7332,6 +7369,11 @@ function planReaderGateManifestRootForDiscovery(manifestRoot, ownerUid, template
   if (manifestRootClientCreatedReject) return manifestRootClientCreatedReject;
   var manifestRootCommittedAtReject = planReaderCheckCommittedAt(manifestRoot, 'manifestRoot');
   if (manifestRootCommittedAtReject) return manifestRootCommittedAtReject;
+  var rootFormat = planReaderManifestFormatOf(templateRevision);
+  if (rootFormat !== 1) return planReaderGateContentManifestRoot(manifestRoot, templateId, templateRevision, rootFormat);
+  if (planReaderHasOwnKey(manifestRoot, 'manifestFormat')) {
+    return planReaderConflict('manifestFormatMismatch', {});
+  }
   if (!Array.isArray(manifestRoot.chunkIds) || !Array.isArray(templateRevision.manifestChunkIds) || manifestRoot.chunkIds.length !== templateRevision.manifestChunkIds.length) {
     return planReaderConflict('manifestChunkIdsMismatch', {});
   }
@@ -7343,6 +7385,30 @@ function planReaderGateManifestRootForDiscovery(manifestRoot, ownerUid, template
   if (!Array.isArray(manifestRoot.chunkHashes) || manifestRoot.chunkHashes.length !== manifestRoot.chunkIds.length) {
     return planReaderConflict('manifestChunkHashesCountMismatch', {});
   }
+  return null;
+}
+// R1: formats 2/3 -- the root lists content-addressed chunk refs in program
+// order and carries the template version's own entry; graphHash binds both.
+function planReaderGateContentManifestRoot(manifestRoot, templateId, templateRevision, format) {
+  if (manifestRoot.manifestFormat !== format) return planReaderConflict('manifestFormatMismatch', {});
+  if (planReaderHasOwnKey(manifestRoot, 'chunkIds') || planReaderHasOwnKey(manifestRoot, 'chunkHashes')) return planReaderConflict('manifestFieldsMalformed', {});
+  var refs = manifestRoot.chunks;
+  if (!Array.isArray(refs) || !Array.isArray(templateRevision.manifestChunkIds) || refs.length !== templateRevision.manifestChunkIds.length || refs.length === 0) {
+    return planReaderConflict('manifestChunkIdsMismatch', {});
+  }
+  var seen = Object.create(null);
+  for (var i = 0; i < refs.length; i++) {
+    var ref = refs[i];
+    if (!planReaderHasExactKeys(ref, PLAN_READER_CHUNK_REF_KEYS) || typeof ref.chunkId !== 'string' || ref.chunkId !== templateRevision.manifestChunkIds[i]) return planReaderConflict('manifestChunkIdsMismatch', { ordinal: i });
+    if (seen[ref.chunkId]) return planReaderConflict('duplicateChunkRef', { chunkId: ref.chunkId });
+    seen[ref.chunkId] = true;
+  }
+  if (!manifestRoot.templateEntry || typeof manifestRoot.templateEntry !== 'object' || !planReaderHasExactKeys(manifestRoot.templateEntry, PLAN_READER_V1_ENTRY_KEYS)) {
+    return planReaderConflict('manifestTemplateEntryMalformed', {});
+  }
+  var recomputed;
+  try { recomputed = planReaderContentManifestGraphHash(format, manifestRoot.manifestId, templateId, templateRevision.revisionId, manifestRoot.templateEntry, refs); } catch (e) { return planReaderConflict('manifestGraphHashMismatch', {}); }
+  if (recomputed !== manifestRoot.graphHash) return planReaderConflict('manifestGraphHashMismatch', {});
   return null;
 }
 
@@ -7521,6 +7587,229 @@ function planReaderGateManifestEntryForDiscovery(entry, templateId, ownerUid, se
 // responsible for having actually attempted every planned read before calling
 // this function; a null here is always treated as "missing", never silently
 // skipped.
+// =========================================================================
+// R1 READER (PLAN-SAVE-APPROACH3-SPEC revision 4, release 2026-11-29a).
+// One shared set of record validators for: the full open (staged discovery
+// gates AND the full validator below), and -- for the later R2 writer --
+// existing-chunk reuse and the save's own package check. R1 itself still
+// WRITES only format 1 (see planBuildCommitBasis / the commit package).
+//   * manifest formats: 1 (today's), 2 (entries record each item record's
+//     writer), 3 (the immutable manifest is the only authority; item
+//     records are not read);
+//   * writer evidence (spec C9): every reused record is checked against the
+//     committed gateway of the save that wrote it, not the latest save;
+//   * legacy gateways (generation 1, format 1, as written by 550479d) may
+//     omit headSequence; it is required on everything else (spec 6.2);
+//   * order keys: any finite number (R2 may write fractional keys).
+// =========================================================================
+var PLAN_READER_SUPPORTED_CLIENT_SCHEMA_GENERATIONS = Object.freeze({ 1: true, 2: true });
+var PLAN_READER_MAX_WRITER_GATEWAYS = 1000;
+var PLAN_READER_V1_ENTRY_KEYS = Object.freeze(['dependencyRefs', 'path', 'payloadHash', 'recordId', 'recordType', 'revisionId', 'subjectId']);
+var PLAN_READER_V2_ENTRY_KEYS = Object.freeze(['dependencyRefs', 'path', 'payloadHash', 'recordId', 'recordType', 'revisionId', 'subjectId', 'subjectWriteGatewayId', 'subjectWriteOperationId']);
+var PLAN_READER_CHUNK_REF_KEYS = Object.freeze(['chunkGroup', 'chunkHash', 'chunkId', 'entryCount']);
+var PLAN_READER_CONTENT_CHUNK_KEYS = Object.freeze(['actorUid', 'authorityBasisRefs', 'authorityKind', 'authorityScope', 'canonicalEncodingVersion', 'chunkFormat', 'chunkGroup', 'chunkHash',
+  'chunkId', 'clientCreatedAt', 'clientSchemaGeneration', 'commitState', 'committedAt', 'createdByOperationId', 'effectiveBoundary', 'entries', 'entryCount', 'gatewayId', 'lifecycleState',
+  'ownerDomain', 'ownerUid', 'recordId', 'recordType', 'schemaVersion', 'sourceKind', 'sourceRefs', 'templateId']);
+
+function planReaderManifestFormatOf(templateRevision) {
+  if (!templateRevision || !planReaderHasOwnKey(templateRevision, 'manifestFormat')) return 1;
+  return templateRevision.manifestFormat;
+}
+function planReaderHasExactKeys(obj, sortedKeys) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  var keys = Object.keys(obj).sort();
+  if (keys.length !== sortedKeys.length) return false;
+  for (var i = 0; i < keys.length; i++) if (keys[i] !== sortedKeys[i]) return false;
+  return true;
+}
+function planReaderEntryOrderCompare(a, b) {
+  if (a.recordType !== b.recordType) return a.recordType < b.recordType ? -1 : 1;
+  if (a.subjectId !== b.subjectId) return a.subjectId < b.subjectId ? -1 : 1;
+  return 0;
+}
+// Content address of a format-2/3 chunk (spec section 7): the hash covers
+// exactly {chunkFormat, ownerUid, templateId, chunkGroup, entries}.
+function planReaderContentChunkHash(format, ownerUid, templateId, chunkGroup, entries) {
+  return planSha256Hex(planBuildCanonicalEncoding({ chunkFormat: format, ownerUid: ownerUid, templateId: templateId, chunkGroup: chunkGroup, entries: entries }));
+}
+function planReaderContentChunkId(format, hash) { return 'pmc' + format + '_' + hash; }
+function planReaderContentManifestGraphHash(format, manifestId, templateId, templateRevisionId, templateEntry, chunks) {
+  return planSha256Hex(planBuildCanonicalEncoding({ manifestFormat: format, manifestId: manifestId, templateId: templateId, templateRevisionId: templateRevisionId, templateEntry: templateEntry, chunks: chunks }));
+}
+function planReaderOrderKeyValid(v) { return typeof v === 'number' && isFinite(v); }
+
+// Writer evidence: a gateway is evidence for a record only if it is a valid,
+// committed gateway of THIS program for THAT operation.
+function planReaderValidateWriterGateway(g, gatewayId, operationId, ownerUid, templateId) {
+  var d = { gatewayId: gatewayId };
+  if (typeof gatewayId !== 'string' || !gatewayId || typeof operationId !== 'string' || !operationId) return planReaderConflict('writerGatewayMissing', d);
+  if (!g || typeof g !== 'object') return planReaderConflict('writerGatewayMissing', d);
+  if (g.recordType !== 'planCommitGateway' || g.recordId !== gatewayId || g.gatewayId !== gatewayId) return planReaderConflict('writerGatewayIdentityMismatch', d);
+  if (g.ownerUid !== ownerUid) return planReaderConflict('crossOwnerReference', { field: 'writerGateway.ownerUid', gatewayId: gatewayId });
+  if (!planReaderIsSupportedSchemaDoc(g)) return planReaderUnsupported('writerGatewayUnsupportedSchemaOrEncoding', d);
+  if (g.ownerDomain !== 'plan') return planReaderConflict('writerGatewayEnvelopeMalformed', { gatewayId: gatewayId, field: 'ownerDomain' });
+  if (g.authorityKind !== PLAN_READER_SUPPORTED_AUTHORITY_KIND || g.actorUid !== ownerUid) return planReaderConflict('delegatedAuthorityUnsupported', { category: 'writerGateway', gatewayId: gatewayId });
+  if (!Array.isArray(g.authorityBasisRefs)) return planReaderConflict('authorityBasisRefsMissing', { category: 'writerGateway', gatewayId: gatewayId });
+  var r = planReaderCheckAuthorityBasisRefsUnsupported(g, 'writerGateway'); if (r) return r;
+  r = planReaderCheckAuthorityScopeShape(g, ownerUid, 'writerGateway'); if (r) return r;
+  if (g.sourceKind !== 'planEditorCommit') return planReaderConflict('writerGatewayEnvelopeMalformed', { gatewayId: gatewayId, field: 'sourceKind' });
+  r = planReaderCheckSourceRefs(g, 'writerGateway'); if (r) return r;
+  if (g.commitState !== 'committed') return planReaderConflict('writerGatewayNotCommitted', d);
+  if (g.lifecycleState !== 'active') return planReaderConflict('writerGatewayEnvelopeMalformed', { gatewayId: gatewayId, field: 'lifecycleState' });
+  if (g.effectiveBoundary !== 'immediate') return planReaderConflict('writerGatewayEnvelopeMalformed', { gatewayId: gatewayId, field: 'effectiveBoundary' });
+  r = planReaderCheckClientSchemaGenerationShape(g, 'writerGateway'); if (r) return r;
+  r = planReaderCheckClientCreatedAtShape(g, 'writerGateway'); if (r) return r;
+  r = planReaderCheckCommittedAt(g, 'writerGateway'); if (r) return r;
+  if (g.templateId !== templateId) return planReaderConflict('writerGatewayOtherTemplate', d);
+  if (g.operationId !== operationId || g.createdByOperationId !== operationId) return planReaderConflict('writerGatewayOperationMismatch', d);
+  if (typeof g.manifestId !== 'string' || !g.manifestId || typeof g.templateRevisionId !== 'string' || !g.templateRevisionId || typeof g.writeSetHash !== 'string' || !g.writeSetHash) {
+    return planReaderConflict('writerGatewayBindingMalformed', d);
+  }
+  if (planReaderHasOwnKey(g, 'headSequence') && !(Number.isInteger(g.headSequence) && g.headSequence >= 1)) return planReaderConflict('writerGatewayEnvelopeMalformed', { gatewayId: gatewayId, field: 'headSequence' });
+  return null;
+}
+// A reused record must agree with ITS OWN writer save (not the latest save).
+function planReaderCheckWriterAgreement(doc, writer, ownerUid, category) {
+  var r = planReaderCheckClientSchemaGenerationAgreement(doc, writer.clientSchemaGeneration, category); if (r) return r;
+  r = planReaderCheckClientCreatedAtAgreement(doc, writer.clientCreatedAt, category); if (r) return r;
+  r = planReaderCheckAuthorityScopeAgreement(doc, ownerUid, writer.authorityScope, category); if (r) return r;
+  if (doc.actorUid !== writer.actorUid) return planReaderConflict('actorUidDisagreement', { category: category });
+  return null;
+}
+function planReaderWriterFor(writerGateways, gatewayId) {
+  return (writerGateways && typeof writerGateways === 'object' && typeof gatewayId === 'string' && planReaderHasOwnKey(writerGateways, gatewayId)) ? writerGateways[gatewayId] : null;
+}
+// THE chunk validator for formats 2/3: content + identity + exact field set +
+// verified writer + envelope agreement with that writer. Used by the staged
+// discovery gate, the full validator, and (R2) existing-chunk reuse.
+function planReaderGateContentChunkForDiscovery(chunkDoc, ref, ordinal, ownerUid, templateId, format, writerGateways) {
+  var cid = ref && ref.chunkId;
+  if (!planReaderHasExactKeys(ref, PLAN_READER_CHUNK_REF_KEYS) || typeof ref.chunkId !== 'string' || !ref.chunkId) return planReaderConflict('manifestChunkRefMalformed', { ordinal: ordinal });
+  if (!chunkDoc || typeof chunkDoc !== 'object') return planReaderConflict('missingPlannedRead', { category: 'manifestChunk', chunkId: cid });
+  if (chunkDoc.recordType !== 'planGraphManifestChunk' || chunkDoc.chunkId !== cid || chunkDoc.recordId !== cid) return planReaderConflict('chunkIdentityMismatch', { expectedChunkId: cid });
+  if (chunkDoc.ownerUid !== ownerUid) return planReaderConflict('crossOwnerReference', { field: 'manifestChunk.ownerUid', chunkId: cid });
+  if (!planReaderIsSupportedSchemaDoc(chunkDoc)) return planReaderUnsupported('manifestChunkUnsupportedSchemaOrEncoding', { chunkId: cid });
+  if (!planReaderHasExactKeys(chunkDoc, PLAN_READER_CONTENT_CHUNK_KEYS)) return planReaderConflict('chunkFieldsMalformed', { chunkId: cid });
+  if (chunkDoc.chunkFormat !== format) return planReaderConflict('chunkFormatMismatch', { chunkId: cid });
+  if (chunkDoc.templateId !== templateId) return planReaderConflict('chunkTemplateMismatch', { chunkId: cid });
+  if (typeof chunkDoc.chunkGroup !== 'string' || !chunkDoc.chunkGroup || chunkDoc.chunkGroup !== ref.chunkGroup) return planReaderConflict('chunkGroupMismatch', { chunkId: cid });
+  if (!Array.isArray(chunkDoc.entries) || chunkDoc.entries.length === 0 || chunkDoc.entries.length !== chunkDoc.entryCount || chunkDoc.entryCount !== ref.entryCount) return planReaderConflict('chunkBoundsMismatch', { chunkId: cid });
+  if (chunkDoc.entries.length > PLAN_MANIFEST_MAX_ENTRIES_PER_CHUNK) return planReaderConflict('chunkBoundsMismatch', { chunkId: cid, maxEntries: PLAN_MANIFEST_MAX_ENTRIES_PER_CHUNK });   // R1 rev 1
+  var entryKeys = format === 2 ? PLAN_READER_V2_ENTRY_KEYS : PLAN_READER_V1_ENTRY_KEYS;
+  for (var i = 0; i < chunkDoc.entries.length; i++) {
+    var e = chunkDoc.entries[i];
+    if (!planReaderHasExactKeys(e, entryKeys)) return planReaderConflict('malformedManifestEntry', { chunkId: cid, index: i });
+    if (i > 0 && planReaderEntryOrderCompare(chunkDoc.entries[i - 1], e) >= 0) return planReaderConflict('chunkEntriesNotCanonical', { chunkId: cid, index: i });
+  }
+  var hash;
+  try { hash = planReaderContentChunkHash(format, chunkDoc.ownerUid, chunkDoc.templateId, chunkDoc.chunkGroup, chunkDoc.entries); } catch (e2) { return planReaderConflict('chunkHashMismatch', { chunkId: cid }); }
+  if (chunkDoc.chunkHash !== hash || cid !== planReaderContentChunkId(format, hash) || ref.chunkHash !== hash) return planReaderConflict('chunkHashMismatch', { chunkId: cid });
+  if (chunkDoc.ownerDomain !== 'plan') return planReaderConflict('chunkEnvelopeMalformed', { chunkId: cid, field: 'ownerDomain' });
+  if (chunkDoc.authorityKind !== PLAN_READER_SUPPORTED_AUTHORITY_KIND || chunkDoc.actorUid !== ownerUid) return planReaderConflict('delegatedAuthorityUnsupported', { category: 'manifestChunk', chunkId: cid });
+  if (!Array.isArray(chunkDoc.authorityBasisRefs)) return planReaderConflict('authorityBasisRefsMissing', { category: 'manifestChunk', chunkId: cid });
+  var r = planReaderCheckAuthorityBasisRefsUnsupported(chunkDoc, 'manifestChunk'); if (r) return r;
+  r = planReaderCheckAuthorityScopeShape(chunkDoc, ownerUid, 'manifestChunk'); if (r) return r;
+  if (chunkDoc.sourceKind !== 'planEditorCommit') return planReaderConflict('chunkEnvelopeMalformed', { chunkId: cid, field: 'sourceKind' });
+  r = planReaderCheckSourceRefs(chunkDoc, 'manifestChunk'); if (r) return r;
+  if (chunkDoc.commitState !== 'committed') return planReaderConflict('chunkEnvelopeMalformed', { chunkId: cid, field: 'commitState' });
+  if (chunkDoc.lifecycleState !== 'active') return planReaderConflict('chunkEnvelopeMalformed', { chunkId: cid, field: 'lifecycleState' });
+  if (chunkDoc.effectiveBoundary !== 'immediate') return planReaderConflict('chunkEnvelopeMalformed', { chunkId: cid, field: 'effectiveBoundary' });
+  r = planReaderCheckClientSchemaGenerationShape(chunkDoc, 'manifestChunk'); if (r) return r;
+  r = planReaderCheckClientCreatedAtShape(chunkDoc, 'manifestChunk'); if (r) return r;
+  r = planReaderCheckCommittedAt(chunkDoc, 'manifestChunk'); if (r) return r;
+  var writer = planReaderWriterFor(writerGateways, chunkDoc.gatewayId);
+  r = planReaderValidateWriterGateway(writer, chunkDoc.gatewayId, chunkDoc.createdByOperationId, ownerUid, templateId); if (r) return r;
+  return planReaderCheckWriterAgreement(chunkDoc, writer, ownerUid, 'manifestChunk');
+}
+
+// R1 rev 1 -- the agreed week-grouping contract for content-addressed chunks
+// (formats 2 and 3). Ownership comes from the VALIDATED canonical graph, never
+// from names or positions:
+//   * every week is a microcycle, identified by the microcycleId that its
+//     schedule opportunities carry; its place is that microcycle's orderKey
+//     (ties broken by microcycleId);
+//   * every child record (assignment, prescription, set, rule, implementation
+//     relationship) belongs to the one week whose opportunity reaches it through
+//     the dependency graph. A record reached from two weeks, or from none, has no
+//     owner and is refused. (A progression series is a label shared by rules;
+//     each rule still belongs to its own assignment's week.)
+// The chunk contract (checked in the order 2, 1, 3, 4):
+//   1. chunkGroup is exactly the owning week's microcycleId, for every entry;
+//   2. a group names a week that exists in this graph;
+//   3. all chunks of one week are adjacent in the root's chunk list, and weeks
+//      appear in week order;
+//   4. within a week, entries are in canonical order across its chunks (each
+//      chunk's first entry follows the previous chunk's last); at most
+//      PLAN_MANIFEST_MAX_ENTRIES_PER_CHUNK entries per chunk (checked at
+//      discovery); chunk boundaries inside a week are otherwise free.
+function planReaderCheckContentChunkWeekOwnership(chunkRefs, chunkInputs, allEntries, entryChunk, nodesBySubjectId, templateId) {
+  var weekOrder = Object.create(null);
+  var owner = Object.create(null);
+  var sids = Object.keys(nodesBySubjectId);
+  for (var i = 0; i < sids.length; i++) {
+    var n = nodesBySubjectId[sids[i]];
+    if (n.recordType !== 'planScheduleOpportunityRevision') continue;
+    var mc = n.doc && n.doc.microcycle;
+    if (!mc || typeof mc !== 'object' || typeof mc.microcycleId !== 'string' || !mc.microcycleId || typeof mc.orderKey !== 'number' || !isFinite(mc.orderKey)) {
+      return planReaderConflict('opportunityMicrocycleMalformed', { subjectId: n.subjectId });
+    }
+    if (planReaderHasOwnKey(weekOrder, mc.microcycleId) && weekOrder[mc.microcycleId] !== mc.orderKey) {
+      return planReaderConflict('microcycleOrderInconsistent', { microcycleId: mc.microcycleId });
+    }
+    weekOrder[mc.microcycleId] = mc.orderKey;
+    // Walk everything this opportunity reaches (the opportunity included).
+    var stack = [n.subjectId];
+    var seen = Object.create(null);
+    while (stack.length) {
+      var cur = stack.pop();
+      if (seen[cur]) continue;
+      seen[cur] = true;
+      if (planReaderHasOwnKey(owner, cur) && owner[cur] !== mc.microcycleId) {
+        return planReaderConflict('chunkGroupOwnershipAmbiguous', { subjectId: cur, microcycleIds: [owner[cur], mc.microcycleId].sort() });
+      }
+      owner[cur] = mc.microcycleId;
+      var deps = nodesBySubjectId[cur].dependencyRefs;
+      for (var d = 0; d < deps.length; d++) stack.push(deps[d].subjectId);
+    }
+  }
+  // Rule 2: every group names a week of this graph.
+  for (var u = 0; u < chunkRefs.length; u++) {
+    if (!planReaderHasOwnKey(weekOrder, chunkRefs[u].chunkGroup)) return planReaderConflict('chunkGroupUnknown', { chunkId: chunkRefs[u].chunkId, chunkGroup: chunkRefs[u].chunkGroup });
+  }
+  // Rule 1: every entry sits in its owning week's group.
+  for (var e = 0; e < allEntries.length; e++) {
+    var sid = allEntries[e].subjectId;
+    if (sid === templateId) continue;
+    if (!planReaderHasOwnKey(owner, sid)) return planReaderConflict('chunkGroupOwnerMissing', { subjectId: sid });
+    var eref = chunkRefs[entryChunk[sid]];
+    if (eref.chunkGroup !== owner[sid]) {
+      return planReaderConflict('chunkGroupContentMismatch', { subjectId: sid, chunkId: eref.chunkId, chunkGroup: eref.chunkGroup, owningMicrocycleId: owner[sid] });
+    }
+  }
+  // Rules 3 and 4: one adjacent run per week, weeks in order, canonical order
+  // continuing across the chunks of one week.
+  var closed = Object.create(null);
+  var prevGroup = null;
+  for (var c = 0; c < chunkRefs.length; c++) {
+    var g = chunkRefs[c].chunkGroup;
+    if (g !== prevGroup) {
+      if (closed[g]) return planReaderConflict('chunkGroupNotContiguous', { chunkId: chunkRefs[c].chunkId, chunkGroup: g });
+      if (prevGroup !== null) {
+        closed[prevGroup] = true;
+        var po = weekOrder[prevGroup], go = weekOrder[g];
+        if (go < po || (go === po && g < prevGroup)) return planReaderConflict('chunkGroupOrderMismatch', { chunkId: chunkRefs[c].chunkId, chunkGroup: g, after: prevGroup });
+      }
+      prevGroup = g;
+    } else {
+      var prevEntries = chunkInputs[c - 1].doc.entries, curEntries = chunkInputs[c].doc.entries;
+      if (planReaderEntryOrderCompare(prevEntries[prevEntries.length - 1], curEntries[0]) >= 0) {
+        return planReaderConflict('chunkEntriesNotCanonical', { chunkId: chunkRefs[c].chunkId, index: 0 });
+      }
+    }
+  }
+  return null;
+}
+
 function planValidateCanonicalTemplateRead(input) {
   if (!input || typeof input !== 'object') {
     throw new Error('planValidateCanonicalTemplateRead: input is required');
@@ -7738,14 +8027,42 @@ function planValidateCanonicalTemplateRead(input) {
 
   // ---- Step 7: manifest chunks (spec §10) ----
   var manifestChunksInput = Array.isArray(docs.manifestChunks) ? docs.manifestChunks : null;
-  if (!manifestChunksInput || manifestChunksInput.length !== manifestRoot.chunkIds.length) {
+  var expectedChunkCount = planReaderManifestFormatOf(templateRevision) === 1 ? manifestRoot.chunkIds.length : manifestRoot.chunks.length;   // R1
+  if (!manifestChunksInput || manifestChunksInput.length !== expectedChunkCount) {
     return planReaderConflict('missingPlannedRead', { category: 'manifestChunks' });
   }
   var allEntries = []; // flattened, in chunk order, each: {recordType, recordId, subjectId, revisionId, path, payloadHash, dependencyRefs}
   var seenEntrySubjectIds = Object.create(null);
   var recomputedChunkHashes = [];
   var totalEntryCount = 0;
-  for (var ci = 0; ci < manifestChunksInput.length; ci++) {
+  // R1: writer evidence (gateway documents read once per distinct writer) and the manifest format.
+  var writerGateways = (docs.writerGateways && typeof docs.writerGateways === 'object') ? docs.writerGateways : {};
+  var manifestFormat = planReaderManifestFormatOf(templateRevision);
+  var contentEntryChunk = Object.create(null);
+  if (manifestFormat !== 1) {
+    for (var cf = 0; cf < manifestChunksInput.length; cf++) {
+      var cref = manifestRoot.chunks[cf];
+      var cdoc = manifestChunksInput[cf] && manifestChunksInput[cf].doc;
+      if (!manifestChunksInput[cf] || manifestChunksInput[cf].chunkId !== cref.chunkId) return planReaderConflict('missingPlannedRead', { category: 'manifestChunks', ordinal: cf });
+      var contentChunkReject = planReaderGateContentChunkForDiscovery(cdoc, cref, cf, ownerUid, templateId, manifestFormat, writerGateways);
+      if (contentChunkReject) return contentChunkReject;
+      totalEntryCount += cdoc.entries.length;
+      for (var cfe = 0; cfe < cdoc.entries.length; cfe++) {
+        var centry = cdoc.entries[cfe];
+        if (centry.subjectId === templateId) return planReaderConflict('duplicateManifestEntry', { subjectId: centry.subjectId });
+        var centryReject = planReaderGateManifestEntryForDiscovery(centry, templateId, ownerUid, seenEntrySubjectIds, targetRevisionId);
+        if (centryReject) return centryReject;
+        contentEntryChunk[centry.subjectId] = cf;   // R1 rev 1: for the week-ownership check (Step 11)
+        allEntries.push(centry);
+      }
+    }
+    var rootTemplateEntryReject = planReaderGateManifestEntryForDiscovery(manifestRoot.templateEntry, templateId, ownerUid, seenEntrySubjectIds, targetRevisionId);
+    if (rootTemplateEntryReject) return rootTemplateEntryReject;
+    if (manifestRoot.templateEntry.subjectId !== templateId) return planReaderConflict('manifestTemplateEntryMalformed', {});
+    allEntries.push(manifestRoot.templateEntry);
+    totalEntryCount += 1;
+  }
+  for (var ci = 0; manifestFormat === 1 && ci < manifestChunksInput.length; ci++) {
     var expectedChunkId = manifestRoot.chunkIds[ci];
     var chunkEntry = manifestChunksInput[ci];
     var chunkDoc = chunkEntry && chunkEntry.doc;
@@ -7776,9 +8093,11 @@ function planValidateCanonicalTemplateRead(input) {
   }
 
   // ---- Step 8: manifest/graph hash (spec §10) ----
-  var recomputedGraphHash = planReaderRecomputeManifestGraphHash(manifestRoot.manifestId, recomputedChunkHashes);
-  if (recomputedGraphHash !== manifestRoot.graphHash) {
-    return planReaderConflict('manifestGraphHashMismatch', {});
+  if (manifestFormat === 1) {
+    var recomputedGraphHash = planReaderRecomputeManifestGraphHash(manifestRoot.manifestId, recomputedChunkHashes);
+    if (recomputedGraphHash !== manifestRoot.graphHash) {
+      return planReaderConflict('manifestGraphHashMismatch', {});
+    }
   }
 
   // ---- Step 9: every named child revision (and, for a current read, its
@@ -7935,10 +8254,14 @@ function planValidateCanonicalTemplateRead(input) {
       var childRevClientCreatedReject = planReaderCheckClientCreatedAtAgreement(childDoc, templateRevision.clientCreatedAt, 'childRevision');
       if (childRevClientCreatedReject) return childRevClientCreatedReject;
     } else {
-      var childRevGenReject = planReaderCheckClientSchemaGenerationShape(childDoc, 'childRevision');
-      if (childRevGenReject) return childRevGenReject;
-      var childRevClientCreatedReject = planReaderCheckClientCreatedAtShape(childDoc, 'childRevision');
-      if (childRevClientCreatedReject) return childRevClientCreatedReject;
+      // R1 (spec C9): a reused revision is checked against the committed
+      // gateway of the save that CREATED it (writer evidence), replacing the
+      // previous shape-only check.
+      var childRevWriter = planReaderWriterFor(writerGateways, childDoc.gatewayId);
+      var childRevWriterReject = planReaderValidateWriterGateway(childRevWriter, childDoc.gatewayId, childDoc.createdByOperationId, ownerUid, templateId);
+      if (childRevWriterReject) return planReaderConflict(childRevWriterReject.reason, Object.assign({ subjectId: e.subjectId, category: 'childRevisionWriter' }, childRevWriterReject.details));
+      var childRevAgreeReject = planReaderCheckWriterAgreement(childDoc, childRevWriter, ownerUid, 'childRevision');
+      if (childRevAgreeReject) return childRevAgreeReject;
     }
     var childRevCommittedAtReject = planReaderCheckCommittedAt(childDoc, 'childRevision');
     if (childRevCommittedAtReject) return childRevCommittedAtReject;
@@ -7957,7 +8280,7 @@ function planValidateCanonicalTemplateRead(input) {
       return planReaderConflict('manifestEntryDependencyRefsClaimMismatch', { subjectId: e.subjectId });
     }
 
-    if (!isHistorical) {
+    if (!isHistorical && manifestFormat !== 3) {
       var subjDoc = childSubjectsInput[e.subjectId];
       if (!subjDoc || typeof subjDoc !== 'object') {
         return planReaderConflict('missingPlannedRead', { category: 'childSubject', subjectId: e.subjectId });
@@ -8019,9 +8342,12 @@ function planValidateCanonicalTemplateRead(input) {
       if (childSubjScopeReject) return childSubjScopeReject;
       var childSubjSourceRefsReject = planReaderCheckSourceRefs(subjDoc, 'childSubject');
       if (childSubjSourceRefsReject) return childSubjSourceRefsReject;
-      var childSubjGenReject = planReaderCheckClientSchemaGenerationAgreement(subjDoc, templateRevision.clientSchemaGeneration, 'childSubject');
+      // Format 2 (R1): a record last written by an EARLIER save agrees with
+      // that writer instead (checked below with the provenance).
+      var subjWrittenByCurrent = manifestFormat !== 2 || (e.subjectWriteOperationId === operation.operationId && e.subjectWriteGatewayId === gateway.gatewayId);
+      var childSubjGenReject = subjWrittenByCurrent ? planReaderCheckClientSchemaGenerationAgreement(subjDoc, templateRevision.clientSchemaGeneration, 'childSubject') : planReaderCheckClientSchemaGenerationShape(subjDoc, 'childSubject');
       if (childSubjGenReject) return childSubjGenReject;
-      var childSubjClientCreatedReject = planReaderCheckClientCreatedAtAgreement(subjDoc, templateRevision.clientCreatedAt, 'childSubject');
+      var childSubjClientCreatedReject = subjWrittenByCurrent ? planReaderCheckClientCreatedAtAgreement(subjDoc, templateRevision.clientCreatedAt, 'childSubject') : planReaderCheckClientCreatedAtShape(subjDoc, 'childSubject');
       if (childSubjClientCreatedReject) return childSubjClientCreatedReject;
       var childSubjCommittedAtReject = planReaderCheckCommittedAt(subjDoc, 'childSubject');
       if (childSubjCommittedAtReject) return childSubjCommittedAtReject;
@@ -8033,8 +8359,23 @@ function planValidateCanonicalTemplateRead(input) {
       // cross-checked against the operation/gateway this read already
       // verified -- an independent probe changed only
       // planAssignmentSubject.updatedByOperationId and it went undetected.
-      if (subjDoc.updatedByOperationId !== operation.operationId || subjDoc.gatewayId !== gateway.gatewayId) {
+      // Format 1: every item record was written by the current save.
+      // Format 2 (R1): by the save the manifest entry records, which must be a
+      // verified writer of this program; the record agrees with THAT writer.
+      var subjWriterOp = manifestFormat === 2 ? e.subjectWriteOperationId : operation.operationId;
+      var subjWriterGw = manifestFormat === 2 ? e.subjectWriteGatewayId : gateway.gatewayId;
+      if (subjDoc.updatedByOperationId !== subjWriterOp || subjDoc.gatewayId !== subjWriterGw) {
         return planReaderConflict('childSubjectProvenanceMismatch', { subjectId: e.subjectId });
+      }
+      if (manifestFormat === 2 && !(subjWriterOp === operation.operationId && subjWriterGw === gateway.gatewayId)) {
+        var subjWriter = planReaderWriterFor(writerGateways, subjWriterGw);
+        var subjWriterReject = planReaderValidateWriterGateway(subjWriter, subjWriterGw, subjWriterOp, ownerUid, templateId);
+        if (subjWriterReject) return planReaderConflict(subjWriterReject.reason, Object.assign({ subjectId: e.subjectId, category: 'childSubjectWriter' }, subjWriterReject.details));
+        var subjAgreeReject = planReaderCheckWriterAgreement(subjDoc, subjWriter, ownerUid, 'childSubject');
+        if (subjAgreeReject) return subjAgreeReject;
+      }
+      if (manifestFormat === 2 && planReaderHasOwnKey(subjDoc, 'templateId') && subjDoc.templateId !== templateId) {
+        return planReaderConflict('childSubjectTemplateMismatch', { subjectId: e.subjectId });
       }
       if (subjDoc.headRevisionId !== e.revisionId) {
         return planReaderConflict('staleChildHeadRevision', { subjectId: e.subjectId });
@@ -8116,6 +8457,12 @@ function planValidateCanonicalTemplateRead(input) {
     }
   }
 
+  // ---- Step 11 (formats 2/3; R1 rev 1): week ownership of every chunk ----
+  if (manifestFormat !== 1) {
+    var weekReject = planReaderCheckContentChunkWeekOwnership(manifestRoot.chunks, manifestChunksInput, allEntries, contentEntryChunk, nodesBySubjectId, templateId);
+    if (weekReject) return weekReject;
+  }
+
   // ---- Assemble the verified, deeply frozen result ----
   var childMaps = {
     assignments: {}, scheduleOpportunities: {}, prescriptions: {},
@@ -8167,10 +8514,12 @@ function planValidateCanonicalTemplateRead(input) {
     manifest: {
       manifestId: manifestRoot.manifestId,
       graphHash: manifestRoot.graphHash,
-      chunkIds: manifestRoot.chunkIds.slice(),
-      chunkHashes: manifestRoot.chunkHashes.slice(),
+      // R1: formats 2/3 list content-addressed chunk refs instead of chunkIds/chunkHashes.
+      manifestFormat: manifestFormat,
+      chunkIds: manifestFormat === 1 ? manifestRoot.chunkIds.slice() : manifestRoot.chunks.map(function (r) { return r.chunkId; }),
+      chunkHashes: manifestFormat === 1 ? manifestRoot.chunkHashes.slice() : manifestRoot.chunks.map(function (r) { return r.chunkHash; }),
       recordCount: manifestRoot.recordCount,
-      chunkCount: manifestRoot.chunkIds.length
+      chunkCount: manifestFormat === 1 ? manifestRoot.chunkIds.length : manifestRoot.chunks.length
     },
     operation: {
       operationId: operation.operationId,
@@ -8193,8 +8542,9 @@ function planValidateCanonicalTemplateRead(input) {
     headRevisionId: templateRevision.revisionId,
     headSequence: isHistorical ? null : templateSubject.headSequence,
     manifestId: manifestRoot.manifestId,
-    manifestChunkIds: manifestRoot.chunkIds.slice(),
-    manifestChunkHashes: manifestRoot.chunkHashes.slice(),
+    manifestChunkIds: manifestFormat === 1 ? manifestRoot.chunkIds.slice() : manifestRoot.chunks.map(function (r) { return r.chunkId; }),
+    manifestChunkHashes: manifestFormat === 1 ? manifestRoot.chunkHashes.slice() : manifestRoot.chunks.map(function (r) { return r.chunkHash; }),
+    manifestFormat: manifestFormat,
     operationId: operation.operationId,
     gatewayId: gateway.gatewayId,
     schemaVersion: templateRevision.schemaVersion,
@@ -8261,6 +8611,11 @@ function planBuildCanonicalTemplateProfile(input) {
     var sess = opp.semanticPayload && opp.semanticPayload.session;
     if (!mc || !mc.microcycleId || !sess || !sess.sessionId) {
       fail('scheduleOpportunityMissingMicrocycleOrSessionIdentity', { subjectId: opp.subjectId });
+      break;
+    }
+    // R1: stable order keys -- any finite number (R2 may write fractional keys between neighbours).
+    if (!planReaderOrderKeyValid(mc.orderKey) || !planReaderOrderKeyValid(sess.orderKey) || !planReaderOrderKeyValid(opp.semanticPayload.orderKey)) {
+      fail('orderKeyMalformed', { subjectId: opp.subjectId });
       break;
     }
     if (!planReaderHasOwnKey(microcyclesById, mc.microcycleId)) {
@@ -8394,6 +8749,9 @@ function planBuildCanonicalTemplateProfile(input) {
     var seenOrderKeys = {};
     for (var sni = 0; sni < arr.length; sni++) {
       var sn = arr[sni];
+      if (!planReaderOrderKeyValid(sn.semanticPayload.orderKey)) {
+        return planReaderConflict('orderKeyMalformed', { subjectId: sn.subjectId });
+      }
       if (planReaderHasOwnKey(seenOrderKeys, sn.semanticPayload.orderKey)) {
         return planReaderConflict('duplicateSetOrderKey', { prescriptionSubjectId: pidKey, orderKey: sn.semanticPayload.orderKey });
       }
@@ -8722,6 +9080,9 @@ function planBuildCanonicalTemplateEditSession(input) {
     priorRevisionsBySubjectId: priorRevisionsBySubjectId,
     priorChildHeadsBySubjectId: priorChildHeadsBySubjectId,
     priorAssignmentSubjectIds: priorAssignmentSubjectIds,
+    // R1: the opened program's manifest format. For format 3 the item records are not
+    // part of the program, so the (format-1) R1 writer re-writes them unchecked.
+    priorManifestFormat: graph.manifest.manifestFormat || 1,
     startingSemanticHash: startingSemanticHash
   };
 
@@ -8991,7 +9352,14 @@ var PLAN_CANONICAL_PROGRESSION_DEFAULTS = Object.freeze({
 // ---- New, explicit client-schema-generation constant Slice 5A stamps on
 // every commit basis. No prior caller ever supplied one (round-1 §1.3: "None
 // of these exist as concepts anywhere in today's UI").
-var PLAN_CANONICAL_CLIENT_SCHEMA_GENERATION = 1;
+// R1 (2026-11-29a): records written by this release carry clientSchemaGeneration 2
+// (still schemaVersion 1, still manifest format 1). The live 550479d reader only
+// checks that the generation is a number and agrees within one commit, so it still
+// reads R1's saves (rollback). EXCEPTION: the template-summary projection keeps
+// generation 1, because 550479d's library list hides any summary whose generation
+// is not exactly 1 (firebase.js TEMPLATE_SUMMARY_SUPPORTED_CLIENT_SCHEMA_GENERATIONS).
+var PLAN_CANONICAL_CLIENT_SCHEMA_GENERATION = 2;
+var PLAN_TEMPLATE_SUMMARY_CLIENT_SCHEMA_GENERATION = 1;
 
 // ---- Typed error for the adapter's own shape-level input rejection
 // (round-1 §4: "Rejects unsupported or malformed editor state rather than
@@ -9305,7 +9673,9 @@ function planBuildCommitBasis(ownerUid, actorUid, priorCanonicalBase, deviceId, 
     templateSubject: templateSubject,
     priorRevisionsBySubjectId: priorRevisionsBySubjectId,
     priorChildHeadsBySubjectId: priorChildHeadsBySubjectId,
-    priorAssignmentSubjectIds: prior ? prior.priorAssignmentSubjectIds : []
+    priorAssignmentSubjectIds: prior ? prior.priorAssignmentSubjectIds : [],
+    // R1: 3 when the opened program is format 3 (item records not authoritative).
+    priorManifestFormat: prior && prior.priorManifestFormat === 3 ? 3 : 1
   };
 }
 
@@ -12311,6 +12681,13 @@ async function planCanonicalEditorHandleSave() {
     }
     if (!built.ok) {
       var blockedResult = { status: built.status, blockReason: built.blockReason, details: built.details || {}, draft: built.draft };
+      // R1 rev 1 (brought forward from a9bc724, release 2026-11-28d): a save
+      // refused by one of the size safety caps used to render as a bare
+      // "Blocked". Say what happened, that nothing was saved and that the
+      // draft is still here. Wording only: the caps, the check and the draft
+      // are unchanged.
+      var blockedMessage = planCanonicalEditorBlockedSaveMessage(blockedResult);
+      if (blockedMessage) blockedResult.message = blockedMessage;
       st.outcome = blockedResult;
       return blockedResult;
     }
@@ -12357,6 +12734,28 @@ async function planCanonicalEditorHandleSave() {
     }
     planCanonicalEditorRender();
   }
+}
+
+// ---- planCanonicalEditorBlockedSaveMessage(blocked) ----
+// Plain-language explanation for a save refused before anything was
+// written because the program is too large for one save (the
+// PLAN_V1_SAFETY_CAPS checks in planBuildTemplateCommitPackage and the
+// manifest chunker). Every save writes one record for every item in the
+// program (not just the items that changed), so the size depends on the
+// whole program, not on the last edit. Returns null for other reasons,
+// which keep their existing presentation. (Brought forward unchanged from
+// a9bc724 into R1 rev 1.)
+function planCanonicalEditorBlockedSaveMessage(blocked) {
+  var d = blocked && blocked.details;
+  if (!blocked || blocked.blockReason !== 'graphRequiresPreparedCommit' || !d) return null;
+  var tail = ' Nothing was saved, and your changes are still here. Every save rewrites the whole program, so removing microcycles, sessions, exercises or sets is currently the only way to bring it under the limit.';
+  if (d.reason === 'writeCountExceedsCap') {
+    return 'Not saved: this program is too large to save in one step. Saving it needs ' + d.writeCount + ' database writes, and the limit is ' + d.cap + '.' + tail;
+  }
+  if (d.reason === 'requestSizeExceedsCap' || d.reason === 'canonicalDocumentExceedsCap' || d.reason === 'singleEntryExceedsChunkByteCap') {
+    return 'Not saved: this program is too large to save in one step (the data to send is over the size limit).' + tail;
+  }
+  return null;
 }
 
 // ---- planCanonicalEditorHandleRetrySave() ----
