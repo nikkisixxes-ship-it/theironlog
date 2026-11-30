@@ -1396,7 +1396,9 @@ const fsPlanPersistence = (function () {
 
     // R2: account re-check immediately before any write is staged.
     if (typeof getCurrentUidFn === 'function' && getCurrentUidFn() !== plan.ownerUid) {
-      throw new CanonicalPlanCommitAuthorizationError('the signed-in account changed during the save; nothing was written');
+      var accountErr = new CanonicalPlanCommitAuthorizationError('the signed-in account changed during the save; no write was sent');
+      accountErr.accountChangedBeforeWrite = true;   // proven: this attempt staged no write
+      throw accountErr;
     }
 
     // ---- Stage-then-commit (correction defect 2). Every released write is
@@ -1467,6 +1469,55 @@ const fsPlanPersistence = (function () {
     if (typeof isPlanCommitBlockedErrorFn !== 'function') throw new Error('buildCanonicalCommitExecutor: deps.isPlanCommitBlockedError must be a function');
     if (afterSuccessObserverFn !== undefined && typeof afterSuccessObserverFn !== 'function') throw new Error('buildCanonicalCommitExecutor: deps.afterSuccessObserver, if provided, must be a function');
 
+    // R2: after a rules refusal of an M3 save. Reads only this account's own
+    // records: this save's gateway (did it commit?) and the program head
+    // (did it move since this save's base?). Never retries anything.
+    async function resolvePermissionDenied(plan, authErr) {
+      if (getCurrentUidFn() !== plan.ownerUid) {
+        authErr.accountChanged = true;   // no evidence is read for another account
+        return authErr;
+      }
+      if (typeof getDocumentFn !== 'function') return authErr;
+      var gwDoc, opDoc, headDoc;
+      try {
+        var reads = await Promise.all([
+          getDocumentFn(getCanonicalDocumentRef('planCommitGateway', plan.pkg.gatewayId, plan.ownerUid)),
+          getDocumentFn(getCanonicalDocumentRef('canonicalOperation', plan.pkg.operation.operationId, plan.ownerUid)),
+          getDocumentFn(getCanonicalDocumentRef('planTemplateSubject', plan.pkg.intent.templateId, plan.ownerUid))
+        ]);
+        gwDoc = reads[0] && reads[0].exists ? reads[0].data() : null;
+        opDoc = reads[1] && reads[1].exists ? reads[1].data() : null;
+        headDoc = reads[2] && reads[2].exists ? reads[2].data() : null;
+      } catch (readErr) {
+        var unknown = new CanonicalPlanCommitUnavailableError('the save was refused, and whether another save got there first could not be checked (offline?)', readErr);
+        unknown.afterPermissionDenied = true;
+        return unknown;
+      }
+      if (getCurrentUidFn() !== plan.ownerUid) { authErr.accountChanged = true; return authErr; }
+      if (gwDoc || opDoc) {
+        var ours = gwDoc && opDoc && gwDoc.operationId === plan.pkg.operation.operationId && gwDoc.writeSetHash === plan.pkg.writeSetHash &&
+          gwDoc.templateId === plan.pkg.intent.templateId && opDoc.intentFingerprint === plan.pkg.intent.intentFingerprint && opDoc.outcome === 'committed';
+        if (ours) {
+          return { result: 'alreadyCommitted', confirmedAfterPermissionDenied: true, outcome: { operationId: plan.pkg.operation.operationId, templateId: plan.pkg.intent.templateId, templateRevisionId: plan.pkg.intent.newTemplateRevisionId, gatewayId: plan.pkg.gatewayId, manifestId: plan.pkg.graph.manifest.manifestId, manifestHash: plan.pkg.graph.manifest.graphHash, writeSetHash: plan.pkg.writeSetHash } };
+        }
+        var odd = new CanonicalPlanCommitUnavailableError('the save was refused, but records with this save\'s identity exist and do not match it; the outcome is uncertain');
+        odd.afterPermissionDenied = true;
+        return odd;
+      }
+      var ref = plan.pkg.readPlan.templateSubjectRef;
+      var headMoved = ref.expectedAbsent ? !!headDoc
+        : (!headDoc || headDoc.headRevisionId !== ref.expectedHeadRevisionId || headDoc.headSequence !== ref.expectedHeadSequence);
+      if (headMoved) {
+        return new CanonicalPlanCommitBlockedError('staleTemplateHead', {
+          evidence: 'afterPermissionDenied', templateId: plan.pkg.intent.templateId,
+          expectedHeadRevisionId: ref.expectedHeadRevisionId, actualHeadRevisionId: headDoc ? headDoc.headRevisionId : null,
+          expectedHeadSequence: ref.expectedHeadSequence, actualHeadSequence: headDoc ? headDoc.headSequence : null
+        });
+      }
+      authErr.refusedWithHeadUnchanged = true;   // a genuine refusal: not a race, nothing written
+      return authErr;
+    }
+
     async function commit(packageValue) {
       var currentUid = getCurrentUidFn();
       var plan = preflightCommit(packageValue, currentUid);
@@ -1477,7 +1528,18 @@ const fsPlanPersistence = (function () {
           return runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn);
         });
       } catch (err) {
-        throw classifyTransactionFailure(err);
+        var classified = classifyTransactionFailure(err);
+        // R2: with the counter rule, a save that lost a race to another save
+        // can be refused by the rules (permission-denied) instead of making
+        // the SDK re-run the transaction. That refusal alone does not say
+        // which happened, so read owner-bound evidence before reporting.
+        if (plan.pkg.writerFormat === 3 && classified instanceof CanonicalPlanCommitAuthorizationError &&
+            classified.sdkCode === 'permission-denied' && !classified.accountChangedBeforeWrite) {
+          var resolved = await resolvePermissionDenied(plan, classified);
+          if (resolved && resolved.result === 'alreadyCommitted') return Object.freeze(resolved);
+          throw resolved;
+        }
+        throw classified;
       }
 
       // R2 (C6): one read of this save's own gateway after the acknowledgement,
@@ -2189,6 +2251,7 @@ const fsPlanPersistence = (function () {
       // Every read chunk is recorded before any is gated, so the validator sees the full planned set.
       for (var cp = 0; cp < chunkIds.length; cp++) manifestChunks.push({ chunkId: chunkIds[cp], doc: chunkDocs[cp] });
       for (var ci = 0; ci < chunkIds.length; ci++) {
+        if (ci % 8 === 7) await new Promise(function (r) { setTimeout(r, 0); });   // R2 rev 1: short tasks
         var chunkDoc = chunkDocs[ci];
         // ---- Stage 6: this manifest chunk.
         if (gates.manifestChunk(chunkDoc, chunkIds[ci], ci, ownerUid, manifestRoot, templateRevision, operation, gateway)) return freezeAndAssemble();
@@ -2214,6 +2277,7 @@ const fsPlanPersistence = (function () {
       await readWriterGateways(contentDocs.map(function (d) { return d && d.gatewayId; }));
       for (var cq = 0; cq < refs.length; cq++) manifestChunks.push({ chunkId: refs[cq].chunkId, doc: contentDocs[cq] });
       for (var cj = 0; cj < refs.length; cj++) {
+        if (cj % 8 === 7) await new Promise(function (r) { setTimeout(r, 0); });   // R2 rev 1: short tasks (each chunk check hashes ~50 KB)
         // ---- Stage 6 (formats 2/3): THE content-chunk validator, writer evidence included.
         if (gates.contentChunk(contentDocs[cj], refs[cj], cj, ownerUid, templateId, manifestFormat, writerGateways)) return freezeAndAssemble();
         totalEntries += contentDocs[cj].entries.length;
@@ -2271,6 +2335,7 @@ const fsPlanPersistence = (function () {
     var planBuildCanonicalTemplateEditSessionFn = deps.planBuildCanonicalTemplateEditSession;
     var planClassifyTemplateSummaryProjectionFn = deps.planClassifyTemplateSummaryProjection;
     var planBuildTemplateSummaryReconciliationBlueprintFn = deps.planBuildTemplateSummaryReconciliationBlueprint;
+    var runPureFn = deps.runPure;   // R2 rev 1, optional
 
     // ---- Correction round 2 (source review defect #2): staged-discovery
     // gates. Every gate below is the exact same per-stage check
@@ -2504,7 +2569,8 @@ const fsPlanPersistence = (function () {
       async function attemptOnce() {
         var trace = { templateSubjectRead: false };
         var assembled = await assembleTemplateReadDocs(plainReader, auth.currentUid, templateId, requestedRevisionId, gates, trace);
-        var result = pureFn(assembled);
+        // R2 rev 1: the pure step may run off the main thread (same function, same result).
+        var result = (typeof runPureFn === 'function') ? await runPureFn(mode, assembled, pureFn) : pureFn(assembled);
         if (requestedRevisionId !== null) return { result: result, stable: true };   // a requested historical revision is immutable
         // R1 rev 1: discovery stopped before the head was read (schema authority
         // missing/malformed, read capability disabled, reader generation too old).
@@ -2836,7 +2902,11 @@ const fsPlanPersistence = (function () {
       planReaderGateManifestRootForDiscovery: planReaderGateManifestRootForDiscovery,
       planReaderGateManifestChunkForDiscovery: planReaderGateManifestChunkForDiscovery,
       planReaderGateManifestEntryForDiscovery: planReaderGateManifestEntryForDiscovery,
-      planReaderGateContentChunkForDiscovery: planReaderGateContentChunkForDiscovery
+      planReaderGateContentChunkForDiscovery: planReaderGateContentChunkForDiscovery,
+      // R2 rev 1: the edit-session pure step runs in the save worker when one is available.
+      runPure: function (mode, assembled, pureFn) {
+        return (mode === 'editSession' && typeof planRunEditSessionOffMain === 'function') ? planRunEditSessionOffMain(assembled, pureFn) : pureFn(assembled);
+      }
     };
   }
 

@@ -5771,6 +5771,12 @@ function planM3AssembleAfterDocs(pkg, base, committedAtValue, extra) {
   var extraGws = (extra && extra.reusedChunkWriterGateways) || {};
   Object.keys(extraGws).forEach(function (k) { if (!writerGateways[k]) writerGateways[k] = extraGws[k]; });
   writerGateways[pkg.gatewayId] = byKind.planCommitGateway;
+  // Keep exactly the writers a full open would read: those of the records in this version.
+  var manifestChunkDocs = pkg.graph.chunks.map(function (c) { return (reusedAtCommit[c.chunkId] ? baseChunks[c.chunkId] : (chunkWrites[c.chunkId] || baseChunks[c.chunkId])) || null; });
+  var used = {}; used[pkg.gatewayId] = true;
+  Object.keys(childRevisions).forEach(function (sid) { var d = childRevisions[sid]; if (d && typeof d.gatewayId === 'string') used[d.gatewayId] = true; });
+  manifestChunkDocs.forEach(function (d) { if (d && typeof d.gatewayId === 'string') used[d.gatewayId] = true; });
+  Object.keys(writerGateways).forEach(function (k) { if (!used[k]) delete writerGateways[k]; });
   return {
     ownerUid: pkg.ownerUid,
     templateId: templateId,
@@ -5835,6 +5841,7 @@ var planM3LastAckFallback = null;   // why the last acknowledged save fell back 
 function planM3BuildAcknowledgedEditSession(pkg, base, ackGateway, reusedChunkIds, commitOutcome, selfCheckedSession) {
   function no(reason, extra) { planM3LastAckFallback = Object.assign({ reason: reason }, extra || {}); return null; }
   if (!pkg || pkg.writerFormat !== PLAN_WRITER_MANIFEST_FORMAT || pkg.noChangeToCommit) return no('notAFormat3Commit');
+  if (pkg.graph && pkg.graph.slim) return no('slimPackage');   // built in the worker: only the worker can derive the next base
   var extra = { reusedChunks: (commitOutcome && commitOutcome.reusedChunks) || [], reusedChunkWriterGateways: (commitOutcome && commitOutcome.reusedChunkWriterGateways) || {} };
   if (Array.isArray(reusedChunkIds) && reusedChunkIds.length !== extra.reusedChunks.length) return no('reusedChunkNotReturned');
   if (!ackGateway || typeof ackGateway !== 'object' || !planReaderLooksLikeTimestampValue(ackGateway.committedAt)) return no('gatewayNotRead');
@@ -9885,8 +9892,11 @@ function planBuildCanonicalTemplateEditSession(input) {
     Object.keys(rawChildRevisions).forEach(function (sid) {
       var rv = rawChildRevisions[sid];
       if (!rv) return;
+      // Only the envelope fields the duplication checks use (not a full copy).
       var v = {};
-      Object.keys(rv).forEach(function (k) { v[k] = rv[k]; });
+      ['ownerUid', 'actorUid', 'authorityKind', 'authorityScope', 'authorityBasisRefs', 'clientSchemaGeneration', 'sourceKind', 'sourceRefs',
+        'clientCreatedAt', 'effectiveBoundary', 'commitState', 'lifecycleState', 'canonicalEncodingVersion', 'schemaVersion', 'ownerDomain'].forEach(function (k) { if (planReaderHasOwnKey(rv, k)) v[k] = rv[k]; });
+      v.subjectId = sid;
       v.recordType = PLAN_READER_REVISION_TO_SUBJECT_RECORD_TYPE[rv.recordType];
       v.recordId = sid;
       v.headRevisionId = rv.revisionId;
@@ -10566,6 +10576,15 @@ function planClassifyCanonicalWriteError(err, draft) {
   var name = err && err.name;
   if (name === 'CanonicalPlanWriterDisabledError') return { status: 'disabled', error: err, draft: draft };
   if (name === 'CanonicalPlanCommitBlockedError') return { status: 'conflict', error: err, draft: draft };
+  // R2: refusals the executor has proven wrote nothing.
+  if (name === 'CanonicalPlanCommitAuthorizationError' && (err.accountChangedBeforeWrite || err.accountChanged)) {
+    return { status: 'accountChanged', error: err, draft: draft,
+      message: 'Not saved: the signed-in account changed during the save, so nothing was written. Your changes are still here; sign back in to the account that owns this program to save them.' };
+  }
+  if (name === 'CanonicalPlanCommitAuthorizationError' && err.refusedWithHeadUnchanged) {
+    return { status: 'notAuthorized', error: err, draft: draft,
+      message: 'Not saved: the database refused this save, so nothing was written. Your changes are still here. If this keeps happening, please report it.' };
+  }
   if (name === 'CanonicalPlanCommitUnavailableError') return { status: 'retryable', error: err, draft: draft };
   return { status: 'permanent', error: err, draft: draft };
 }
@@ -10724,6 +10743,7 @@ async function planReopenCanonicalTemplate(ownerUid, templateId, ctx) {
     // correct re-commit basis (round-1 §3.3: "how identity is retained
     // between successive saves").
     editorState._priorCanonicalBase = result.canonicalBase;
+    planM3WorkerPrimeSoon(result.canonicalBase);   // R2 rev 1: ready for the next save
     return { status: 'success', editorState: editorState, readerState: result.readerState };
   } catch (err) {
     return planClassifyCanonicalReadError(err);
@@ -13306,7 +13326,7 @@ function planCanonicalEditorValidateBeforeSave(es) {
 // they are handled by their own reopen-based marker lifecycle, not by this
 // helper.
 function planCanonicalEditorOutcomeIsConclusivelyNoWrite(status) {
-  return status === 'disabled' || status === 'conflict' || status === 'blocked';
+  return status === 'disabled' || status === 'conflict' || status === 'blocked' || status === 'accountChanged' || status === 'notAuthorized';
 }
 
 // requirement 1 ("Establish the saved canonical identity immediately"): on
@@ -13326,7 +13346,177 @@ function planCanonicalEditorOutcomeIsConclusivelyNoWrite(status) {
 // refuses to let a plain next Save silently pass through -- exactly the
 // condition that used to let an ordinary second Save mint a brand-new
 // Program instead of updating the one just saved.
-function planCanonicalEditorAcknowledgedReopen(st, result, settledAttempt) {
+// ---- R2 rev 1: save preparation off the main thread -------------------------
+// Building the package and checking it with the reader (C10) take about a
+// second on a 16-week program, and the acknowledged-save step (C6) another
+// ~100 ms: far over the 200 ms task budget. They run in plan-save-worker.js,
+// which executes these same functions. The page only adapts the draft, sends
+// it, and receives the results in small parts, yielding between parts.
+// If a Worker cannot be used, the same functions run here as before.
+var PLAN_M3_WORKER = { worker: null, broken: false, seq: 0, pending: {}, tokens: (typeof WeakMap !== 'undefined') ? new WeakMap() : null, current: null, priming: null };
+function planM3Yield() { return new Promise(function (r) { setTimeout(r, 0); }); }
+function planM3WorkerAvailable() {
+  return typeof Worker !== 'undefined' && typeof window !== 'undefined' && !!window.PLAN_SAVE_WORKER_URL && !PLAN_M3_WORKER.broken && !!PLAN_M3_WORKER.tokens;
+}
+function planM3WorkerInstance() {
+  var W = PLAN_M3_WORKER;
+  if (W.worker) return W.worker;
+  try { W.worker = new Worker(window.PLAN_SAVE_WORKER_URL); } catch (e) { W.broken = true; return null; }
+  W.worker.onmessage = function (e) {
+    var m = e.data || {}; var p = W.pending[m.id];
+    if (!p) return;
+    if (m.part) { p.parts.push(m.part); return; }
+    delete W.pending[m.id];
+    if (m.error) p.reject(Object.assign(new Error(m.error.message), { name: m.error.name, fromWorker: true }));
+    else p.resolve({ msg: m, parts: p.parts });
+  };
+  W.worker.onerror = function (ev) {
+    W.broken = true;
+    Object.keys(W.pending).forEach(function (k) { W.pending[k].reject(new Error('the save worker stopped')); });
+    W.pending = {}; W.current = null;
+    try { W.worker.terminate(); } catch (x) { /* already gone */ }
+    W.worker = null;
+    if (ev && ev.preventDefault) ev.preventDefault();
+  };
+  return W.worker;
+}
+function planM3WorkerCall(msg) {
+  var w = planM3WorkerInstance();
+  if (!w) return Promise.reject(new Error('no save worker'));
+  var id = ++PLAN_M3_WORKER.seq;
+  return new Promise(function (resolve, reject) {
+    PLAN_M3_WORKER.pending[id] = { resolve: resolve, reject: reject, parts: [] };
+    w.postMessage(Object.assign({ id: id }, msg));
+  });
+}
+// Sends the base a save needs to the worker in small slices (one short task each).
+function planM3WorkerEnsureBase(base) {
+  var W = PLAN_M3_WORKER;
+  var tok = W.tokens.get(base);
+  if (tok && tok === W.current) return Promise.resolve(tok);
+  if (W.priming && W.priming.base === base) return W.priming.promise;
+  tok = 'm' + (++W.seq) + ':' + base.headRevisionId;
+  var promise = (async function () {
+    var w = planM3WorkerInstance(); if (!w) throw new Error('no save worker');
+    var light = {};
+    ['headRevisionId', 'templateId', 'templateSubject', 'priorAssignmentSubjectIds', 'priorManifestFormat', 'schemaAuthority'].forEach(function (k) { light[k] = base[k]; });
+    w.postMessage({ type: 'baseBegin', token: tok, light: light });
+    var maps = ['priorRevisionsBySubjectId', 'priorChildHeadsBySubjectId', 'writerGateways'];
+    for (var f = 0; f < maps.length; f++) {
+      var map = base[maps[f]] || {}, ids = Object.keys(map);
+      w.postMessage({ type: 'basePart', token: tok, field: maps[f], map: {} });
+      for (var i = 0; i < ids.length; i += 400) {
+        var slice = {}; ids.slice(i, i + 400).forEach(function (s) { slice[s] = map[s]; });
+        w.postMessage({ type: 'basePart', token: tok, field: maps[f], map: slice });
+        await planM3Yield();
+      }
+    }
+    var chunks = base.manifestChunks || [];
+    w.postMessage({ type: 'basePart', token: tok, field: 'manifestChunks', list: [] });
+    for (var c = 0; c < chunks.length; c += 6) { w.postMessage({ type: 'basePart', token: tok, field: 'manifestChunks', list: chunks.slice(c, c + 6) }); await planM3Yield(); }
+    await planM3WorkerCall({ type: 'baseEnd', token: tok });
+    W.tokens.set(base, tok); W.current = tok;
+    return tok;
+  })();
+  W.priming = { base: base, promise: promise };
+  promise.then(function () { if (W.priming && W.priming.base === base) W.priming = null; }, function () { if (W.priming && W.priming.base === base) W.priming = null; });
+  return promise;
+}
+function planM3WorkerPrimeSoon(base) {
+  if (!base || !planM3WorkerAvailable()) return;
+  setTimeout(function () { planM3WorkerEnsureBase(base).catch(function () { /* a save will retry, or run here */ }); }, 0);
+}
+// Freezes a large structure in short slices (the same result as planDeepFreeze).
+async function planDeepFreezeSliced(root) {
+  var stack = [root], seen = (typeof Set !== 'undefined') ? new Set() : null, t0 = Date.now();
+  while (stack.length) {
+    var v = stack.pop();
+    if (v === null || typeof v !== 'object' || (seen && seen.has(v))) continue;
+    if (seen) seen.add(v);
+    var names = Object.getOwnPropertyNames(v);
+    for (var i = 0; i < names.length; i++) { var c = v[names[i]]; if (c !== null && typeof c === 'object') stack.push(c); }
+    Object.freeze(v);
+    if (Date.now() - t0 > 12) { await planM3Yield(); t0 = Date.now(); }
+  }
+  return root;
+}
+async function planM3AssembleParts(parts) {
+  var cb = {}, t0 = Date.now();
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    if (p.map) cb[p.field] = Object.assign(cb[p.field] || {}, p.map);
+    else if (p.list) cb[p.field] = (cb[p.field] || []).concat(p.list);
+    else if (p.sub) { cb[p.field] = cb[p.field] || {}; cb[p.field][p.sub] = p.value; }
+    else cb[p.field] = p.value;
+    if (Date.now() - t0 > 12) { await planM3Yield(); t0 = Date.now(); }
+  }
+  await planDeepFreezeSliced(cb);
+  return cb;
+}
+// The verified open's pure step, off the main thread (same function, same
+// result). The reader still does every read and the head re-check itself.
+async function planRunEditSessionOffMain(assembled, pureFn) {
+  if (!planM3WorkerAvailable() || pureFn !== planBuildCanonicalTemplateEditSession) return pureFn(assembled);
+  try {
+    var w = planM3WorkerInstance(); if (!w) return pureFn(assembled);
+    var key = 'e' + (++PLAN_M3_WORKER.seq);
+    var d = assembled.docs || {};
+    var light = { ownerUid: assembled.ownerUid, templateId: assembled.templateId, requestedRevisionId: assembled.requestedRevisionId, docs: {} };
+    Object.keys(d).forEach(function (k) { if (k !== 'childRevisions' && k !== 'childSubjects' && k !== 'writerGateways' && k !== 'manifestChunks') light.docs[k] = d[k]; });
+    w.postMessage({ type: 'esBegin', key: key, light: light });
+    var maps = ['childRevisions', 'childSubjects', 'writerGateways'];
+    for (var f = 0; f < maps.length; f++) {
+      var map = d[maps[f]] || {}, ids = Object.keys(map);
+      w.postMessage({ type: 'esPart', key: key, field: maps[f], map: {} });
+      for (var i = 0; i < ids.length; i += 400) {
+        var slice = {}; ids.slice(i, i + 400).forEach(function (s) { slice[s] = map[s]; });
+        w.postMessage({ type: 'esPart', key: key, field: maps[f], map: slice });
+        await planM3Yield();
+      }
+    }
+    var chunks = d.manifestChunks || [];
+    w.postMessage({ type: 'esPart', key: key, field: 'manifestChunks', list: [] });
+    for (var c = 0; c < chunks.length; c += 6) { w.postMessage({ type: 'esPart', key: key, field: 'manifestChunks', list: chunks.slice(c, c + 6) }); await planM3Yield(); }
+    var res = await planM3WorkerCall({ type: 'esRun', key: key });
+    if (res.msg.missing) return pureFn(assembled);
+    if (!res.msg.session) return res.msg.result;
+    var cb = await planM3AssembleParts(res.parts);
+    PLAN_M3_WORKER.tokens.set(cb, res.msg.token); PLAN_M3_WORKER.current = res.msg.token;
+    return Object.freeze({ outcome: res.msg.session.outcome, draft: res.msg.session.draft, canonicalBase: cb, readerState: res.msg.session.readerState });
+  } catch (e) {
+    PLAN_M3_WORKER.broken = true;
+    return pureFn(assembled);
+  }
+}
+
+// The save attempt (package + C10). Same result as planBuildCanonicalSaveAttempt.
+async function planBuildCanonicalSaveAttemptOffMain(editorState, ctx) {
+  var custom = ctx && typeof ctx.allocateId === 'function' && ctx.allocateId !== planDefaultIdAllocator;
+  if (custom || !planM3WorkerAvailable()) {
+    // Test contexts with their own id allocator, or no Worker: same code, here.
+    var b0 = planBuildCanonicalSaveAttempt(editorState, ctx); b0.buildPath = 'mainThread'; return b0;
+  }
+  try {
+    var base = editorState && editorState._priorCanonicalBase || null;
+    var draft = planAdaptEditorStateToCanonicalDraft(editorState);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var token = base ? await planM3WorkerEnsureBase(base) : null;
+      var r = await planM3WorkerCall({ type: 'build', token: token, baseless: !base, editorDraft: draft,
+        pendingLineage: (editorState && editorState._pendingDuplicationLineage) || null,
+        ctx: { ownerUid: ctx.ownerUid, actorUid: ctx.actorUid, deviceId: ctx.deviceId, sessionId: ctx.sessionId } });
+      if (r.msg.missingBase) { if (base) PLAN_M3_WORKER.tokens.delete(base); PLAN_M3_WORKER.current = null; continue; }
+      var res = r.msg.result;
+      if (!res.ok) return { ok: false, status: res.status || 'blocked', blockReason: res.blockReason, details: res.details || {}, draft: res.draft, buildPath: 'worker' };
+      return { ok: true, package: res.package, draft: res.draft, selfCheckedSession: res.hasSession ? { inWorker: true } : null, buildPath: 'worker' };
+    }
+    throw new Error('the save worker lost the base twice');
+  } catch (e) {
+    PLAN_M3_WORKER.broken = true;
+    var b1 = planBuildCanonicalSaveAttempt(editorState, ctx); b1.buildPath = 'mainThreadAfterWorkerFailure'; return b1;
+  }
+}
+
+async function planCanonicalEditorAcknowledgedReopen(st, result, settledAttempt) {
   try {
     var outcome = result && result.outcome;
     if (!outcome || result.status !== 'success' || outcome.result !== 'committed' || outcome.writerFormat !== PLAN_WRITER_MANIFEST_FORMAT) return null;
@@ -13334,6 +13524,18 @@ function planCanonicalEditorAcknowledgedReopen(st, result, settledAttempt) {
     var base = st.editorState && st.editorState._priorCanonicalBase;
     if (!pkg || pkg.writerFormat !== PLAN_WRITER_MANIFEST_FORMAT || pkg.gatewayId !== outcome.gatewayId) return null;
     if (pkg.intent && pkg.intent.expectedHeadRevisionId !== null && (!base || base.headRevisionId !== pkg.intent.expectedHeadRevisionId)) return null;
+    if (settledAttempt.selfCheckedSession && settledAttempt.selfCheckedSession.inWorker) {
+      if (!outcome.ackGateway) { planM3LastAckFallback = { reason: 'gatewayNotRead' }; return null; }
+      var w = await planM3WorkerCall({ type: 'ack', operationId: pkg.operation.operationId, ackGateway: outcome.ackGateway,
+        reusedChunkIds: outcome.reusedChunkIds || [], reusedChunks: outcome.reusedChunks || [], reusedChunkWriterGateways: outcome.reusedChunkWriterGateways || {} });
+      if (!w.msg.session) { planM3LastAckFallback = { reason: w.msg.reason || 'workerRefused' }; return null; }
+      var cb = await planM3AssembleParts(w.parts);
+      PLAN_M3_WORKER.tokens.set(cb, w.msg.token); PLAN_M3_WORKER.current = w.msg.token;
+      planM3LastAckFallback = null;
+      var esW = planAdaptCanonicalDraftToEditorState(w.msg.session.draft);
+      esW._priorCanonicalBase = cb;
+      return { status: 'success', editorState: esW, readerState: w.msg.session.readerState };
+    }
     var session = planM3BuildAcknowledgedEditSession(pkg, base, outcome.ackGateway, outcome.reusedChunkIds, outcome, settledAttempt.selfCheckedSession || null);
     if (!session) return null;
     var editorState = planAdaptCanonicalDraftToEditorState(session.draft);
@@ -13345,6 +13547,15 @@ function planCanonicalEditorAcknowledgedReopen(st, result, settledAttempt) {
 }
 
 async function planCanonicalEditorApplySaveResult(st, result, perf) {
+  // R2: every settled attempt also updates a save-in-steps run (if any), so
+  // the full target is never replaced by an intermediate step.
+  var attemptForStaged = st._pendingSaveAttempt;
+  var applied = await planCanonicalEditorApplySaveResultInner(st, result, perf);
+  planM3StagedAfterResult(st, applied, attemptForStaged);
+  if (planCanonicalEditorState === st && st.outcome === applied) st.outcome = applied;
+  return applied;
+}
+async function planCanonicalEditorApplySaveResultInner(st, result, perf) {
   // Save-progress/safe-to-leave correction (Phase A requirement 3): st.outcome
   // must never claim a save fully succeeded before the automatic verified
   // reopen (below) actually resolves -- so, unlike every other status, the
@@ -13434,7 +13645,7 @@ async function planCanonicalEditorApplySaveResult(st, result, perf) {
     // validated base plus exactly the package, checked with the reader's own
     // edit-session validator, using ONE gateway read (done by the commit).
     // Anything unexpected falls back to the full reopen below, as before R2.
-    var reopenResult = planCanonicalEditorAcknowledgedReopen(st, result, settledAttempt);
+    var reopenResult = await planCanonicalEditorAcknowledgedReopen(st, result, settledAttempt);
     if (reopenResult) result.acknowledgedBase = true;
     else reopenResult = await planReopenCanonicalTemplate(st.ctx.ownerUid, result.draft.planTemplateId, st.ctx);
     if (perf) perf.reopenMs = planCanonicalPerfNow() - reopenStartedAt;
@@ -13494,12 +13705,29 @@ async function planCanonicalEditorApplySaveResult(st, result, perf) {
 }
 
 // ---- R2: saving a large change in steps (spec 10.2 recovery) ---------------
-// Every step is an ordinary save of a complete, valid program; the person's
-// full draft stays on screen the whole time and is saved by the last step.
+// The person's FULL intended program (the "target") is kept in owner-bound
+// editor state (st._staged), separate from every intermediate step. Each step
+// is an ordinary save of a complete, valid program, tagged with the run it
+// belongs to. Whatever happens to a step -- saved, saved but not confirmed,
+// uncertain (Retry / Check Saved Status), refused, cancelled -- the target
+// stays on screen, unsaved, until the stored program equals it.
 var PLAN_M3_MAX_STAGED_STEPS = 80;
+var planM3StagedRunSeq = 0;
 
 function planM3StageWeeksOf(es) {
   return planCanonicalAdaptStructure({ microcycles: (es && es.microcycles) || [] }, true).microcycles;
+}
+// What a program contains, ignoring stored order keys (order is the array order).
+function planM3ContentKey(es) {
+  var d = planCanonicalAdaptStructure(es, true);
+  return planBuildCanonicalEncoding(JSON.parse(JSON.stringify(d, function (k, v) { return (k === 'planOrderKey' || k === 'planChildKeysIndexed') ? undefined : v; })));
+}
+function planM3StagedCurrentUid(st) {
+  try { if (typeof auth !== 'undefined' && auth && auth.currentUser) return auth.currentUser.uid || null; } catch (e) { /* no auth here */ }
+  return st && st.ctx ? st.ctx.ownerUid : null;
+}
+function planM3StagedOwnerOk(st, staged) {
+  return !!staged && !!st && st._staged === staged && st.ctx && st.ctx.ownerUid === staged.ownerUid && planM3StagedCurrentUid(st) === staged.ownerUid;
 }
 
 // Exercises must not move between microcycles inside one staged change (a
@@ -13521,6 +13749,119 @@ function planM3StagedSaveIsPossible(es) {
   return true;
 }
 
+// Every id (local and canonical) in a set of weeks.
+function planM3IdsOfWeeks(weeks) {
+  var ids = {};
+  (weeks || []).forEach(function (w) {
+    if (w.planMicrocycleId) ids[w.planMicrocycleId] = true;
+    (w.sessions || []).forEach(function (s) {
+      if (s.planSessionId) ids[s.planSessionId] = true;
+      (s.exercises || []).forEach(function (e) {
+        ['planAssignmentId', 'planOpportunityId', 'planPrescriptionId', 'planRelationshipId'].forEach(function (k) { if (e[k]) ids[e[k]] = true; });
+        if (e.progression && e.progression.planRuleId) ids[e.progression.planRuleId] = true;
+        (e.sets || []).forEach(function (x) { if (x.planSetId) ids[x.planSetId] = true; });
+      });
+    });
+  });
+  return ids;
+}
+// Duplication provenance for one step: the entries whose copy first appears
+// in this step (present in the step, not yet in the stored program). Nothing
+// is dropped: an entry not yet due stays with the target for a later step.
+function planM3LineageForStage(lineage, stageWeeks, baseWeeks) {
+  if (!lineage || typeof lineage !== 'object') return null;
+  var inStage = planM3IdsOfWeeks(stageWeeks), inBase = planM3IdsOfWeeks(baseWeeks);
+  function due(id) { return inStage[id] && !inBase[id]; }
+  var out = { canonicalSubjects: {}, localScope: {}, expectedDuplicationManifest: {} }, any = false;
+  Object.keys(lineage.canonicalSubjects || {}).forEach(function (id) { if (due(id)) { out.canonicalSubjects[id] = lineage.canonicalSubjects[id]; any = true; } });
+  Object.keys(lineage.localScope || {}).forEach(function (id) { if (due(id)) { out.localScope[id] = lineage.localScope[id]; any = true; } });
+  Object.keys(lineage.expectedDuplicationManifest || {}).forEach(function (id) { if (due(id)) out.expectedDuplicationManifest[id] = lineage.expectedDuplicationManifest[id]; });
+  return any ? out : null;
+}
+// Keep the target's carried order keys in step with the stored program.
+function planM3RefreshOrderKeys(target, baseWeeks) {
+  var keys = {};
+  (baseWeeks || []).forEach(function (w) {
+    keys[w.planMicrocycleId] = w.planOrderKey;
+    (w.sessions || []).forEach(function (s) { keys[s.planSessionId] = s.planOrderKey; (s.exercises || []).forEach(function (e) { keys[e.planOpportunityId] = e.planOrderKey; (e.sets || []).forEach(function (x) { keys[x.planSetId] = x.planOrderKey; }); }); });
+  });
+  function set(o, id) { if (!o) return; if (id && Object.prototype.hasOwnProperty.call(keys, id) && planOrderKeyIsFinite(keys[id])) o.planOrderKey = keys[id]; }
+  (target.microcycles || []).forEach(function (w) {
+    set(w, w.planMicrocycleId);
+    (w.sessions || []).forEach(function (s) { set(s, s.planSessionId); (s.exercises || []).forEach(function (e) { set(e, e.planOpportunityId); (e.sets || []).forEach(function (x) { set(x, x.planSetId); }); }); });
+  });
+}
+// Put the target back on screen over a new stored base; it stays "unsaved"
+// unless the stored program already equals it (then the run is finished).
+function planM3StagedShowTarget(st, staged, storedEs) {
+  var target = staged.target;
+  if (storedEs && storedEs._priorCanonicalBase) {
+    target._priorCanonicalBase = storedEs._priorCanonicalBase;
+    planM3RefreshOrderKeys(target, storedEs._priorCanonicalBase.baseMicrocycles);
+  }
+  var base = target._priorCanonicalBase;
+  var lin = planM3LineageForStage(staged.lineage, planM3StageWeeksOf(target), base ? base.baseMicrocycles : []);
+  if (lin) target._pendingDuplicationLineage = lin; else delete target._pendingDuplicationLineage;
+  if (storedEs && planM3ContentKey(storedEs) === planM3ContentKey(target)) {
+    st.editorState = storedEs;                     // the stored program IS the target
+    planUiDraftMarkClean(st);
+    st._staged = null;
+    return true;
+  }
+  var storedFp = storedEs ? planUiDraftFingerprint(storedEs) : null;
+  st.editorState = target;
+  st._draftBaselineFor = target;
+  st._draftBaseline = storedFp;                    // dirty: not all of it is saved
+  return false;
+}
+function planM3StagedCountText(staged) {
+  var n = staged.committed + staged.unconfirmed;
+  return n + (n === 1 ? ' step' : ' steps') + ' saved' + (staged.unconfirmed ? ' (' + staged.unconfirmed + ' not yet confirmed)' : '');
+}
+// Called after EVERY settled save attempt (HandleSave, Retry), and by Check
+// Saved Status, with the attempt that settled.
+function planM3StagedAfterResult(st, result, attempt) {
+  var staged = st && st._staged;
+  if (!staged) return;
+  if (!planM3StagedOwnerOk(st, staged)) { st._staged = null; return; }   // never apply across accounts
+  var mine = attempt && attempt.stagedRunId === staged.runId;
+  var stepNo = staged.committed + staged.unconfirmed + 1;
+  var s = result && result.status;
+  if (!mine) {
+    // An ordinary save of the full target while a run was stopped.
+    if ((s === 'success' || s === 'alreadyCommitted') && result.reopenStatus === 'success' && planM3ContentKey(st.editorState) === staged.targetKey) st._staged = null;
+    return;
+  }
+  if ((s === 'success' || s === 'alreadyCommitted') && !result.savedButReopenFailed) {
+    var stored = st.editorState;                   // the confirmed stored program
+    var stepSaved = attempt.stageKey && planM3ContentKey(stored) === attempt.stageKey;
+    if (stepSaved || s === 'alreadyCommitted' || s === 'success') staged.committed++;
+    if (planM3StagedShowTarget(st, staged, stored)) {
+      result.stagedFinished = true;
+      result.message = 'Saved in ' + staged.committed + (staged.committed === 1 ? ' step.' : ' steps.') + ' The program now matches your changes.';
+      return;
+    }
+    result.message = 'Step ' + stepNo + ' saved (' + planM3StagedCountText(staged) + '). The program is complete and usable; the rest of your changes are still here, not saved yet.';
+    return;
+  }
+  if ((s === 'success' || s === 'alreadyCommitted') && result.savedButReopenFailed) {
+    staged.unconfirmed++;
+    staged.running = false;
+    st.editorState = staged.target;                // never the intermediate step
+    st._draftBaselineFor = staged.target; st._draftBaseline = null;
+    result.message = 'Step ' + stepNo + ' was saved, but this device could not confirm it (' + planM3StagedCountText(staged) + '). Your full changes are still here, not saved yet. Use "Reopen and keep my changes" to continue.';
+    return;
+  }
+  staged.running = false;
+  st.editorState = staged.target;
+  if (st._draftBaselineFor !== staged.target) { st._draftBaselineFor = staged.target; st._draftBaseline = null; }
+  if (s === 'retryable' || s === 'permanent') {
+    result.message = 'Step ' + stepNo + ' may or may not have been saved: no confirmation arrived. ' + planM3StagedCountText(staged) + ' before it. Retry Save sends exactly that step again (it cannot be saved twice); your full changes are still here.';
+  } else {
+    result.message = (result.message ? result.message + ' ' : '') + 'Saving in steps stopped at step ' + stepNo + ' (' + planM3StagedCountText(staged) + '). The program is complete as of the last saved step; your full changes are still here, not saved yet.';
+  }
+}
+
 async function planCanonicalEditorHandleSaveInSteps() {
   planCanonicalEditorRequireBooted('planCanonicalEditorHandleSaveInSteps');
   var st = planCanonicalEditorState;
@@ -13535,82 +13876,98 @@ async function planCanonicalEditorHandleSaveInSteps() {
     return st.outcome;
   }
   var allocator = (typeof st.ctx.allocateId === 'function') ? st.ctx.allocateId : planDefaultIdAllocator;
-  // Give every new item its permanent identity ONCE, so all steps agree on it.
+  var staged = st._staged && planM3StagedOwnerOk(st, st._staged) && st.editorState === st._staged.target ? st._staged : null;
+  // New run, or resume of a stopped one (the target may have been edited further).
+  var lineage = staged ? staged.lineage : (st.editorState._pendingDuplicationLineage || null);
+  if (staged && st.editorState._pendingDuplicationLineage) lineage = planM3MergeLineage(staged.lineage, st.editorState._pendingDuplicationLineage);
   var targetDraft = planEnsureDraftIdentities(planAdaptEditorStateToCanonicalDraft(st.editorState), allocator);
   var target = planAdaptCanonicalDraftToEditorState(targetDraft);
   target._priorCanonicalBase = st.editorState._priorCanonicalBase;
-  var targetWeeks = planM3StageWeeksOf(target);
-  if (!planM3StagedDraftsAreSafe(target._priorCanonicalBase.baseMicrocycles, targetWeeks)) {
+  if (!planM3StagedDraftsAreSafe(target._priorCanonicalBase.baseMicrocycles, planM3StageWeeksOf(target))) {
     st.outcome = { status: 'blocked', message: 'Not saved: this change moves an exercise from one microcycle to another, which cannot be saved in steps. Nothing was saved, and your changes are still here.' };
     planCanonicalEditorRender();
     return st.outcome;
   }
+  if (!staged) {
+    staged = { runId: 'stg' + (++planM3StagedRunSeq) + '_' + Date.now(), ownerUid: st.ctx.ownerUid, templateId: target._priorCanonicalBase.templateId, committed: 0, unconfirmed: 0 };
+  }
+  staged.target = target; staged.targetKey = planM3ContentKey(target); staged.lineage = lineage; staged.running = true;
+  st._staged = staged;
+  var storedFp0 = (st._draftBaselineFor === st.editorState) ? st._draftBaseline : null;
   st.editorState = target;
-  planUiDraftMarkClean(st);
-  st._draftBaseline = null;   // the full draft is not saved yet
+  st._draftBaselineFor = target; st._draftBaseline = storedFp0;
   st._stagedRunning = true;
   st._stagedInternal = true;
-  var steps = 0, last = null;
+  var last = null, guard = 0;
   var opts = { maxShift: 32, maxContentWeeks: 16 };   // halved automatically if a step is still too large
   try {
-    while (steps < PLAN_M3_MAX_STAGED_STEPS) {
-      var base = st.editorState._priorCanonicalBase;
-      var nextWeeks = planM3NextStageMicrocycles(planM3StageWeeksOf({ microcycles: base.baseMicrocycles }), targetWeeks, opts);
-      var stage = target;
-      if (nextWeeks) {
-        stage = planAdaptCanonicalDraftToEditorState({ planTemplateId: target.planTemplateId, name: target.name, description: target.description, structureLabel: target.structureLabel, notes: target.notes, microcycles: nextWeeks });
-        stage._priorCanonicalBase = base;
+    while (guard++ < PLAN_M3_MAX_STAGED_STEPS) {
+      if (planCanonicalEditorState !== st || !planM3StagedOwnerOk(st, staged)) return { status: 'ignored', reason: 'stateReplaced' };   // obsolete run
+      var base = target._priorCanonicalBase;
+      var baseWeeks = planM3StageWeeksOf({ microcycles: base.baseMicrocycles });
+      var nextWeeks = planM3NextStageMicrocycles(baseWeeks, planM3StageWeeksOf(target), opts);
+      var stage = planAdaptCanonicalDraftToEditorState({ planTemplateId: target.planTemplateId, name: target.name, description: target.description, structureLabel: target.structureLabel, notes: target.notes, microcycles: nextWeeks || planM3StageWeeksOf(target) });
+      stage._priorCanonicalBase = base;
+      var lin = planM3LineageForStage(staged.lineage, planM3StageWeeksOf(stage), base.baseMicrocycles);
+      if (lin) stage._pendingDuplicationLineage = lin;
+      st.stagedProgress = { step: staged.committed + staged.unconfirmed + 1, final: !nextWeeks };
+      last = await planCanonicalEditorHandleSave({ buildState: stage, stagedRunId: staged.runId, stageKey: planM3ContentKey(stage) });
+      if (planCanonicalEditorState !== st || st._staged !== staged && !(last && last.stagedFinished)) return last;
+      if (last && last.stagedFinished) return last;
+      var stepOk = last && (last.status === 'success' || last.status === 'alreadyCommitted') && !last.savedButReopenFailed;
+      if (stepOk) continue;
+      if (last && last.status === 'blocked' && last.details && last.details.writerFormat === 3 && (opts.maxShift > 1 || opts.maxContentWeeks > 1)) {
+        opts = { maxShift: Math.max(1, Math.floor(opts.maxShift / 2)), maxContentWeeks: Math.max(1, Math.floor(opts.maxContentWeeks / 2)) };
+        continue;   // the step was refused before sending anything: make the steps smaller
       }
-      st.stagedProgress = { step: steps + 1, final: !nextWeeks };
-      st.editorState = stage;
-      last = await planCanonicalEditorHandleSave();
-      var ok = last && (last.status === 'success' || last.status === 'alreadyCommitted') && !last.savedButReopenFailed;
-      if (!ok) {
-        if (last && last.status === 'blocked' && last.details && last.details.writerFormat === 3 && (opts.maxShift > 1 || opts.maxContentWeeks > 1)) {
-          // This step is still too large: make the steps smaller and retry.
-          opts = { maxShift: Math.max(1, Math.floor(opts.maxShift / 2)), maxContentWeeks: Math.max(1, Math.floor(opts.maxContentWeeks / 2)) };
-          st.editorState = target;
-          target._priorCanonicalBase = base;
-          continue;
-        }
-        break;
+      if (last && last.status === 'blocked') {
+        last.message = (last.message ? last.message + ' ' : '') + 'Saving in steps stopped (' + planM3StagedCountText(staged) + '); your full changes are still here, not saved yet.';
+        st.outcome = last;
       }
-      steps++;
-      if (!nextWeeks) {
-        st.stagedProgress = null;
-        st.outcome = Object.assign({}, last, { message: 'Saved in ' + steps + (steps === 1 ? ' step.' : ' steps.') });
-        return st.outcome;
-      }
-      // Keep the person's full draft on screen, on top of the new base.
-      var savedFingerprint = planUiDraftFingerprint(st.editorState);
-      target._priorCanonicalBase = st.editorState._priorCanonicalBase;
-      st.editorState = target;
-      st._draftBaselineFor = target;
-      st._draftBaseline = savedFingerprint;
+      return last;
     }
-    // Stopped: the program is the last saved step (complete and valid); the
-    // person's full draft is back on screen, unsaved.
-    var stoppedOutcome = last || { status: 'blocked' };
-    if (st.editorState !== target && last && !last.savedButReopenFailed && st.editorState._priorCanonicalBase) {
-      target._priorCanonicalBase = st.editorState._priorCanonicalBase;
-    }
-    if (!(last && last.savedButReopenFailed)) {
-      var fp = st.editorState === target ? st._draftBaseline : planUiDraftFingerprint(st.editorState);
-      st.editorState = target;
-      st._draftBaselineFor = target;
-      st._draftBaseline = fp;
-    }
-    st.stagedProgress = null;
-    st.outcome = Object.assign({}, stoppedOutcome, {
-      message: (stoppedOutcome.message ? stoppedOutcome.message + ' ' : '') +
-        'Stopped after ' + steps + (steps === 1 ? ' saved step' : ' saved steps') + '. The program is saved as of the last step and is complete; the rest of your changes are still here. Press Save in steps again to continue.'
-    });
-    return st.outcome;
+    return last;
   } finally {
+    if (staged) staged.running = false;
     st._stagedRunning = false;
     st._stagedInternal = false;
     st.stagedProgress = null;
     planCanonicalEditorRender();
+  }
+}
+function planM3MergeLineage(a, b) {
+  if (!a) return b; if (!b) return a;
+  return {
+    canonicalSubjects: Object.assign({}, a.canonicalSubjects, b.canonicalSubjects),
+    localScope: Object.assign({}, a.localScope, b.localScope),
+    expectedDuplicationManifest: Object.assign({}, a.expectedDuplicationManifest, b.expectedDuplicationManifest)
+  };
+}
+// "Reopen and keep my changes": after a step whose confirmation failed, or an
+// abandoned step -- read the stored program and put the target back over it.
+async function planCanonicalEditorHandleStagedRefresh() {
+  planCanonicalEditorRequireBooted('planCanonicalEditorHandleStagedRefresh');
+  var st = planCanonicalEditorState, staged = st._staged;
+  if (st.busy || st._stagedRunning) return { status: 'ignored', reason: 'busy' };
+  if (!staged || !planM3StagedOwnerOk(st, staged)) { st._staged = null; return { status: 'ignored', reason: 'noStagedChange' }; }
+  if (st._pendingSaveAttempt) return { status: 'ignored', reason: 'pendingSaveAttempt' };
+  st.busy = true; planCanonicalEditorRender();
+  try {
+    var r = await planReopenCanonicalTemplate(st.ctx.ownerUid, staged.templateId, st.ctx);
+    if (planCanonicalEditorState !== st || !planM3StagedOwnerOk(st, staged)) return { status: 'ignored', reason: 'stateReplaced' };
+    if (r.status !== 'success' || !r.editorState) {
+      st.outcome = { status: r.status || 'retryable', message: 'Could not read the saved program yet. Your full changes are still here; try "Reopen and keep my changes" again.' };
+      return st.outcome;
+    }
+    if (staged.unconfirmed > 0) { staged.committed += staged.unconfirmed; staged.unconfirmed = 0; }
+    st.needsReopenBeforeNextSave = false;
+    planCanonicalEditorClearRecoveryMarker();
+    var done = planM3StagedShowTarget(st, staged, r.editorState);
+    st.nav = planCanonicalEditorFreshNavState();
+    st.outcome = { status: 'success', message: done ? 'The saved program already matches your changes.' : 'Reopened the saved program (' + planM3StagedCountText(staged) + '). Your full changes are back on top of it, not saved yet: press "Continue saving in steps".' };
+    return st.outcome;
+  } finally {
+    if (planCanonicalEditorState === st) { st.busy = false; planCanonicalEditorRender(); }
   }
 }
 
@@ -13652,7 +14009,10 @@ function planCanonicalEditorConflictMessage(blockReason) {
 // failed; reopen it first, manually or via Reopen Last Saved, so this next
 // Save has a genuine _priorCanonicalBase rather than silently minting a
 // second Program).
-async function planCanonicalEditorHandleSave() {
+async function planCanonicalEditorHandleSave(opts) {
+  // opts (R2, internal): { buildState, stagedRunId, stageKey } -- a save-in-steps step,
+  // built from that step's state while the full target stays on screen.
+  opts = opts || {};
   planCanonicalEditorRequireBooted('planCanonicalEditorHandleSave');
   var st = planCanonicalEditorState;
   if (st.busy) return { status: 'ignored', reason: 'busy' };
@@ -13688,7 +14048,8 @@ async function planCanonicalEditorHandleSave() {
     return st.outcome;
   }
 
-  var fieldProblem = planCanonicalEditorValidateBeforeSave(st.editorState);
+  var buildState = opts.buildState || st.editorState;
+  var fieldProblem = planCanonicalEditorValidateBeforeSave(buildState);
   if (fieldProblem) {
     st.outcome = { status: 'blocked', validation: true, message: fieldProblem };
     st.validationMessage = fieldProblem;
@@ -13716,10 +14077,11 @@ async function planCanonicalEditorHandleSave() {
     planCanonicalAdapterRequire(st.ctx && typeof st.ctx === 'object', 'planCanonicalEditorHandleSave: ctx is required');
     planCanonicalAdapterRequire(typeof st.ctx.commitCanonicalPackage === 'function', 'planCanonicalEditorHandleSave: ctx.commitCanonicalPackage must be a function');
     var prepareStartedAt = perf ? planCanonicalPerfNow() : null;
-    var built = planBuildCanonicalSaveAttempt(st.editorState, st.ctx);
+    var built = await planBuildCanonicalSaveAttemptOffMain(buildState, st.ctx);   // R2 rev 1: off the main thread
+    st._lastBuildPath = built.buildPath || null;
     if (perf) {
       perf.prepareMs = planCanonicalPerfNow() - prepareStartedAt;
-      perf.graphSize = planCanonicalEditorComputeGraphSize(st.editorState);
+      perf.graphSize = planCanonicalEditorComputeGraphSize(buildState);
       // Phase A correction, finding 4: complete planned-read count (all
       // seventeen readPlan ref categories, not just reusedRevisionRefs),
       // the real package.graph.manifest/graph.chunks-derived chunk count
@@ -13737,7 +14099,7 @@ async function planCanonicalEditorHandleSave() {
     if (!built.ok) {
       var blockedResult = { status: built.status, blockReason: built.blockReason, details: built.details || {}, draft: built.draft };
       if (built.blockReason === 'graphRequiresPreparedCommit' && built.details && built.details.writerFormat === 3 && !st._stagedInternal) {
-        blockedResult.stagedAvailable = planM3StagedSaveIsPossible(st.editorState);   // R2
+        blockedResult.stagedAvailable = planM3StagedSaveIsPossible(buildState);   // R2
       }
       // R1 rev 1 (brought forward from a9bc724, release 2026-11-28d): a save
       // refused by one of the size safety caps used to render as a bare
@@ -13751,7 +14113,7 @@ async function planCanonicalEditorHandleSave() {
     }
     // requirement 2: stored BEFORE the commit is ever attempted, so a
     // retryable failure has the exact same package waiting to resubmit.
-    st._pendingSaveAttempt = { package: built.package, draft: built.draft, selfCheckedSession: built.selfCheckedSession || null };
+    st._pendingSaveAttempt = { package: built.package, draft: built.draft, selfCheckedSession: built.selfCheckedSession || null, stagedRunId: opts.stagedRunId || null, stageKey: opts.stageKey || null };
     // Uncertain-save recovery correction requirement 3: the recovery marker
     // is also written HERE, before the first commit is ever attempted --
     // built.draft.planTemplateId is already the newly-allocated (or
@@ -14007,6 +14369,24 @@ async function planCanonicalEditorHandleCheckSavedStatus() {
     if (result && (result.outcome === 'verifiedCurrent' || result.outcome === 'verifiedHistorical')) {
       var editorState = planAdaptCanonicalDraftToEditorState(result.draft);
       editorState._priorCanonicalBase = result.canonicalBase;
+      if (st._staged && pending.stagedRunId === st._staged.runId) {
+        // R2: a save-in-steps step. Count it only if the stored program is that
+        // step; either way the full target goes back on screen, unsaved.
+        var stagedRun = st._staged;
+        st._pendingSaveAttempt = null;
+        planCanonicalEditorClearRecoveryMarker();
+        st.needsReopenBeforeNextSave = false;
+        if (!planM3StagedOwnerOk(st, stagedRun)) { st._staged = null; st.outcome = { status: 'blocked', message: 'The signed-in account changed; nothing was applied.' }; return st.outcome; }
+        var stepWasSaved = !!pending.stageKey && planM3ContentKey(editorState) === pending.stageKey;
+        if (stepWasSaved) stagedRun.committed++;
+        var finished = planM3StagedShowTarget(st, stagedRun, editorState);
+        st.nav = planCanonicalEditorFreshNavState();
+        st.outcome = { status: 'recoveryResolved', resolution: 'verified', stagedStepSaved: stepWasSaved,
+          message: finished ? 'The saved program already matches your changes.' :
+            (stepWasSaved ? 'That step had been saved' : 'That step had NOT been saved') + ' (' + planM3StagedCountText(stagedRun) + '). Your full changes are still here, not saved yet: press "Continue saving in steps".' };
+        st.libraryNeedsRefreshOnReturn = true;
+        return st.outcome;
+      }
       st._pendingSaveAttempt = null;
       planCanonicalEditorClearRecoveryMarker();
       st.editorState = editorState;
@@ -14087,10 +14467,11 @@ function planCanonicalEditorHandleAbandonUnresolvedSave(opts) {
     (st._pendingSaveAttempt && st._pendingSaveAttempt.draft && st._pendingSaveAttempt.draft.planTemplateId) ||
     (st.recoveryMarker && st.recoveryMarker.planTemplateId) ||
     null;
+  var abandonedStaged = !!(st._staged && st._pendingSaveAttempt && st._pendingSaveAttempt.stagedRunId === st._staged.runId);
   st._pendingSaveAttempt = null;
   st.recoveryChecking = false;
   st.recoveryMarker = null;
-  st.needsReopenBeforeNextSave = false;
+  st.needsReopenBeforeNextSave = abandonedStaged;   // R2: that step may exist; reopen (keeping the target) before saving again
   st._abandonAcknowledged = false;
   // requirement 3: an explicitly completed recovery is one of the three
   // named removal points -- the user has now made an informed decision
@@ -14150,6 +14531,7 @@ async function planCanonicalEditorHandleReopen(templateId) {
   try {
     var result = await planReopenCanonicalTemplate(st.ctx.ownerUid, tid, st.ctx);
     st.outcome = result;
+    if (result.status === 'success' && result.editorState) st._staged = null;   // R2: reopening (after the discard prompt) ends a save-in-steps run
     if (result.status === 'success' && result.editorState) {
       st.editorState = result.editorState;
       // requirement 1: "Clear the flag once a Reopen (manual or automatic)
@@ -14221,6 +14603,7 @@ function planCanonicalEditorOutcomeLabel(outcome) {
     disabled: 'Disabled (canonical capability is off)', conflict: 'Conflict',
     retryable: 'Retryable failure -- Retry or Cancel', permanent: 'Outcome unknown -- Retry or Cancel',
     ignored: 'Ignored (already in progress)', cancelled: 'Cancelled',
+    accountChanged: 'Not saved -- account changed', notAuthorized: 'Not saved -- refused',
     // Uncertain-save recovery correction labels.
     unresolved: 'Unresolved -- previous attempt not confirmed',
     checkingPreviousSave: 'Checking previous save...',
@@ -14900,9 +15283,16 @@ function planCanonicalEditorRender() {
     ? '<div class="pl-status" data-testid="save-phase">' + escapeHtml((st.stagedProgress ? (st.stagedProgress.final ? 'Last step' : 'Step ' + st.stagedProgress.step) + ' -- ' : '') + savePhaseLabels[st.savePhase]) + '</div>'
     : '';
   // R2: offer to save a too-large change in steps (each an ordinary save).
-  var stagedOfferHtml = (st.outcome && st.outcome.stagedAvailable && !st.busy && !st._pendingSaveAttempt && !st._stagedRunning)
-    ? '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="save-in-steps-btn" onclick="planCanonicalEditorHandleSaveInSteps()">Save in steps</button></div>'
-    : '';
+  var stagedOfferHtml = '';
+  if (!st.busy && !st._pendingSaveAttempt && !st._stagedRunning && !st.recoveryChecking) {
+    if (st._staged && st.editorState === st._staged.target && st.needsReopenBeforeNextSave) {
+      stagedOfferHtml = '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="staged-refresh-btn" onclick="planCanonicalEditorHandleStagedRefresh()">Reopen and keep my changes</button></div>';
+    } else if (st._staged && st.editorState === st._staged.target) {
+      stagedOfferHtml = '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="save-in-steps-btn" onclick="planCanonicalEditorHandleSaveInSteps()">Continue saving in steps</button></div>';
+    } else if (st.outcome && st.outcome.stagedAvailable) {
+      stagedOfferHtml = '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="save-in-steps-btn" onclick="planCanonicalEditorHandleSaveInSteps()">Save in steps</button></div>';
+    }
+  }
   var staleNoticeHtml = nav.staleNotice
     ? '<div class="pl-status" data-testid="nav-stale-notice">' + escapeHtml(nav.staleNotice) + '</div>'
     : '';
