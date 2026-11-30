@@ -13778,14 +13778,29 @@ function planM3LineageForStage(lineage, stageWeeks, baseWeeks) {
   Object.keys(lineage.expectedDuplicationManifest || {}).forEach(function (id) { if (due(id)) out.expectedDuplicationManifest[id] = lineage.expectedDuplicationManifest[id]; });
   return any ? out : null;
 }
+// Copy the stored program's current order keys onto a WORKING COPY of the
+// target's weeks (used only to build the next step). The target itself is
+// never rewritten: it stays exactly as the person left it.
+function planM3RefreshOrderKeys(target, baseWeeks) {
+  var keys = {};
+  (baseWeeks || []).forEach(function (w) {
+    keys[w.planMicrocycleId] = w.planOrderKey;
+    (w.sessions || []).forEach(function (s) { keys[s.planSessionId] = s.planOrderKey; (s.exercises || []).forEach(function (e) { keys[e.planOpportunityId] = e.planOrderKey; (e.sets || []).forEach(function (x) { keys[x.planSetId] = x.planOrderKey; }); }); });
+  });
+  function set(o, id) { if (!o) return; if (id && Object.prototype.hasOwnProperty.call(keys, id) && planOrderKeyIsFinite(keys[id])) o.planOrderKey = keys[id]; }
+  (target.microcycles || []).forEach(function (w) {
+    set(w, w.planMicrocycleId);
+    (w.sessions || []).forEach(function (s) { set(s, s.planSessionId); (s.exercises || []).forEach(function (e) { set(e, e.planOpportunityId); (e.sets || []).forEach(function (x) { set(x, x.planSetId); }); }); });
+  });
+}
 // Put the target back on screen over a new stored base; it stays "unsaved"
 // unless the stored program already equals it (then the run is finished).
 function planM3StagedShowTarget(st, staged, storedEs) {
   var target = staged.target;
   if (storedEs && storedEs._priorCanonicalBase) {
     // The target is kept exactly as the person left it (its carried order
-    // keys included): a step never rewrites it. Keys that went stale are
-    // harmless -- the order is the array order and the key rules keep it.
+    // keys included): a step never rewrites it. Each step is built from a
+    // working copy that carries the stored program's current keys.
     target._priorCanonicalBase = storedEs._priorCanonicalBase;
   }
   var base = target._priorCanonicalBase;
@@ -13894,8 +13909,10 @@ async function planCanonicalEditorHandleSaveInSteps() {
       if (planCanonicalEditorState !== st || !planM3StagedOwnerOk(st, staged)) return { status: 'ignored', reason: 'stateReplaced' };   // obsolete run
       var base = target._priorCanonicalBase;
       var baseWeeks = planM3StageWeeksOf({ microcycles: base.baseMicrocycles });
-      var nextWeeks = planM3NextStageMicrocycles(baseWeeks, planM3StageWeeksOf(target), opts);
-      var stage = planAdaptCanonicalDraftToEditorState({ planTemplateId: target.planTemplateId, name: target.name, description: target.description, structureLabel: target.structureLabel, notes: target.notes, microcycles: nextWeeks || planM3StageWeeksOf(target) });
+      var targetWeeks = planM3StageWeeksOf(target);          // a copy
+      planM3RefreshOrderKeys({ microcycles: targetWeeks }, base.baseMicrocycles);
+      var nextWeeks = planM3NextStageMicrocycles(baseWeeks, targetWeeks, opts);
+      var stage = planAdaptCanonicalDraftToEditorState({ planTemplateId: target.planTemplateId, name: target.name, description: target.description, structureLabel: target.structureLabel, notes: target.notes, microcycles: nextWeeks || targetWeeks });
       stage._priorCanonicalBase = base;
       var lin = planM3LineageForStage(staged.lineage, planM3StageWeeksOf(stage), base.baseMicrocycles);
       if (lin) stage._pendingDuplicationLineage = lin;
