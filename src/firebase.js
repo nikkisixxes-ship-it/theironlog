@@ -431,6 +431,17 @@ const fsPlanPersistence = (function () {
     maxManifestChunkEntries: 100,
     maxManifestChunkBytes: 256 * 1024
   });
+  // R2: provisional caps for format-3 (M3) saves (spec 10.1): 1,000 writes and
+  // 4 MiB, i.e. 40% of Firestore's documented 10 MiB request limit. Pending
+  // hosted measurement. Per-document and per-chunk caps are unchanged.
+  var M3_COMMIT_SAFETY_CAPS = Object.freeze({
+    maxTransactionWrites: 1000,
+    maxEstimatedRequestBytes: 4 * 1024 * 1024,
+    maxCanonicalDocumentBytes: 768 * 1024,
+    maxManifestChunkEntries: 100,
+    maxManifestChunkBytes: 256 * 1024
+  });
+  function capsFor(pkg) { return (pkg && pkg.writerFormat === 3) ? M3_COMMIT_SAFETY_CAPS : COMMIT_SAFETY_CAPS; }
 
   // ---- The one private immutable capability constant (spec Part 2 / §9).
   // Never exposed on fsPlanPersistence, window, globalThis, module.exports
@@ -997,11 +1008,12 @@ const fsPlanPersistence = (function () {
   // all rejected here, before any transaction begins.
   function normalizeCandidateWrites(pkg, ownerUid) {
     var writes = pkg.candidateWrites;
+    var CAPS = capsFor(pkg);
     if (!Array.isArray(writes)) {
       throw new CanonicalPlanCommitIntegrityError('preflight: package.candidateWrites must be an array');
     }
-    if (writes.length > COMMIT_SAFETY_CAPS.maxTransactionWrites) {
-      throw new CanonicalPlanCommitIntegrityError('preflight: candidateWrites exceeds the maximum write cap (' + COMMIT_SAFETY_CAPS.maxTransactionWrites + ')');
+    if (writes.length > CAPS.maxTransactionWrites) {
+      throw new CanonicalPlanCommitIntegrityError('preflight: candidateWrites exceeds the maximum write cap (' + CAPS.maxTransactionWrites + ')');
     }
     var normalized = [];
     var seenPaths = {};
@@ -1040,14 +1052,14 @@ const fsPlanPersistence = (function () {
       var ref = resolveOrIntegrityError(kind, recordId, path, 'candidateWrites[' + i + ']', ownerUid);
 
       var docBytes = estimateJsonBytes(data);
-      if (docBytes > COMMIT_SAFETY_CAPS.maxCanonicalDocumentBytes) {
+      if (docBytes > CAPS.maxCanonicalDocumentBytes) {
         throw new CanonicalPlanCommitIntegrityError('preflight: candidate write #' + i + ' exceeds the maximum canonical document size cap');
       }
       if (kind === 'planGraphManifestChunk') {
-        if (!Array.isArray(data.entries) || data.entries.length > COMMIT_SAFETY_CAPS.maxManifestChunkEntries) {
+        if (!Array.isArray(data.entries) || data.entries.length > CAPS.maxManifestChunkEntries) {
           throw new CanonicalPlanCommitIntegrityError('preflight: candidate write #' + i + ' exceeds the maximum manifest chunk entry cap');
         }
-        if (docBytes > COMMIT_SAFETY_CAPS.maxManifestChunkBytes) {
+        if (docBytes > CAPS.maxManifestChunkBytes) {
           throw new CanonicalPlanCommitIntegrityError('preflight: candidate write #' + i + ' exceeds the maximum manifest chunk byte cap');
         }
       }
@@ -1056,7 +1068,7 @@ const fsPlanPersistence = (function () {
 
       normalized.push(Object.freeze({ index: i, kind: kind, path: path, recordId: recordId, ref: ref, data: data }));
     }
-    if (totalBytes > COMMIT_SAFETY_CAPS.maxEstimatedRequestBytes) {
+    if (totalBytes > CAPS.maxEstimatedRequestBytes) {
       throw new CanonicalPlanCommitIntegrityError('preflight: total estimated request size exceeds the maximum cap');
     }
     // ---- Correction defect 3: package.estimatedRequestBytes is a
@@ -1071,7 +1083,7 @@ const fsPlanPersistence = (function () {
     if (totalCanonicalBytes !== pkg.estimatedRequestBytes) {
       throw new CanonicalPlanCommitIntegrityError('preflight: package.estimatedRequestBytes (' + pkg.estimatedRequestBytes + ') does not match the independently recomputed canonical byte total (' + totalCanonicalBytes + ')');
     }
-    if (totalCanonicalBytes > COMMIT_SAFETY_CAPS.maxEstimatedRequestBytes) {
+    if (totalCanonicalBytes > CAPS.maxEstimatedRequestBytes) {
       throw new CanonicalPlanCommitIntegrityError('preflight: the independently recomputed canonical byte total exceeds the maximum cap');
     }
     return Object.freeze(normalized);
@@ -1133,7 +1145,10 @@ const fsPlanPersistence = (function () {
     if (typeof pkg.estimatedRequestBytes !== 'number' || !(pkg.estimatedRequestBytes >= 0)) {
       throw new CanonicalPlanCommitIntegrityError('package.estimatedRequestBytes must be a nonnegative number');
     }
-    if (pkg.estimatedRequestBytes > COMMIT_SAFETY_CAPS.maxEstimatedRequestBytes) {
+    if (hasOwnKey(pkg, 'writerFormat') && pkg.writerFormat !== 3) {
+      throw new CanonicalPlanCommitIntegrityError('package.writerFormat, when present, must be exactly 3');
+    }
+    if (pkg.estimatedRequestBytes > capsFor(pkg).maxEstimatedRequestBytes) {
       throw new CanonicalPlanCommitIntegrityError('package.estimatedRequestBytes exceeds the maximum request-size cap');
     }
 
@@ -1299,13 +1314,35 @@ const fsPlanPersistence = (function () {
   // this more than once on concurrent modification; it has no external side
   // effects until every read has resolved, Slice 1 has judged the exact
   // resulting docs, and every check below has passed.
-  async function runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn) {
+  async function runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn) {
     var docsAccumulator = {};
     for (var i = 0; i < plan.reads.length; i++) {
       var step = plan.reads[i];
       var snapshot = await transaction.get(step.ref);
       var mappedValue = mapSnapshotToValue(snapshot, step);
       setDocsSlot(docsAccumulator, step.docsPath, mappedValue, step.category);
+    }
+    // R2 (M3) phase 2: a planned chunk that already exists can only be reused
+    // if its own writer gateway is a valid committed save of this program, so
+    // that gateway is read here, inside the same transaction (and verified at
+    // commit like every other read). One read per distinct writer.
+    if (plan.pkg.writerFormat === 3) {
+      var chunkWriterGateways = {};
+      var chunkSlot = docsAccumulator.chunkTargets || {};
+      var gwIds = [];
+      Object.keys(chunkSlot).forEach(function (cid) {
+        var cd = chunkSlot[cid];
+        if (cd && typeof cd.gatewayId === 'string' && cd.gatewayId && gwIds.indexOf(cd.gatewayId) === -1) gwIds.push(cd.gatewayId);
+      });
+      for (var g = 0; g < gwIds.length; g++) {
+        var gwRef = null;
+        try { gwRef = getCanonicalDocumentRef('planCommitGateway', gwIds[g], plan.ownerUid); } catch (refErr) { gwRef = null; }
+        if (!gwRef) { chunkWriterGateways[gwIds[g]] = null; continue; }   // not a readable id: the validator reports writerGatewayMissing
+        var gwSnap = await transaction.get(gwRef);
+        var gwVal = mapSnapshotToValue(gwSnap, { category: 'chunkWriterGateway', ref: gwRef });
+        chunkWriterGateways[gwIds[g]] = gwVal ? Object.freeze(gwVal) : null;
+      }
+      docsAccumulator.chunkWriterGateways = Object.freeze(chunkWriterGateways);
     }
     var docs = freezeDocsContainer(docsAccumulator);
 
@@ -1339,7 +1376,28 @@ const fsPlanPersistence = (function () {
       throw new CanonicalPlanCommitIntegrityError('a committed result must release a nonempty write set');
     }
 
-    crossCheckReleasedWrites(releasedWrites, plan.writes);
+    // R2: the only writes the M3 commit may leave out are planned chunk
+    // writes for chunks that already existed and were validated for reuse.
+    var expectedWrites = plan.writes;
+    var reusedChunkIds = [];
+    if (plan.pkg.writerFormat === 3 && Array.isArray(writePlanResult.reusedChunkIds) && writePlanResult.reusedChunkIds.length) {
+      var plannedChunkIds = {};
+      (plan.pkg.readPlan.chunkRefs || []).forEach(function (r) { plannedChunkIds[r.chunkId] = true; });
+      var chunkSlotForCheck = docs.chunkTargets || {};
+      writePlanResult.reusedChunkIds.forEach(function (cid) {
+        if (!hasOwnKey(plannedChunkIds, cid) || !chunkSlotForCheck[cid]) {
+          throw new CanonicalPlanCommitIntegrityError('a reused chunk must be a planned chunk that was read and exists: ' + cid);
+        }
+        reusedChunkIds.push(cid);
+      });
+      expectedWrites = plan.writes.filter(function (w) { return !(w.kind === 'planGraphManifestChunk' && reusedChunkIds.indexOf(w.recordId) !== -1); });
+    }
+    crossCheckReleasedWrites(releasedWrites, expectedWrites);
+
+    // R2: account re-check immediately before any write is staged.
+    if (typeof getCurrentUidFn === 'function' && getCurrentUidFn() !== plan.ownerUid) {
+      throw new CanonicalPlanCommitAuthorizationError('the signed-in account changed during the save; nothing was written');
+    }
 
     // ---- Stage-then-commit (correction defect 2). Every released write is
     // fully re-resolved, transformed, and validated into an independent
@@ -1362,13 +1420,25 @@ const fsPlanPersistence = (function () {
       transaction.set(stagedWrites[s].ref, stagedWrites[s].data);
     }
 
-    return Object.freeze({
+    var committed = {
       result: 'committed',
       operationId: writePlanResult.operationId,
       templateId: writePlanResult.templateId,
       templateRevisionId: writePlanResult.templateRevisionId,
       gatewayId: writePlanResult.gatewayId
-    });
+    };
+    if (plan.pkg.writerFormat === 3) {
+      committed.writerFormat = 3;
+      committed.reusedChunkIds = Object.freeze(reusedChunkIds.slice());
+      // C6: the reused chunks (and their writers) exactly as read and verified
+      // in this transaction, so the new base needs no further reads.
+      committed.reusedChunks = Object.freeze(reusedChunkIds.map(function (cid) { return Object.freeze({ chunkId: cid, doc: docs.chunkTargets[cid] }); }));
+      var reusedWriters = {};
+      reusedChunkIds.forEach(function (cid) { var gid = docs.chunkTargets[cid].gatewayId; reusedWriters[gid] = (docs.chunkWriterGateways || {})[gid] || null; });
+      committed.reusedChunkWriterGateways = Object.freeze(reusedWriters);
+      committed.writeCount = stagedWrites.length;
+    }
+    return Object.freeze(committed);
   }
 
   // ---- The private executor factory (spec Part 3). Accepts an immutable
@@ -1388,6 +1458,7 @@ const fsPlanPersistence = (function () {
     var planBuildTemplateCommitWritesFn = deps.planBuildTemplateCommitWrites;
     var isPlanCommitBlockedErrorFn = deps.isPlanCommitBlockedError;
     var afterSuccessObserverFn = deps.afterSuccessObserver;
+    var getDocumentFn = deps.getDocument;   // R2 (C6), optional
 
     if (typeof runTransactionFn !== 'function') throw new Error('buildCanonicalCommitExecutor: deps.runTransaction must be a function');
     if (typeof serverTimestampFn !== 'function') throw new Error('buildCanonicalCommitExecutor: deps.serverTimestamp must be a function');
@@ -1403,10 +1474,22 @@ const fsPlanPersistence = (function () {
       var outcome;
       try {
         outcome = await runTransactionFn(function (transaction) {
-          return runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn);
+          return runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn);
         });
       } catch (err) {
         throw classifyTransactionFailure(err);
+      }
+
+      // R2 (C6): one read of this save's own gateway after the acknowledgement,
+      // for the server commit time shared by every record it wrote. A failure
+      // here never changes the outcome: the editor then reopens in full.
+      if (outcome && outcome.result === 'committed' && outcome.writerFormat === 3 && typeof getDocumentFn === 'function') {
+        var ackGateway = null;
+        try {
+          var ackSnap = await getDocumentFn(getCanonicalDocumentRef('planCommitGateway', plan.pkg.gatewayId, plan.ownerUid));
+          ackGateway = (ackSnap && ackSnap.exists) ? ackSnap.data() : null;
+        } catch (ackErr) { ackGateway = null; }
+        outcome = Object.freeze(Object.assign({}, outcome, { ackGateway: ackGateway }));
       }
 
       if (afterSuccessObserverFn) {
@@ -2727,6 +2810,8 @@ const fsPlanPersistence = (function () {
       runTransaction: function (updateFn) { return fsDb.runTransaction(updateFn); },
       serverTimestamp: function () { return firebase.firestore.FieldValue.serverTimestamp(); },
       getCurrentUid: function () { return (auth.currentUser && auth.currentUser.uid) || null; },
+      // R2 (C6): the one post-acknowledgement gateway read, from the server.
+      getDocument: function (ref) { return ref.get({ source: 'server' }); },
       planBuildTemplateCommitWrites: planBuildTemplateCommitWrites,
       isPlanCommitBlockedError: function (e) { return e instanceof PlanCommitBlockedError; }
     };

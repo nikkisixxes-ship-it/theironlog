@@ -2672,6 +2672,12 @@ function planBuildGraphManifest(graph, ids, deps) {
     return planUtf8ByteLength(encode(doc));
   }
 
+  if (ids.skipChunkLayout === true) {
+    // R2: a format-3 save lays out its own week chunks; only the version
+    // resolution above is needed.
+    return planDeepFreeze({ ok: true, manifest: null, chunks: [], entries: entries.slice(), revisionsBySubjectId: revisionsBySubjectId });
+  }
+
   var chunks = [];
   var currentEntries = [];
   var chunkOrdinal = 0;
@@ -5165,6 +5171,759 @@ function planBuildTemplateCommitPackage(draft, basis, ids) {
 // 'proceed' (or, for the explicit zero-write case, 'alreadyCommitted')
 // result.
 
+// =============================================================================
+// R2 -- the M3 program writer (Approach 3 spec, revision 4 + R1 corrections).
+// =============================================================================
+// Format 3: the immutable versions plus the manifest are the program. A save
+// writes ONLY new or changed versions, the content chunks that are not
+// already part of the validated base, the manifest root, the new template
+// version, the head (sequence +1), the operation, the gateway and the
+// summary. Item (subject) records are never read and never written.
+//
+// Week grouping follows spec section 7.5 exactly (the contract R1 enforces):
+//   - owner: the one week whose opportunity reaches the record through the
+//     dependency graph (opportunity -> assignment -> prescription -> sets;
+//     assignment -> relationship and rules);
+//   - weeks in microcycle order (orderKey, then microcycleId), contiguous;
+//   - canonical entry order (recordType, then subjectId) across a week's
+//     chunks; at most PLAN_MANIFEST_MAX_ENTRIES_PER_CHUNK entries per chunk.
+// The template entry lives in the root (templateEntry), never in a chunk.
+//
+// ORDER KEYS (C4): this writer keeps today's contiguous keys (orderKey = the
+// array position), because deployed R1's edit-session round trip rebuilds
+// the program with exactly those keys and refuses anything else
+// (roundTripPayloadHashMismatch). Gapped "stable" keys would make R2
+// programs uneditable and unstartable in R1 -- the agreed rollback floor.
+// Structural edits that would exceed the caps are split into ordinary,
+// valid, bounded saves instead (planM3PlanStagedReorganisation below).
+
+var PLAN_WRITER_MANIFEST_FORMAT = 3;
+// Provisional (spec 10.1). Firestore's documented hard limit is the 10 MiB
+// API request size; 4 MiB is 40% of it. Hosted measurement is still required.
+var PLAN_M3_SAFETY_CAPS = Object.freeze({
+  maxTransactionWrites: 1000,
+  maxEstimatedRequestBytes: 4 * 1024 * 1024,
+  maxCanonicalDocumentBytes: 768 * 1024
+});
+
+function planM3SlimEntry(e) {
+  return {
+    dependencyRefs: e.dependencyRefs,
+    path: e.path,
+    payloadHash: e.payloadHash,
+    recordId: e.recordId,
+    recordType: e.recordType,
+    revisionId: e.revisionId,
+    subjectId: e.subjectId
+  };
+}
+
+// Spec 7.5 ownership, computed from the normalized graph the save writes.
+// Returns { ok:true, ownerBySubjectId, weeks:[microcycleId...] } or a block.
+function planM3AssignWeekOwners(graph, templateId) {
+  var byId = {};
+  graph.nodes.forEach(function (n) { byId[n.subjectId] = n; });
+  var owner = {};
+  var weekOrderKey = {};
+  for (var i = 0; i < graph.nodes.length; i++) {
+    var n = graph.nodes[i];
+    if (n.recordType !== 'planScheduleOpportunitySubject') continue;
+    var mc = n.semanticPayload && n.semanticPayload.microcycle;
+    if (!mc || typeof mc.microcycleId !== 'string' || !mc.microcycleId || typeof mc.orderKey !== 'number' || !isFinite(mc.orderKey)) {
+      return { ok: false, blockReason: 'm3WeekGroupingInvalid', details: { reason: 'opportunityMicrocycleMalformed', subjectId: n.subjectId } };
+    }
+    if (Object.prototype.hasOwnProperty.call(weekOrderKey, mc.microcycleId) && weekOrderKey[mc.microcycleId] !== mc.orderKey) {
+      return { ok: false, blockReason: 'm3WeekGroupingInvalid', details: { reason: 'microcycleOrderInconsistent', microcycleId: mc.microcycleId } };
+    }
+    weekOrderKey[mc.microcycleId] = mc.orderKey;
+    var stack = [n.subjectId];
+    while (stack.length) {
+      var sid = stack.pop();
+      if (sid === templateId) continue;
+      if (Object.prototype.hasOwnProperty.call(owner, sid)) {
+        if (owner[sid] !== mc.microcycleId) {
+          return { ok: false, blockReason: 'm3WeekGroupingInvalid', details: { reason: 'chunkGroupOwnershipAmbiguous', subjectId: sid } };
+        }
+        continue;
+      }
+      owner[sid] = mc.microcycleId;
+      var node = byId[sid];
+      (node ? node.dependsOnSubjectIds : []).forEach(function (d) { stack.push(d); });
+    }
+  }
+  for (var j = 0; j < graph.nodes.length; j++) {
+    var sj = graph.nodes[j].subjectId;
+    if (sj !== templateId && !Object.prototype.hasOwnProperty.call(owner, sj)) {
+      return { ok: false, blockReason: 'm3WeekGroupingInvalid', details: { reason: 'chunkGroupOwnerMissing', subjectId: sj } };
+    }
+  }
+  var weeks = Object.keys(weekOrderKey).sort(function (a, b) {
+    if (weekOrderKey[a] !== weekOrderKey[b]) return weekOrderKey[a] - weekOrderKey[b];
+    return a < b ? -1 : (a > b ? 1 : 0);
+  });
+  return { ok: true, ownerBySubjectId: owner, weeks: weeks, weekOrderKey: weekOrderKey };
+}
+
+// The exact format-3 chunk document (PLAN_READER_CONTENT_CHUNK_KEYS).
+function planM3BuildChunkDoc(chunk, ownerUid, templateId, envCtx) {
+  return {
+    recordType: 'planGraphManifestChunk',
+    recordId: chunk.chunkId,
+    chunkId: chunk.chunkId,
+    chunkHash: chunk.chunkHash,
+    chunkFormat: PLAN_WRITER_MANIFEST_FORMAT,
+    chunkGroup: chunk.chunkGroup,
+    templateId: templateId,
+    entries: chunk.entries,
+    entryCount: chunk.entries.length,
+    ownerUid: ownerUid,
+    ownerDomain: 'plan',
+    schemaVersion: PLAN_SCHEMA_VERSION,
+    canonicalEncodingVersion: PLAN_CANONICAL_ENCODING_VERSION,
+    actorUid: envCtx.actorUid,
+    authorityKind: envCtx.authorityKind,
+    authorityScope: envCtx.authorityScope,
+    authorityBasisRefs: envCtx.authorityBasisRefs,
+    sourceKind: 'planEditorCommit',
+    sourceRefs: [],
+    commitState: 'committed',
+    lifecycleState: 'active',
+    effectiveBoundary: 'immediate',
+    clientSchemaGeneration: envCtx.clientSchemaGeneration,
+    clientCreatedAt: envCtx.clientCreatedAt,
+    committedAt: PLAN_SERVER_TIMESTAMP_SENTINEL,
+    createdByOperationId: envCtx.operationId,
+    gatewayId: envCtx.gatewayId
+  };
+}
+
+// Week chunks: canonical order inside each week, split greedily at the
+// entry-count and byte caps. Deterministic for identical week content, so an
+// unchanged week always yields the same content-addressed chunk ids.
+function planM3BuildWeekChunks(entries, owners, ownerUid, templateId, envCtx, baseChunks) {
+  var byWeek = {};
+  entries.forEach(function (e) {
+    var w = owners.ownerBySubjectId[e.subjectId];
+    (byWeek[w] = byWeek[w] || []).push(planM3SlimEntry(e));
+  });
+  // The validated base's chunks per week, in root order. A week whose entries
+  // are the same versions (same subject, record type and version id -- a
+  // version is immutable, so its entry is identical) keeps its chunks as they
+  // are: no hashing, no write, no read.
+  var baseByWeek = {};
+  (baseChunks || []).forEach(function (c) {
+    if (c && c.doc && typeof c.doc.chunkGroup === 'string' && Array.isArray(c.doc.entries)) (baseByWeek[c.doc.chunkGroup] = baseByWeek[c.doc.chunkGroup] || []).push(c.doc);
+  });
+  // Exact canonical size of a chunk document: the fixed part (measured once,
+  // with a 3-digit entryCount so it is never an underestimate) plus the
+  // entries array, which encodes as '[' + entries joined by ',' + ']'.
+  var fixedBytes = planEstimateDocBytes(planM3BuildChunkDoc({ chunkId: 'pmc3_' + PLAN_HASH_PLACEHOLDER, chunkHash: PLAN_HASH_PLACEHOLDER, chunkGroup: '', entries: [] }, ownerUid, templateId, envCtx)) + 2;
+  var chunks = [];
+  for (var wi = 0; wi < owners.weeks.length; wi++) {
+    var week = owners.weeks[wi];
+    var mine = (byWeek[week] || []).slice().sort(planReaderEntryOrderCompare);
+    var prior = baseByWeek[week];
+    if (prior) {
+      var flat = [];
+      prior.forEach(function (d) { flat = flat.concat(d.entries); });
+      var same = flat.length === mine.length;
+      for (var x = 0; same && x < mine.length; x++) {
+        same = flat[x].subjectId === mine[x].subjectId && flat[x].recordType === mine[x].recordType && flat[x].revisionId === mine[x].revisionId;
+      }
+      if (same) {
+        prior.forEach(function (d) { chunks.push({ chunkId: d.chunkId, chunkHash: d.chunkHash, chunkGroup: week, entries: d.entries, entryCount: d.entries.length, fromBase: true }); });
+        continue;
+      }
+    }
+    var groupBytes = planUtf8ByteLength(planBuildCanonicalEncoding(week));
+    var current = [], currentBytes = 0;
+    var flush = function () {
+      if (!current.length) return;
+      var hash = planReaderContentChunkHash(PLAN_WRITER_MANIFEST_FORMAT, ownerUid, templateId, week, current);
+      chunks.push({ chunkId: planReaderContentChunkId(PLAN_WRITER_MANIFEST_FORMAT, hash), chunkHash: hash, chunkGroup: week, entries: current, entryCount: current.length });
+      current = []; currentBytes = 0;
+    };
+    for (var k = 0; k < mine.length; k++) {
+      var eb = planEstimateDocBytes(mine[k]);
+      var tentativeBytes = fixedBytes + groupBytes + currentBytes + eb + current.length;   // commas between entries
+      if (current.length + 1 > PLAN_MANIFEST_MAX_ENTRIES_PER_CHUNK || tentativeBytes > PLAN_MANIFEST_MAX_CHUNK_BYTES) {
+        if (!current.length) {
+          return { ok: false, blockReason: 'graphRequiresPreparedCommit', details: { reason: 'singleEntryExceedsChunkByteCap', subjectId: mine[k].subjectId, cap: PLAN_MANIFEST_MAX_CHUNK_BYTES } };
+        }
+        flush();
+      }
+      current.push(mine[k]); currentBytes += eb;
+    }
+    flush();
+  }
+  return { ok: true, chunks: chunks };
+}
+
+// basis (in addition to the format-1 basis fields):
+//   priorContentChunkIds: ids of the validated base's format-3 chunks (the
+//     only chunks a save may reference without writing or reading them).
+function planBuildTemplateCommitPackageM3(draft, basis, ids) {
+  planRequire(draft && typeof draft === 'object' && draft.planTemplateId, 'planBuildTemplateCommitPackageM3: a draft with stable identities is required');
+  planRequire(basis && basis.ownerUid && basis.actorUid, 'planBuildTemplateCommitPackageM3: basis.ownerUid and basis.actorUid are required');
+  planRequire(basis.clientCreatedAt !== undefined && basis.clientCreatedAt !== null, 'basis.clientCreatedAt is required');
+  planRequire(basis.deviceId && basis.sessionId, 'basis.deviceId and basis.sessionId are required');
+  planRequire(ids && ids.operationId && ids.manifestId && ids.gatewayId && typeof ids.allocateRevisionId === 'function', 'ids.operationId, manifestId, gatewayId and allocateRevisionId are required');
+
+  var ownerUid = basis.ownerUid;
+  var templateId = draft.planTemplateId;
+  var priorRevisions = basis.priorRevisionsBySubjectId || {};
+  var baseChunkIds = {};
+  (basis.priorContentChunkIds || []).forEach(function (id) { baseChunkIds[id] = true; });
+
+  var graph = planNormalizeCanonicalGraph(draft);
+  var envCtx = {
+    ownerUid: ownerUid,
+    operationId: ids.operationId,
+    gatewayId: ids.gatewayId,
+    actorUid: basis.actorUid,
+    authorityKind: basis.authorityKind || 'owner',
+    authorityScope: basis.authorityScope || null,
+    authorityBasisRefs: basis.authorityBasisRefs || [],
+    clientSchemaGeneration: basis.clientSchemaGeneration,
+    clientCreatedAt: basis.clientCreatedAt,
+    priorRevisionsBySubjectId: priorRevisions,
+    duplicationLineageBySubjectId: {}
+  };
+
+  // Version resolution (reuse when payload and dependency hashes are equal)
+  // is the accepted, shared planBuildGraphManifest. Its format-1 chunk
+  // layout is not used.
+  var manifestResult = planBuildGraphManifest(graph, {
+    manifestId: ids.manifestId, ownerUid: ownerUid, operationId: ids.operationId, gatewayId: ids.gatewayId,
+    allocateRevisionId: ids.allocateRevisionId, priorRevisionsBySubjectId: priorRevisions,
+    actorUid: basis.actorUid, authorityKind: envCtx.authorityKind, authorityScope: envCtx.authorityScope,
+    authorityBasisRefs: envCtx.authorityBasisRefs, clientSchemaGeneration: basis.clientSchemaGeneration,
+    clientCreatedAt: basis.clientCreatedAt, skipChunkLayout: true
+  });
+  if (!manifestResult.ok) return manifestResult;
+
+  // Duplication lineage: validated exactly as before, and its sources are
+  // proven against the VALIDATED BASE (spec 9.1 note: under M3 the head
+  // check covers them) instead of being re-read from item records.
+  var graphSubjectIdsForLineage = {};
+  graphSubjectIdsForLineage[templateId] = true;
+  graph.nodes.forEach(function (n) { graphSubjectIdsForLineage[n.subjectId] = true; });
+  var rawLineage = draft._planDuplicationLineage && Array.isArray(draft._planDuplicationLineage.subjectLineage) ? draft._planDuplicationLineage.subjectLineage : [];
+  if (rawLineage.length > 0) {
+    planRequire(basis.duplicationSourceExpectedBySubjectId && typeof basis.duplicationSourceExpectedBySubjectId === 'object',
+      'basis.duplicationSourceExpectedBySubjectId is required when the draft asserts duplication lineage');
+  }
+  var lineageCheck = planValidateDuplicationLineage(rawLineage, graphSubjectIdsForLineage, templateId, priorRevisions, !basis.templateSubject, basis.duplicationSourceExpectedBySubjectId || {});
+  if (!lineageCheck.ok) return lineageCheck;
+  var lineageIds = Object.keys(lineageCheck.bySubjectId);
+  for (var lx = 0; lx < lineageIds.length; lx++) {
+    var srcId = lineageCheck.bySubjectId[lineageIds[lx]];
+    var exp = basis.duplicationSourceExpectedBySubjectId[lineageIds[lx]];
+    if (!priorRevisions[srcId] || !exp || exp.expectedHeadRevisionId !== priorRevisions[srcId].revisionId) {
+      return { ok: false, blockReason: 'duplicationLineageInvalid', details: { reason: 'duplicationSourceNotInValidatedBase', newSubjectId: lineageIds[lx], sourceSubjectId: srcId } };
+    }
+  }
+  envCtx.duplicationLineageBySubjectId = lineageCheck.bySubjectId;
+
+  var templateEntry = null;
+  var childEntries = [];
+  manifestResult.entries.forEach(function (e) { if (e.subjectId === templateId) templateEntry = e; else childEntries.push(e); });
+  planRequire(templateEntry, 'internal error: template subject missing from manifest entries');
+  var templateRevisionId = templateEntry.revisionId;
+  var templateIsNew = !basis.templateSubject;
+  var noChangeToCommit = templateEntry.reused === true && !templateIsNew;
+
+  var owners = planM3AssignWeekOwners(graph, templateId);
+  if (!owners.ok) return owners;
+  var built = planM3BuildWeekChunks(childEntries, owners, ownerUid, templateId, envCtx, basis.priorContentChunks || []);
+  if (!built.ok) return built;
+  var chunks = built.chunks;
+  if (chunks.length === 0) {
+    // A program with no exercises has no week to group; R1 requires at least
+    // one chunk in a format-3 root. The caller falls back to format 1.
+    return { ok: false, blockReason: 'm3EmptyProgram', details: {} };
+  }
+  var chunkRefsForRoot = chunks.map(function (c) { return { chunkId: c.chunkId, chunkHash: c.chunkHash, chunkGroup: c.chunkGroup, entryCount: c.entryCount }; });
+  var contentChunkIds = chunks.map(function (c) { return c.chunkId; });
+  var slimTemplateEntry = planM3SlimEntry(templateEntry);
+  var graphHash = planReaderContentManifestGraphHash(PLAN_WRITER_MANIFEST_FORMAT, ids.manifestId, templateId, templateRevisionId, slimTemplateEntry, chunkRefsForRoot);
+  var recordCount = manifestResult.entries.length;
+
+  var expectedHeadRevisionId = templateIsNew ? null : basis.templateSubject.headRevisionId;
+  var newSequence = templateIsNew ? 1 : (basis.templateSubject.headSequence + 1);
+  if (!templateIsNew) {
+    planRequire(typeof basis.templateSubject.headSequence === 'number', 'basis.templateSubject.headSequence is required');
+  }
+
+  var templateSubjectPath = planSubjectPath(ownerUid, 'planTemplateSubject', templateId);
+  var ts = basis.templateSubject;
+  var templateSubjectRef = {
+    subjectId: templateId,
+    recordType: 'planTemplateSubject',
+    path: templateSubjectPath,
+    expectedAbsent: templateIsNew,
+    expectedHeadRevisionId: templateIsNew ? null : ts.headRevisionId,
+    expectedHeadSequence: templateIsNew ? null : ts.headSequence,
+    expectedHeadManifestId: templateIsNew ? null : ts.headManifestId,
+    expectedHeadManifestHash: templateIsNew ? null : ts.headManifestHash,
+    expectedHeadDeviceId: templateIsNew ? null : ts.headDeviceId,
+    expectedHeadSessionId: templateIsNew ? null : ts.headSessionId,
+    expectedHeadIntentFingerprint: templateIsNew ? null : ts.headIntentFingerprint,
+    expectedHeadExpectedPredecessorRevisionId: templateIsNew ? null : ts.headExpectedPredecessorRevisionId,
+    expectedHeadWriteSetHash: templateIsNew ? null : ts.headWriteSetHash,
+    expectedEnvelope: templateIsNew ? null : planRequireExpectedEnvelope('basis.templateSubject', ts.expectedEnvelope)
+  };
+
+  // Existence reads only for content chunks that are not in the validated base.
+  var newChunks = chunks.filter(function (c) { return !baseChunkIds[c.chunkId]; });
+  var chunkReadRefs = newChunks.map(function (c) { return { chunkId: c.chunkId, path: planSystemPath(ownerUid, 'planGraphManifestChunk', c.chunkId) }; });
+  var projectionRef = { path: planSystemPath(ownerUid, 'planTemplateSummary', templateId) };
+  var readPlan = Object.freeze({
+    schemaAuthorityRef: Object.freeze({ path: PLAN_SCHEMA_AUTHORITY_PATH }),
+    operationRef: Object.freeze({ path: planSystemPath(ownerUid, 'canonicalOperation', ids.operationId) }),
+    gatewayRef: Object.freeze({ path: planSystemPath(ownerUid, 'planCommitGateway', ids.gatewayId) }),
+    templateSubjectRef: Object.freeze(templateSubjectRef),
+    childSubjectRefs: Object.freeze([]),
+    reusedRevisionRefs: Object.freeze([]),
+    newRevisionTargetRefs: Object.freeze([]),
+    predecessorRevisionRefs: Object.freeze([]),
+    removedAssignmentRefs: Object.freeze([]),
+    manifestRootRef: Object.freeze({ path: planSystemPath(ownerUid, 'planGraphManifest', ids.manifestId) }),
+    chunkRefs: Object.freeze(chunkReadRefs.map(Object.freeze)),
+    projectionRef: Object.freeze(projectionRef),
+    priorManifestRootRef: null,
+    priorOperationRef: null,
+    priorGatewayRef: null,
+    priorChunkRefs: Object.freeze([]),
+    duplicationSourceRefs: Object.freeze([])
+  });
+
+  var intentFingerprint = planSha256Hex(planBuildCanonicalEncoding({
+    operationType: 'commitPlanTemplateRevision',
+    actorUid: basis.actorUid,
+    templateId: templateId,
+    expectedHeadRevisionId: expectedHeadRevisionId,
+    newTemplateRevisionId: templateRevisionId,
+    graphHash: graphHash,
+    clientSchemaGeneration: basis.clientSchemaGeneration,
+    commitMode: ids.commitMode || 'standard',
+    manifestFormat: PLAN_WRITER_MANIFEST_FORMAT
+  }));
+
+  var candidateWrites = [];
+  var writeSetHash;
+  var changedRevisionCount = 0;
+  if (!noChangeToCommit) {
+    newChunks.forEach(function (c) {
+      candidateWrites.push({ kind: 'planGraphManifestChunk', path: planSystemPath(ownerUid, 'planGraphManifestChunk', c.chunkId), data: planM3BuildChunkDoc(c, ownerUid, templateId, envCtx) });
+    });
+    candidateWrites.push({
+      kind: 'planGraphManifest',
+      path: readPlan.manifestRootRef.path,
+      data: Object.assign({}, planBuildSystemEnvelope('planGraphManifest', ids.manifestId, envCtx, true), {
+        manifestId: ids.manifestId, templateId: templateId, templateRevisionId: templateRevisionId,
+        lifecycleState: 'active', recordCount: recordCount, graphHash: graphHash, operationId: ids.operationId,
+        manifestFormat: PLAN_WRITER_MANIFEST_FORMAT, chunks: chunkRefsForRoot, templateEntry: slimTemplateEntry
+      })
+    });
+    for (var e = 0; e < manifestResult.entries.length; e++) {
+      var revEntry = manifestResult.entries[e];
+      if (revEntry.reused) continue;
+      changedRevisionCount++;
+      var data = Object.assign({}, planBuildRevisionEnvelope(revEntry, envCtx), revEntry.semanticPayload, planNamedDependencyFields(revEntry.subjectRecordType, revEntry.dependencyRefs));
+      if (revEntry.subjectId === templateId) {
+        data.templateId = templateId;
+        data.templateRevisionId = templateRevisionId;
+        data.revisionSequence = newSequence;
+        data.manifestId = ids.manifestId;
+        data.manifestHash = graphHash;
+        data.manifestChunkIds = contentChunkIds;
+        data.graphRecordCount = recordCount;
+        data.intentFingerprint = intentFingerprint;
+        data.manifestFormat = PLAN_WRITER_MANIFEST_FORMAT;
+      }
+      candidateWrites.push({ kind: revEntry.recordType, path: revEntry.path, data: data });
+    }
+    var headData = Object.assign({}, planBuildSystemEnvelope('planTemplateSubject', templateId, envCtx, templateIsNew), {
+      templateId: templateId,
+      lifecycleState: 'active',
+      headRevisionId: templateRevisionId,
+      headSequence: newSequence,
+      headManifestId: ids.manifestId,
+      headManifestHash: graphHash,
+      headOperationId: ids.operationId,
+      headGatewayId: ids.gatewayId,
+      headManifestChunkIds: contentChunkIds,
+      headDeviceId: basis.deviceId,
+      headSessionId: basis.sessionId,
+      headIntentFingerprint: intentFingerprint,
+      headExpectedPredecessorRevisionId: expectedHeadRevisionId,
+      headWriteSetHash: PLAN_HASH_PLACEHOLDER
+    });
+    if (templateIsNew && Object.prototype.hasOwnProperty.call(envCtx.duplicationLineageBySubjectId, templateId)) {
+      headData.duplicatedFromSubjectId = envCtx.duplicationLineageBySubjectId[templateId];
+    }
+    var headIndex = candidateWrites.length;
+    candidateWrites.push({ kind: 'planTemplateSubject', path: templateSubjectPath, data: headData });
+    candidateWrites.push({ kind: 'canonicalOperation', path: readPlan.operationRef.path, data: {
+      recordId: ids.operationId, recordType: 'canonicalOperation', schemaVersion: PLAN_SCHEMA_VERSION, ownerDomain: 'plan',
+      operationId: ids.operationId, operationType: 'commitPlanTemplateRevision',
+      actorUid: basis.actorUid, ownerUid: ownerUid, templateId: templateId, intentFingerprint: intentFingerprint,
+      clientSchemaGeneration: basis.clientSchemaGeneration,
+      authorityKind: envCtx.authorityKind, authorityScope: envCtx.authorityScope, authorityBasisRefs: envCtx.authorityBasisRefs,
+      sourceKind: 'planEditorCommit', sourceRefs: [], effectiveBoundary: 'immediate',
+      canonicalEncodingVersion: PLAN_CANONICAL_ENCODING_VERSION, commitState: 'committed', lifecycleState: 'active',
+      gatewayId: ids.gatewayId, outcome: 'committed', committedAt: PLAN_SERVER_TIMESTAMP_SENTINEL,
+      clientCreatedAt: basis.clientCreatedAt, deviceId: basis.deviceId, sessionId: basis.sessionId
+    } });
+    var templateNode = graph.nodes.filter(function (n) { return n.subjectId === templateId; })[0];
+    var assignmentCount = graph.nodes.filter(function (n) { return n.recordType === 'planAssignmentSubject'; }).length;
+    candidateWrites.push({ kind: 'planTemplateSummary', path: projectionRef.path, data: Object.assign({}, planBuildSystemEnvelope('planTemplateSummary', templateId, envCtx, true), {
+      templateId: templateId,
+      name: templateNode.semanticPayload.name || null,
+      description: templateNode.semanticPayload.description || null,
+      structureLabel: templateNode.semanticPayload.structureLabel || null,
+      assignmentCount: assignmentCount,
+      lifecycleLabel: 'active', lifecycleState: 'active',
+      headRevisionId: templateRevisionId, sourceTemplateHeadRevisionId: templateRevisionId, sourceRevisionId: templateRevisionId,
+      sourceGatewayId: ids.gatewayId, derivationVersion: 1, freshnessCheckpoint: PLAN_SERVER_TIMESTAMP_SENTINEL,
+      rebuildMethod: 'commitSynchronousProjection',
+      clientSchemaGeneration: PLAN_TEMPLATE_SUMMARY_CLIENT_SCHEMA_GENERATION
+    }) });
+    writeSetHash = planComputeCanonicalWriteSetHash(candidateWrites);
+    candidateWrites[headIndex] = { kind: 'planTemplateSubject', path: templateSubjectPath, data: Object.assign({}, headData, { headWriteSetHash: writeSetHash }) };
+    candidateWrites.push({ kind: 'planCommitGateway', path: readPlan.gatewayRef.path, data: {
+      recordId: ids.gatewayId, recordType: 'planCommitGateway', schemaVersion: PLAN_SCHEMA_VERSION, ownerDomain: 'plan',
+      gatewayId: ids.gatewayId, ownerUid: ownerUid, templateId: templateId, templateRevisionId: templateRevisionId,
+      manifestId: ids.manifestId, manifestHash: graphHash, operationId: ids.operationId, actorUid: basis.actorUid,
+      authorityKind: envCtx.authorityKind, authorityScope: envCtx.authorityScope, authorityBasisRefs: envCtx.authorityBasisRefs,
+      clientSchemaGeneration: basis.clientSchemaGeneration, createdByOperationId: ids.operationId,
+      sourceKind: 'planEditorCommit', sourceRefs: [], canonicalEncodingVersion: PLAN_CANONICAL_ENCODING_VERSION,
+      commitState: 'committed', lifecycleState: 'active', expectedPredecessorRevisionId: expectedHeadRevisionId,
+      headSequence: newSequence, writeSetHash: writeSetHash, effectiveBoundary: 'immediate',
+      committedAt: PLAN_SERVER_TIMESTAMP_SENTINEL, clientCreatedAt: basis.clientCreatedAt
+    } });
+  } else {
+    writeSetHash = planComputeCanonicalWriteSetHash(candidateWrites);
+  }
+  Object.freeze(candidateWrites);
+  candidateWrites.forEach(Object.freeze);
+
+  var seen = {};
+  for (var dw = 0; dw < candidateWrites.length; dw++) {
+    if (seen[candidateWrites[dw].path]) return { ok: false, blockReason: 'duplicateTargetPath', details: { path: candidateWrites[dw].path } };
+    seen[candidateWrites[dw].path] = true;
+  }
+  var estimatedRequestBytes = 0;
+  for (var d = 0; d < candidateWrites.length; d++) {
+    var b = planEstimateDocBytes(candidateWrites[d].data);
+    estimatedRequestBytes += b;
+    if (b > PLAN_M3_SAFETY_CAPS.maxCanonicalDocumentBytes) {
+      return { ok: false, blockReason: 'graphRequiresPreparedCommit', details: { reason: 'canonicalDocumentExceedsCap', oversizedDoc: { path: candidateWrites[d].path, bytes: b }, cap: PLAN_M3_SAFETY_CAPS.maxCanonicalDocumentBytes } };
+    }
+  }
+  var measured = { writeCount: candidateWrites.length, estimatedRequestBytes: estimatedRequestBytes, changedRevisionCount: changedRevisionCount, newChunkCount: newChunks.length, reusedBaseChunkCount: chunks.length - newChunks.length, plannedReadCount: 6 + chunkReadRefs.length };
+  if (candidateWrites.length > PLAN_M3_SAFETY_CAPS.maxTransactionWrites) {
+    return { ok: false, blockReason: 'graphRequiresPreparedCommit', details: Object.assign({ reason: 'writeCountExceedsCap', cap: PLAN_M3_SAFETY_CAPS.maxTransactionWrites, writerFormat: 3 }, measured) };
+  }
+  if (estimatedRequestBytes > PLAN_M3_SAFETY_CAPS.maxEstimatedRequestBytes) {
+    return { ok: false, blockReason: 'graphRequiresPreparedCommit', details: Object.assign({ reason: 'requestSizeExceedsCap', cap: PLAN_M3_SAFETY_CAPS.maxEstimatedRequestBytes, writerFormat: 3 }, measured) };
+  }
+
+  var pkg = {
+    writerFormat: PLAN_WRITER_MANIFEST_FORMAT,
+    operation: {
+      operationId: ids.operationId, operationType: 'commitPlanTemplateRevision', actorUid: basis.actorUid,
+      clientSchemaGeneration: basis.clientSchemaGeneration, authorityKind: envCtx.authorityKind,
+      authorityScope: envCtx.authorityScope, authorityBasisRefs: envCtx.authorityBasisRefs,
+      clientCreatedAt: basis.clientCreatedAt, deviceId: basis.deviceId, sessionId: basis.sessionId
+    },
+    intent: {
+      templateId: templateId, newTemplateRevisionId: templateRevisionId,
+      expectedHeadRevisionId: expectedHeadRevisionId,
+      expectedHeadSequence: templateIsNew ? null : basis.templateSubject.headSequence,
+      graphHash: graphHash, intentFingerprint: intentFingerprint, commitMode: ids.commitMode || 'standard'
+    },
+    graph: {
+      manifest: { manifestFormat: PLAN_WRITER_MANIFEST_FORMAT, manifestId: ids.manifestId, templateId: templateId, recordCount: recordCount, chunkCount: chunks.length, chunkIds: contentChunkIds, graphHash: graphHash },
+      chunks: chunks,
+      entries: manifestResult.entries,
+      revisionsBySubjectId: manifestResult.revisionsBySubjectId
+    },
+    contentChunks: chunks.map(function (c) { return { chunkId: c.chunkId, chunkHash: c.chunkHash, chunkGroup: c.chunkGroup, entryCount: c.entryCount, inBase: !!baseChunkIds[c.chunkId] }; }),
+    measured: measured,
+    readPlan: readPlan,
+    candidateWrites: candidateWrites,
+    writeSetHash: writeSetHash,
+    noChangeToCommit: noChangeToCommit,
+    estimatedRequestBytes: estimatedRequestBytes,
+    ownerUid: ownerUid,
+    gatewayId: ids.gatewayId
+  };
+  planDeepFreeze(pkg);
+  return { ok: true, package: pkg };
+}
+
+// ---- Commit side (inside the save transaction) ----------------------------
+// docs: the same slots as format 1, plus docs.chunkWriterGateways[gatewayId]
+// (the writer gateway of every planned chunk that turned out to exist,
+// read in the same transaction). An existing chunk is reused -- never
+// written -- only if it passes the SAME validator the open uses (REUSE path,
+// matrix rows 28a/30/36) and its entries are exactly the ones this save
+// would write. Otherwise the save is refused with chunkConflict and nothing
+// is written.
+function planBuildTemplateCommitWritesM3(pkg, docs) {
+  var chunkTargets = docs.chunkTargets || {};
+  var writerGateways = docs.chunkWriterGateways || {};
+  var docsForGeneric = {};
+  Object.keys(docs).forEach(function (k) { docsForGeneric[k] = docs[k]; });
+  var chunkTargetsForGeneric = {};
+  for (var i0 = 0; i0 < pkg.readPlan.chunkRefs.length; i0++) {
+    var r0 = pkg.readPlan.chunkRefs[i0];
+    if (!planHasSlot(chunkTargets, r0.chunkId)) throw new PlanCommitBlockedError('missingPlannedRead', { slot: 'chunkTargets', chunkId: r0.chunkId });
+    chunkTargetsForGeneric[r0.chunkId] = null;   // existence is judged below, never as a collision
+  }
+  docsForGeneric.chunkTargets = chunkTargetsForGeneric;
+  // Schema authority, actor, idempotency (alreadyCommitted), the exact head
+  // tuple and sequence, and root/gateway collisions: the accepted validator.
+  var pkgView = pkg.noChangeToCommit ? Object.assign({}, pkg, { noChangeToCommit: false }) : pkg;
+  var validation = planValidateTemplateCommitReads(pkgView, docsForGeneric);
+  if (validation.result === 'alreadyCommitted') {
+    return planDeepFreeze({ result: 'alreadyCommitted', writes: [], outcome: planDeepClone(validation.outcome) });
+  }
+  if (validation.result !== 'proceed') throw new PlanCommitBlockedError(validation.blockReason, validation.details);
+  if (pkg.noChangeToCommit) {
+    var ts = docs.templateSubject;
+    return planDeepFreeze({ result: 'noChange', writes: [], outcome: {
+      templateId: pkg.intent.templateId, templateRevisionId: ts.headRevisionId, manifestId: ts.headManifestId,
+      operationId: ts.headOperationId, gatewayId: ts.headGatewayId, writeSetHash: ts.headWriteSetHash
+    } });
+  }
+  var byId = {};
+  pkg.graph.chunks.forEach(function (c) { byId[c.chunkId] = c; });
+  var reused = [];
+  for (var i = 0; i < pkg.readPlan.chunkRefs.length; i++) {
+    var ref = pkg.readPlan.chunkRefs[i];
+    var existing = chunkTargets[ref.chunkId];
+    if (!existing) continue;
+    var planned = byId[ref.chunkId];
+    var cref = { chunkId: planned.chunkId, chunkHash: planned.chunkHash, chunkGroup: planned.chunkGroup, entryCount: planned.entryCount };
+    var verdict = planReaderGateContentChunkForDiscovery(existing, cref, i, pkg.ownerUid, pkg.intent.templateId, PLAN_WRITER_MANIFEST_FORMAT, writerGateways);
+    if (verdict) {
+      throw new PlanCommitBlockedError('chunkConflict', { chunkId: ref.chunkId, readerReason: verdict.reason, readerOutcome: verdict.outcome });
+    }
+    if (!planDeepEqual(existing.entries, planned.entries)) {
+      throw new PlanCommitBlockedError('chunkConflict', { chunkId: ref.chunkId, readerReason: 'entriesDiffer' });
+    }
+    reused.push(ref.chunkId);
+  }
+  var reusedSet = {};
+  reused.forEach(function (id) { reusedSet[id] = true; });
+  var writes = pkg.candidateWrites.filter(function (w) { return !(w.kind === 'planGraphManifestChunk' && reusedSet[w.data.recordId]); });
+  return planDeepFreeze({
+    result: 'committed',
+    writes: planDeepClone(writes),
+    reusedChunkIds: reused.slice(),
+    operationId: pkg.operation.operationId,
+    templateId: pkg.intent.templateId,
+    templateRevisionId: pkg.intent.newTemplateRevisionId,
+    gatewayId: pkg.gatewayId
+  });
+}
+
+// ---- C10: the save's own package must pass the reader (SELF path) --------
+// Builds exactly the documents a full open would read after this commit
+// (validated base + this package) and runs R1's own edit-session function
+// on them, so a reported save always reopens. committedAt values are given
+// a stand-in timestamp of the same kind the server writes.
+function planM3AssembleAfterDocs(pkg, base, committedAtValue, extra) {
+  function stamp(data) {
+    var out = {};
+    Object.keys(data).forEach(function (k) { out[k] = data[k]; });
+    if (out.committedAt === PLAN_SERVER_TIMESTAMP_SENTINEL) out.committedAt = committedAtValue;
+    if (out.freshnessCheckpoint === PLAN_SERVER_TIMESTAMP_SENTINEL) out.freshnessCheckpoint = committedAtValue;
+    return out;
+  }
+  var byKind = {};
+  var chunkWrites = {};
+  var revisionWritesByPath = {};
+  pkg.candidateWrites.forEach(function (w) {
+    if (w.kind === 'planGraphManifestChunk') chunkWrites[w.data.recordId] = stamp(w.data);
+    else if (/Revision$/.test(w.kind)) revisionWritesByPath[w.path] = stamp(w.data);
+    else byKind[w.kind] = stamp(w.data);
+  });
+  var baseChunks = {};
+  ((base && base.manifestChunks) || []).forEach(function (c) { baseChunks[c.chunkId] = c.doc; });
+  var reusedAtCommit = {};
+  ((extra && extra.reusedChunks) || []).forEach(function (c) { reusedAtCommit[c.chunkId] = true; baseChunks[c.chunkId] = c.doc; });
+  var baseRevs = (base && base.priorRevisionsBySubjectId) || {};
+  var templateId = pkg.intent.templateId;
+  var childRevisions = {};
+  var templateRevision = null;
+  pkg.graph.entries.forEach(function (e) {
+    var doc = e.reused ? baseRevs[e.subjectId] : revisionWritesByPath[e.path];
+    if (e.subjectId === templateId) templateRevision = doc || null;
+    else childRevisions[e.subjectId] = doc || null;
+  });
+  var writerGateways = {};
+  var baseGws = (base && base.writerGateways) || {};
+  Object.keys(baseGws).forEach(function (k) { writerGateways[k] = baseGws[k]; });
+  var extraGws = (extra && extra.reusedChunkWriterGateways) || {};
+  Object.keys(extraGws).forEach(function (k) { if (!writerGateways[k]) writerGateways[k] = extraGws[k]; });
+  writerGateways[pkg.gatewayId] = byKind.planCommitGateway;
+  return {
+    ownerUid: pkg.ownerUid,
+    templateId: templateId,
+    requestedRevisionId: null,
+    docs: {
+      schemaAuthority: (base && base.schemaAuthority) || { enabledCapabilities: { readCanonicalTemplate: true, commitPlanTemplateRevision: true }, minimumAuthoritativeReaderGeneration: 1, minimumAuthoritativeWriterGeneration: 1 },
+      templateSubject: byKind.planTemplateSubject,
+      templateRevision: templateRevision,
+      manifestRoot: byKind.planGraphManifest,
+      manifestChunks: pkg.graph.chunks.map(function (c) { return { chunkId: c.chunkId, doc: (reusedAtCommit[c.chunkId] ? baseChunks[c.chunkId] : (chunkWrites[c.chunkId] || baseChunks[c.chunkId])) || null }; }),
+      operation: byKind.canonicalOperation,
+      gateway: byKind.planCommitGateway,
+      childRevisions: childRevisions,
+      childSubjects: {},
+      writerGateways: writerGateways
+    }
+  };
+}
+
+// A stand-in commit time no real commit can have (year 1, 1 ns), replaced by
+// the server's value once the save is acknowledged (C6).
+var PLAN_M3_SELF_CHECK_TIMESTAMP = Object.freeze({ seconds: -62135596800, nanoseconds: 1 });
+function planM3IsSelfCheckTimestamp(v) {
+  return !!v && typeof v === 'object' && v.seconds === PLAN_M3_SELF_CHECK_TIMESTAMP.seconds && v.nanoseconds === PLAN_M3_SELF_CHECK_TIMESTAMP.nanoseconds && Object.keys(v).length === 2;
+}
+function planM3ReplaceSelfCheckTimestamps(value, ts) {
+  if (planM3IsSelfCheckTimestamp(value)) return ts;
+  if (Array.isArray(value)) return value.map(function (x) { return planM3ReplaceSelfCheckTimestamps(x, ts); });
+  if (value && typeof value === 'object') {
+    if (planReaderLooksLikeTimestampValue(value)) return value;
+    var out = {};
+    Object.keys(value).forEach(function (k) { out[k] = planM3ReplaceSelfCheckTimestamps(value[k], ts); });
+    return out;
+  }
+  return value;
+}
+function planM3SelfValidatePackage(pkg, base) {
+  if (!pkg || pkg.writerFormat !== PLAN_WRITER_MANIFEST_FORMAT || pkg.noChangeToCommit) return { ok: true };
+  var input;
+  try {
+    input = planM3AssembleAfterDocs(pkg, base, PLAN_M3_SELF_CHECK_TIMESTAMP);
+  } catch (e) {
+    return { ok: false, blockReason: 'selfValidationFailed', details: { reason: 'assemblyFailed', message: e && e.message ? e.message : String(e) } };
+  }
+  var r;
+  try {
+    r = planBuildCanonicalTemplateEditSession(input);
+  } catch (e2) {
+    return { ok: false, blockReason: 'selfValidationFailed', details: { reason: 'validatorThrew', message: e2 && e2.message ? e2.message : String(e2) } };
+  }
+  if (!r || r.outcome !== 'verifiedCurrent') {
+    return { ok: false, blockReason: 'selfValidationFailed', details: { readerOutcome: r && r.outcome, readerReason: r && r.reason, readerDetails: r && r.details } };
+  }
+  return { ok: true, session: r };
+}
+
+// ---- C6: acknowledged save -> new base, with ONE gateway read -------------
+// ackGateway: this save's own gateway as read once after the acknowledgement.
+// Returns the same shape a full reopen returns, or null (the caller then does
+// the full reopen, exactly as before R2).
+var planM3LastAckFallback = null;   // why the last acknowledged save fell back to a full reopen (diagnostics only)
+function planM3BuildAcknowledgedEditSession(pkg, base, ackGateway, reusedChunkIds, commitOutcome, selfCheckedSession) {
+  function no(reason, extra) { planM3LastAckFallback = Object.assign({ reason: reason }, extra || {}); return null; }
+  if (!pkg || pkg.writerFormat !== PLAN_WRITER_MANIFEST_FORMAT || pkg.noChangeToCommit) return no('notAFormat3Commit');
+  var extra = { reusedChunks: (commitOutcome && commitOutcome.reusedChunks) || [], reusedChunkWriterGateways: (commitOutcome && commitOutcome.reusedChunkWriterGateways) || {} };
+  if (Array.isArray(reusedChunkIds) && reusedChunkIds.length !== extra.reusedChunks.length) return no('reusedChunkNotReturned');
+  if (!ackGateway || typeof ackGateway !== 'object' || !planReaderLooksLikeTimestampValue(ackGateway.committedAt)) return no('gatewayNotRead');
+  var planned = null;
+  pkg.candidateWrites.forEach(function (w) { if (w.kind === 'planCommitGateway') planned = w.data; });
+  if (!planned) return no('noGatewayInPackage');
+  var keysA = Object.keys(planned).sort(), keysB = Object.keys(ackGateway).sort();
+  if (keysA.join('|') !== keysB.join('|')) return no('gatewayFieldsDiffer');
+  for (var i = 0; i < keysA.length; i++) {
+    if (keysA[i] === 'committedAt') continue;
+    if (!planDeepEqual(planned[keysA[i]], ackGateway[keysA[i]])) return no('gatewayDiffers', { field: keysA[i] });
+  }
+  // Normal case: the package already passed the reader before it was sent
+  // (C10) on exactly these documents; only the commit time differs.
+  if (selfCheckedSession && extra.reusedChunks.length === 0) {
+    try {
+      var cb = planM3ReplaceSelfCheckTimestamps(selfCheckedSession.canonicalBase, ackGateway.committedAt);
+      if (!cb.gateway || cb.gateway.gatewayId !== pkg.gatewayId) return no('selfCheckedSessionMismatch');
+      cb.gateway = ackGateway;
+      if (cb.writerGateways && cb.writerGateways[pkg.gatewayId]) cb.writerGateways[pkg.gatewayId] = ackGateway;
+      planM3LastAckFallback = null;
+      return { outcome: 'verifiedCurrent', draft: selfCheckedSession.draft, canonicalBase: planDeepFreeze(cb), readerState: selfCheckedSession.readerState };
+    } catch (e0) { return no('selfCheckedSessionFailed'); }
+  }
+  var input;
+  try { input = planM3AssembleAfterDocs(pkg, base, ackGateway.committedAt, extra); } catch (e) { return no('assemblyFailed'); }
+  input.docs.gateway = ackGateway;
+  input.docs.writerGateways[pkg.gatewayId] = ackGateway;
+  var r;
+  try { r = planBuildCanonicalTemplateEditSession(input); } catch (e2) { return no('validatorThrew', { message: String(e2 && e2.message) }); }
+  if (!r || r.outcome !== 'verifiedCurrent') return no('validatorRefused', { outcome: r && r.outcome, readerReason: r && r.reason, details: r && r.details });
+  planM3LastAckFallback = null;
+  return r;
+}
+
+// ---- Staged reorganisation (spec 10.2 recovery, adapted to contiguous keys)
+// When one save of the user's draft would exceed a cap, the change is split
+// into ordinary saves, each a complete, valid program that fits:
+//   1. content: each week's new content, in the base's order (new weeks at
+//      the end, removed weeks kept for now) -- one or more weeks per save;
+//   2. order: move one week at a time toward its place, at most `maxShift`
+//      positions per save (each step re-versions only the weeks it moves);
+//   3. removal: drop the removed weeks, which by then are at the end.
+// The final stage IS the user's draft. Interrupting is safe: the program is
+// always a valid committed version and the draft stays in the editor.
+// weeks are editor microcycles ({planMicrocycleId, ...}); returns the next
+// microcycles array to save, or null when the target itself is next.
+function planM3NextStageMicrocycles(baseWeeks, targetWeeks, opts) {
+  opts = opts || {};
+  var maxShift = opts.maxShift || 4;
+  var maxContentWeeks = opts.maxContentWeeks || 1000;
+  function idOf(w) { return w && w.planMicrocycleId; }
+  function same(a, b) { return planBuildCanonicalEncoding(a) === planBuildCanonicalEncoding(b); }
+  var targetById = {};
+  targetWeeks.forEach(function (w) { targetById[idOf(w)] = w; });
+  var baseIds = baseWeeks.map(idOf);
+  var baseById = {};
+  baseWeeks.forEach(function (w) { baseById[idOf(w)] = w; });
+
+  // 1. content (positions unchanged)
+  var current = baseWeeks.slice();
+  var changed = 0;
+  for (var i = 0; i < current.length && changed < maxContentWeeks; i++) {
+    var t = targetById[idOf(current[i])];
+    if (t && !same(t, current[i])) { current[i] = t; changed++; }
+  }
+  targetWeeks.forEach(function (w) {
+    if (!baseById[idOf(w)] && changed < maxContentWeeks) { current.push(w); changed++; }
+  });
+  if (changed > 0) return current;
+
+  // 2. order: desired = target order, then removed weeks (base order) at the end
+  var desired = targetWeeks.map(idOf).concat(baseIds.filter(function (id) { return !targetById[id]; }));
+  var cur = baseWeeks.slice();
+  for (var p = 0; p < desired.length; p++) {
+    if (idOf(cur[p]) === desired[p]) continue;
+    var from = -1;
+    for (var q = p + 1; q < cur.length; q++) if (idOf(cur[q]) === desired[p]) { from = q; break; }
+    if (from < 0) return null;
+    var to = Math.max(p, from - maxShift);
+    var moved = cur.splice(from, 1)[0];
+    cur.splice(to, 0, moved);
+    return cur;
+  }
+  // 3. removal
+  if (cur.length !== targetWeeks.length) return cur.slice(0, targetWeeks.length);
+  return null;
+}
+
 function planBlocked(reason, details) {
   return planDeepFreeze({ result: 'blocked', blockReason: reason, details: details || {} });
 }
@@ -6467,6 +7226,8 @@ function planBuildTemplateCommitWrites(pkg, docs) {
   if (!docs || typeof docs !== 'object') {
     throw new Error('planBuildTemplateCommitWrites: docs (the exact read documents to validate, the same shape planValidateTemplateCommitReads itself takes) is required');
   }
+
+  if (pkg.writerFormat === PLAN_WRITER_MANIFEST_FORMAT) return planBuildTemplateCommitWritesM3(pkg, docs);   // R2
 
   var validation = planValidateTemplateCommitReads(pkg, docs);
 
@@ -9116,6 +9877,23 @@ function planBuildCanonicalTemplateEditSession(input) {
   var rawChildRevisions = (rawDocs.childRevisions && typeof rawDocs.childRevisions === 'object') ? rawDocs.childRevisions : {};
   Object.keys(rawChildRevisions).forEach(function (sid) { priorRevisionsBySubjectId[sid] = rawChildRevisions[sid]; });
   var priorChildHeadsBySubjectId = (rawDocs.childSubjects && typeof rawDocs.childSubjects === 'object') ? rawDocs.childSubjects : {};
+  if ((graph.manifest.manifestFormat || 1) === 3) {
+    // R2: format 3 never reads item records, so duplication sources are
+    // identified from the validated versions instead (spec 9.1: under M3 the
+    // head check covers them). Same shape the duplication helpers expect.
+    priorChildHeadsBySubjectId = {};
+    Object.keys(rawChildRevisions).forEach(function (sid) {
+      var rv = rawChildRevisions[sid];
+      if (!rv) return;
+      var v = {};
+      Object.keys(rv).forEach(function (k) { v[k] = rv[k]; });
+      v.recordType = PLAN_READER_REVISION_TO_SUBJECT_RECORD_TYPE[rv.recordType];
+      v.recordId = sid;
+      v.headRevisionId = rv.revisionId;
+      v.updatedByOperationId = rv.createdByOperationId;
+      priorChildHeadsBySubjectId[sid] = v;
+    });
+  }
   var priorAssignmentSubjectIds = Object.keys(graph.assignments).slice().sort();
   var rawManifestChunks = Array.isArray(rawDocs.manifestChunks) ? rawDocs.manifestChunks.map(function (c) { return { chunkId: c.chunkId, doc: c.doc }; }) : [];
 
@@ -9171,7 +9949,13 @@ function planBuildCanonicalTemplateEditSession(input) {
     // R1: the opened program's manifest format. For format 3 the item records are not
     // part of the program, so the (format-1) R1 writer re-writes them unchecked.
     priorManifestFormat: graph.manifest.manifestFormat || 1,
-    startingSemanticHash: startingSemanticHash
+    startingSemanticHash: startingSemanticHash,
+    baseMicrocycles: draft.microcycles,   // R2: the validated program, for staged saves
+    // R2: kept (in memory only) so a save can reuse unchanged chunks, check
+    // its own package with the reader (C10) and derive the next base from
+    // the acknowledged package (C6) without another full read.
+    schemaAuthority: rawDocs.schemaAuthority || null,
+    writerGateways: (rawDocs.writerGateways && typeof rawDocs.writerGateways === 'object') ? rawDocs.writerGateways : {}
   };
 
   return Object.freeze({
@@ -9771,7 +10555,10 @@ function planBuildCommitBasis(ownerUid, actorUid, priorCanonicalBase, deviceId, 
     priorChildHeadsBySubjectId: priorChildHeadsBySubjectId,
     priorAssignmentSubjectIds: prior ? prior.priorAssignmentSubjectIds : [],
     // R1: 3 when the opened program is format 3 (item records not authoritative).
-    priorManifestFormat: prior && prior.priorManifestFormat === 3 ? 3 : 1
+    priorManifestFormat: prior && prior.priorManifestFormat === 3 ? 3 : 1,
+    // R2: the base's format-3 chunks may be referenced without a write or read.
+    priorContentChunkIds: (prior && prior.priorManifestFormat === 3 && Array.isArray(prior.manifestChunks)) ? prior.manifestChunks.map(function (c) { return c.chunkId; }) : [],
+    priorContentChunks: (prior && prior.priorManifestFormat === 3 && Array.isArray(prior.manifestChunks)) ? prior.manifestChunks : []
   };
 }
 
@@ -9832,11 +10619,21 @@ function planBuildCanonicalSaveAttempt(editorState, ctx) {
     allocateRevisionId: allocator
   };
 
-  var pkgResult = planBuildTemplateCommitPackage(draft, basis, ids);
+  // R2: every save is a format-3 (M3) save, except a program with no
+  // exercises at all, which has no week to group and keeps today's format.
+  var pkgResult = planBuildTemplateCommitPackageM3(draft, basis, ids);
+  if (!pkgResult.ok && pkgResult.blockReason === 'm3EmptyProgram') {
+    pkgResult = planBuildTemplateCommitPackage(draft, basis, ids);
+  }
   if (!pkgResult.ok) {
     return { ok: false, status: 'blocked', blockReason: pkgResult.blockReason, details: pkgResult.details || {}, draft: draft };
   }
-  return { ok: true, package: pkgResult.package, draft: draft };
+  // C10: the package must pass the reader's own validator before it is sent.
+  var selfCheck = planM3SelfValidatePackage(pkgResult.package, editorState && editorState._priorCanonicalBase);
+  if (!selfCheck.ok) {
+    return { ok: false, status: 'blocked', blockReason: selfCheck.blockReason, details: selfCheck.details || {}, draft: draft };
+  }
+  return { ok: true, package: pkgResult.package, draft: draft, selfCheckedSession: selfCheck.session || null };
 }
 
 // ---- planCommitCanonicalPackageAndClassify(ctx, pkg, draft) ----
@@ -10584,7 +11381,7 @@ function planCanonicalEditorGuardMutable(callerName) {
 function planCanonicalEditorIsSafeToLeave() {
   var st = planCanonicalEditorState;
   if (!st) return true;
-  return !(st.busy || st._pendingSaveAttempt || st.recoveryChecking);
+  return !(st.busy || st._pendingSaveAttempt || st.recoveryChecking || st._stagedRunning);   // R2: also while saving in steps
 }
 
 // ---- planCanonicalEditorBeforeUnloadHandler(e) / ...SyncBeforeUnloadGuard(unsafe) ----
@@ -12529,6 +13326,24 @@ function planCanonicalEditorOutcomeIsConclusivelyNoWrite(status) {
 // refuses to let a plain next Save silently pass through -- exactly the
 // condition that used to let an ordinary second Save mint a brand-new
 // Program instead of updating the one just saved.
+function planCanonicalEditorAcknowledgedReopen(st, result, settledAttempt) {
+  try {
+    var outcome = result && result.outcome;
+    if (!outcome || result.status !== 'success' || outcome.result !== 'committed' || outcome.writerFormat !== PLAN_WRITER_MANIFEST_FORMAT) return null;
+    var pkg = settledAttempt && settledAttempt.package;
+    var base = st.editorState && st.editorState._priorCanonicalBase;
+    if (!pkg || pkg.writerFormat !== PLAN_WRITER_MANIFEST_FORMAT || pkg.gatewayId !== outcome.gatewayId) return null;
+    if (pkg.intent && pkg.intent.expectedHeadRevisionId !== null && (!base || base.headRevisionId !== pkg.intent.expectedHeadRevisionId)) return null;
+    var session = planM3BuildAcknowledgedEditSession(pkg, base, outcome.ackGateway, outcome.reusedChunkIds, outcome, settledAttempt.selfCheckedSession || null);
+    if (!session) return null;
+    var editorState = planAdaptCanonicalDraftToEditorState(session.draft);
+    editorState._priorCanonicalBase = session.canonicalBase;
+    return { status: 'success', editorState: editorState, readerState: session.readerState };
+  } catch (e) {
+    return null;
+  }
+}
+
 async function planCanonicalEditorApplySaveResult(st, result, perf) {
   // Save-progress/safe-to-leave correction (Phase A requirement 3): st.outcome
   // must never claim a save fully succeeded before the automatic verified
@@ -12566,6 +13381,7 @@ async function planCanonicalEditorApplySaveResult(st, result, perf) {
     return result;
   }
   // Every other status is terminal for this attempt -- nothing left to retry.
+  var settledAttempt = st._pendingSaveAttempt;   // R2 (C6): the package just acknowledged
   st._pendingSaveAttempt = null;
 
   // Recovery-marker-lifecycle correction, requirement 1 (as narrowed by this
@@ -12614,7 +13430,13 @@ async function planCanonicalEditorApplySaveResult(st, result, perf) {
     // once by planCanonicalEditorHandleBackToPrograms.
     st.libraryNeedsRefreshOnReturn = true;
     var reopenStartedAt = (perf ? planCanonicalPerfNow() : null);
-    var reopenResult = await planReopenCanonicalTemplate(st.ctx.ownerUid, result.draft.planTemplateId, st.ctx);
+    // R2 (C6): an acknowledged format-3 save becomes the new base from the
+    // validated base plus exactly the package, checked with the reader's own
+    // edit-session validator, using ONE gateway read (done by the commit).
+    // Anything unexpected falls back to the full reopen below, as before R2.
+    var reopenResult = planCanonicalEditorAcknowledgedReopen(st, result, settledAttempt);
+    if (reopenResult) result.acknowledgedBase = true;
+    else reopenResult = await planReopenCanonicalTemplate(st.ctx.ownerUid, result.draft.planTemplateId, st.ctx);
     if (perf) perf.reopenMs = planCanonicalPerfNow() - reopenStartedAt;
     if (reopenResult.status === 'success' && reopenResult.editorState) {
       st.editorState = reopenResult.editorState;
@@ -12663,8 +13485,144 @@ async function planCanonicalEditorApplySaveResult(st, result, perf) {
   // without a usable draft id, etc.) never enters the reopen branch above, so
   // there is no verifying-reopen window to withhold this from -- publish it
   // immediately, exactly like before this round's correction.
+  if (result.status === 'conflict' && !result.message) {
+    var conflictMessage = planCanonicalEditorConflictMessage(result.error && result.error.blockReason);
+    if (conflictMessage) result.message = conflictMessage;
+  }
   st.outcome = result;
   return result;
+}
+
+// ---- R2: saving a large change in steps (spec 10.2 recovery) ---------------
+// Every step is an ordinary save of a complete, valid program; the person's
+// full draft stays on screen the whole time and is saved by the last step.
+var PLAN_M3_MAX_STAGED_STEPS = 80;
+
+function planM3StageWeeksOf(es) {
+  return planCanonicalAdaptStructure({ microcycles: (es && es.microcycles) || [] }, true).microcycles;
+}
+
+// Exercises must not move between microcycles inside one staged change (a
+// moved exercise would sit in two weeks during the content step).
+function planM3StagedDraftsAreSafe(baseWeeks, targetWeeks) {
+  function weekOf(weeks) {
+    var m = {};
+    weeks.forEach(function (w) { (w.sessions || []).forEach(function (s) { (s.exercises || []).forEach(function (e) { if (e.planAssignmentId) m[e.planAssignmentId] = w.planMicrocycleId; }); }); });
+    return m;
+  }
+  var a = weekOf(baseWeeks), b = weekOf(targetWeeks);
+  for (var k in b) if (Object.prototype.hasOwnProperty.call(a, k) && a[k] !== b[k]) return false;
+  return targetWeeks.every(function (w) { return typeof w.planMicrocycleId === 'string' && w.planMicrocycleId; });
+}
+
+function planM3StagedSaveIsPossible(es) {
+  var base = es && es._priorCanonicalBase;
+  if (!base || base.priorManifestFormat === undefined || !Array.isArray(base.baseMicrocycles)) return false;
+  return true;
+}
+
+async function planCanonicalEditorHandleSaveInSteps() {
+  planCanonicalEditorRequireBooted('planCanonicalEditorHandleSaveInSteps');
+  var st = planCanonicalEditorState;
+  if (st.busy || st._stagedRunning) return { status: 'ignored', reason: 'busy' };
+  if (st._pendingSaveAttempt || st.recoveryChecking || st.needsReopenBeforeNextSave) return { status: 'ignored', reason: 'saveStateNotClean' };
+  if (!planM3StagedSaveIsPossible(st.editorState)) return { status: 'ignored', reason: 'stagedUnavailable' };
+  var fieldProblem = planCanonicalEditorValidateBeforeSave(st.editorState);
+  if (fieldProblem) {
+    st.outcome = { status: 'blocked', validation: true, message: fieldProblem };
+    st.validationMessage = fieldProblem;
+    planCanonicalEditorRender();
+    return st.outcome;
+  }
+  var allocator = (typeof st.ctx.allocateId === 'function') ? st.ctx.allocateId : planDefaultIdAllocator;
+  // Give every new item its permanent identity ONCE, so all steps agree on it.
+  var targetDraft = planEnsureDraftIdentities(planAdaptEditorStateToCanonicalDraft(st.editorState), allocator);
+  var target = planAdaptCanonicalDraftToEditorState(targetDraft);
+  target._priorCanonicalBase = st.editorState._priorCanonicalBase;
+  var targetWeeks = planM3StageWeeksOf(target);
+  if (!planM3StagedDraftsAreSafe(target._priorCanonicalBase.baseMicrocycles, targetWeeks)) {
+    st.outcome = { status: 'blocked', message: 'Not saved: this change moves an exercise from one microcycle to another, which cannot be saved in steps. Nothing was saved, and your changes are still here.' };
+    planCanonicalEditorRender();
+    return st.outcome;
+  }
+  st.editorState = target;
+  planUiDraftMarkClean(st);
+  st._draftBaseline = null;   // the full draft is not saved yet
+  st._stagedRunning = true;
+  st._stagedInternal = true;
+  var steps = 0, last = null;
+  var opts = { maxShift: 32, maxContentWeeks: 16 };   // halved automatically if a step is still too large
+  try {
+    while (steps < PLAN_M3_MAX_STAGED_STEPS) {
+      var base = st.editorState._priorCanonicalBase;
+      var nextWeeks = planM3NextStageMicrocycles(planM3StageWeeksOf({ microcycles: base.baseMicrocycles }), targetWeeks, opts);
+      var stage = target;
+      if (nextWeeks) {
+        stage = planAdaptCanonicalDraftToEditorState({ planTemplateId: target.planTemplateId, name: target.name, description: target.description, structureLabel: target.structureLabel, notes: target.notes, microcycles: nextWeeks });
+        stage._priorCanonicalBase = base;
+      }
+      st.stagedProgress = { step: steps + 1, final: !nextWeeks };
+      st.editorState = stage;
+      last = await planCanonicalEditorHandleSave();
+      var ok = last && (last.status === 'success' || last.status === 'alreadyCommitted') && !last.savedButReopenFailed;
+      if (!ok) {
+        if (last && last.status === 'blocked' && last.details && last.details.writerFormat === 3 && (opts.maxShift > 1 || opts.maxContentWeeks > 1)) {
+          // This step is still too large: make the steps smaller and retry.
+          opts = { maxShift: Math.max(1, Math.floor(opts.maxShift / 2)), maxContentWeeks: Math.max(1, Math.floor(opts.maxContentWeeks / 2)) };
+          st.editorState = target;
+          target._priorCanonicalBase = base;
+          continue;
+        }
+        break;
+      }
+      steps++;
+      if (!nextWeeks) {
+        st.stagedProgress = null;
+        st.outcome = Object.assign({}, last, { message: 'Saved in ' + steps + (steps === 1 ? ' step.' : ' steps.') });
+        return st.outcome;
+      }
+      // Keep the person's full draft on screen, on top of the new base.
+      var savedFingerprint = planUiDraftFingerprint(st.editorState);
+      target._priorCanonicalBase = st.editorState._priorCanonicalBase;
+      st.editorState = target;
+      st._draftBaselineFor = target;
+      st._draftBaseline = savedFingerprint;
+    }
+    // Stopped: the program is the last saved step (complete and valid); the
+    // person's full draft is back on screen, unsaved.
+    var stoppedOutcome = last || { status: 'blocked' };
+    if (st.editorState !== target && last && !last.savedButReopenFailed && st.editorState._priorCanonicalBase) {
+      target._priorCanonicalBase = st.editorState._priorCanonicalBase;
+    }
+    if (!(last && last.savedButReopenFailed)) {
+      var fp = st.editorState === target ? st._draftBaseline : planUiDraftFingerprint(st.editorState);
+      st.editorState = target;
+      st._draftBaselineFor = target;
+      st._draftBaseline = fp;
+    }
+    st.stagedProgress = null;
+    st.outcome = Object.assign({}, stoppedOutcome, {
+      message: (stoppedOutcome.message ? stoppedOutcome.message + ' ' : '') +
+        'Stopped after ' + steps + (steps === 1 ? ' saved step' : ' saved steps') + '. The program is saved as of the last step and is complete; the rest of your changes are still here. Press Save in steps again to continue.'
+    });
+    return st.outcome;
+  } finally {
+    st._stagedRunning = false;
+    st._stagedInternal = false;
+    st.stagedProgress = null;
+    planCanonicalEditorRender();
+  }
+}
+
+// R2: plain-language refusals for the save conflicts a person can meet.
+function planCanonicalEditorConflictMessage(blockReason) {
+  if (blockReason === 'staleTemplateHead' || blockReason === 'staleTemplateSequence') {
+    return 'Not saved: this program was changed on another device after you opened it. Nothing was saved, and your changes are still here. Open the latest version to see the other change.';
+  }
+  if (blockReason === 'chunkConflict') {
+    return 'Not saved: some stored data for this program does not match what this save expected, so nothing was written. Your changes are still here. Reopen the program and try again.';
+  }
+  return null;
 }
 
 // ---- planCanonicalEditorHandleSave() ----
@@ -12698,6 +13656,7 @@ async function planCanonicalEditorHandleSave() {
   planCanonicalEditorRequireBooted('planCanonicalEditorHandleSave');
   var st = planCanonicalEditorState;
   if (st.busy) return { status: 'ignored', reason: 'busy' };
+  if (st._stagedRunning && !st._stagedInternal) return { status: 'ignored', reason: 'busy' };   // R2
   if (st._pendingSaveAttempt) {
     // Uncertain-save recovery correction requirement 1: once Cancel has
     // marked the pending attempt cancelledUnresolved, an ordinary Save
@@ -12777,6 +13736,9 @@ async function planCanonicalEditorHandleSave() {
     }
     if (!built.ok) {
       var blockedResult = { status: built.status, blockReason: built.blockReason, details: built.details || {}, draft: built.draft };
+      if (built.blockReason === 'graphRequiresPreparedCommit' && built.details && built.details.writerFormat === 3 && !st._stagedInternal) {
+        blockedResult.stagedAvailable = planM3StagedSaveIsPossible(st.editorState);   // R2
+      }
       // R1 rev 1 (brought forward from a9bc724, release 2026-11-28d): a save
       // refused by one of the size safety caps used to render as a bare
       // "Blocked". Say what happened, that nothing was saved and that the
@@ -12789,7 +13751,7 @@ async function planCanonicalEditorHandleSave() {
     }
     // requirement 2: stored BEFORE the commit is ever attempted, so a
     // retryable failure has the exact same package waiting to resubmit.
-    st._pendingSaveAttempt = { package: built.package, draft: built.draft };
+    st._pendingSaveAttempt = { package: built.package, draft: built.draft, selfCheckedSession: built.selfCheckedSession || null };
     // Uncertain-save recovery correction requirement 3: the recovery marker
     // is also written HERE, before the first commit is ever attempted --
     // built.draft.planTemplateId is already the newly-allocated (or
@@ -12843,6 +13805,21 @@ async function planCanonicalEditorHandleSave() {
 // a9bc724 into R1 rev 1.)
 function planCanonicalEditorBlockedSaveMessage(blocked) {
   var d = blocked && blocked.details;
+  if (blocked && blocked.blockReason === 'selfValidationFailed') {
+    return 'Not saved: this save did not pass the app\'s own check, so nothing was sent. Your changes are still here. Please report this.';
+  }
+  if (blocked && blocked.blockReason === 'm3WeekGroupingInvalid') {
+    return 'Not saved: an exercise is linked to more than one microcycle, which this version cannot store. Nothing was saved, and your changes are still here.';
+  }
+  if (blocked && blocked.blockReason === 'graphRequiresPreparedCommit' && d && d.writerFormat === 3) {
+    // R2: saves only write what changed, so the limit is about the size of
+    // this one change, not the size of the program.
+    var what = d.reason === 'writeCountExceedsCap'
+      ? 'it needs ' + d.writeCount + ' database writes, and the limit for one save is ' + d.cap
+      : 'the data to send is over the size limit for one save';
+    return 'Not saved: this change is too large to save in one step (' + what + '). Nothing was saved, and your changes are still here.' +
+      (blocked.stagedAvailable ? ' You can save it in smaller steps instead: each step is a normal save, and the program stays complete and usable after every step.' : ' Try saving a smaller change first, for example one microcycle at a time.');
+  }
   if (!blocked || blocked.blockReason !== 'graphRequiresPreparedCommit' || !d) return null;
   var tail = ' Nothing was saved, and your changes are still here. Every save rewrites the whole program, so removing microcycles, sessions, exercises or sets is currently the only way to bring it under the limit.';
   if (d.reason === 'writeCountExceedsCap') {
@@ -13920,7 +14897,11 @@ function planCanonicalEditorRender() {
     : '';
   var savePhaseLabels = { preparingSave: 'Preparing save...', saving: 'Saving...', verifyingReopen: 'Saved -- verifying...' };
   var savePhaseHtml = (st.savePhase && savePhaseLabels[st.savePhase])
-    ? '<div class="pl-status" data-testid="save-phase">' + escapeHtml(savePhaseLabels[st.savePhase]) + '</div>'
+    ? '<div class="pl-status" data-testid="save-phase">' + escapeHtml((st.stagedProgress ? (st.stagedProgress.final ? 'Last step' : 'Step ' + st.stagedProgress.step) + ' -- ' : '') + savePhaseLabels[st.savePhase]) + '</div>'
+    : '';
+  // R2: offer to save a too-large change in steps (each an ordinary save).
+  var stagedOfferHtml = (st.outcome && st.outcome.stagedAvailable && !st.busy && !st._pendingSaveAttempt && !st._stagedRunning)
+    ? '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="save-in-steps-btn" onclick="planCanonicalEditorHandleSaveInSteps()">Save in steps</button></div>'
     : '';
   var staleNoticeHtml = nav.staleNotice
     ? '<div class="pl-status" data-testid="nav-stale-notice">' + escapeHtml(nav.staleNotice) + '</div>'
@@ -14376,7 +15357,7 @@ function planCanonicalEditorRender() {
     '</div>' +
     '<div class="pl-main plan-editor">' +
     (context ? '<p class="pl-context" data-testid="plan-context">' + escapeHtml(context) + '</p>' : '') +
-    savePhaseHtml + outcomeHtml + validationHtml + reloadWarningHtml + staleNoticeHtml + saveBlockHtml +
+    savePhaseHtml + outcomeHtml + stagedOfferHtml + validationHtml + reloadWarningHtml + staleNoticeHtml + saveBlockHtml +
     bodyHtml +
     '</div></div>';
 
@@ -15691,6 +16672,15 @@ if (typeof module !== 'undefined' && module.exports) {
     // Write plan
     planBuildTemplateCommitWrites: planBuildTemplateCommitWrites,
     PlanCommitBlockedError: PlanCommitBlockedError,
+    // R2 (M3 writer)
+    PLAN_WRITER_MANIFEST_FORMAT: PLAN_WRITER_MANIFEST_FORMAT,
+    PLAN_M3_SAFETY_CAPS: PLAN_M3_SAFETY_CAPS,
+    planBuildTemplateCommitPackageM3: planBuildTemplateCommitPackageM3,
+    planBuildTemplateCommitWritesM3: planBuildTemplateCommitWritesM3,
+    planM3AssignWeekOwners: planM3AssignWeekOwners,
+    planM3SelfValidatePackage: planM3SelfValidatePackage,
+    planM3BuildAcknowledgedEditSession: planM3BuildAcknowledgedEditSession,
+    planM3NextStageMicrocycles: planM3NextStageMicrocycles,
     // Verified readers and projection reconciliation (Slice 4)
     planValidateCanonicalTemplateRead: planValidateCanonicalTemplateRead,
     planBuildCanonicalTemplateProfile: planBuildCanonicalTemplateProfile,
