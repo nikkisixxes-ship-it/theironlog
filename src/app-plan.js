@@ -2051,7 +2051,7 @@ function planNormalizeCanonicalGraph(draft) {
         }, [ex.planAssignmentId]);
 
         var sets = Array.isArray(ex.sets) ? ex.sets : [];
-        var setKeys = keyOf(sets);
+        var setKeys = keyOf(sets, ex);
         var setIds = [];
         for (var seti = 0; seti < sets.length; seti++) {
           var s = sets[seti];
