@@ -1887,6 +1887,73 @@ function planRecLibraryFromApp() {
   };
 }
 
+// ---- Order keys (R1.1 compatibility correction) ---------------------------
+// A stored program's order keys are carried through the editor
+// (planOrderKey on each microcycle, session, exercise entry and set) and
+// written back unchanged wherever the relative order is unchanged, so a
+// program saved with stable (gapped) keys reopens, edits, re-saves and
+// Starts without being renumbered.
+//
+// A parent whose stored keys are exactly 0, 1, 2, ... (every program written
+// so far) keeps today's behaviour: its children are numbered by position.
+// So this version never introduces gaps into such a program; gaps appear
+// only in programs that already have them (written by a later writer).
+// PLAN_ORDER_KEYS_ALLOW_NEW_GAPS must stay false until every device that
+// may open a program (the rollback floor) is on this version or newer.
+var PLAN_ORDER_KEYS_ALLOW_NEW_GAPS = false;
+function planOrderKeyIsFinite(v) { return typeof v === 'number' && isFinite(v); }
+// stored: one carried key (or undefined) per child, in the draft's order.
+// Returns one key per child, strictly increasing.
+function planAssignOrderKeys(stored, allowNewGaps) {
+  var n = stored.length, i;
+  var positions = [];
+  for (i = 0; i < n; i++) positions.push(i);
+  var carried = stored.filter(planOrderKeyIsFinite);
+  if (carried.length === 0) return positions;
+  var distinct = {};
+  carried.forEach(function (k) { distinct[k] = true; });
+  var ks = Object.keys(distinct).map(Number).sort(function (a, b) { return a - b; });
+  var contiguous = ks.every(function (k, j) { return k === j; });
+  var unchanged = n === carried.length && stored.every(function (k, j) { return k === j; });
+  if (unchanged) return positions;
+  if (contiguous && !allowNewGaps) return positions;          // today's numbering
+  // Keep the longest strictly increasing run of carried keys (earlier wins).
+  var tails = [], tailIdx = [], prev = new Array(n);
+  for (i = 0; i < n; i++) {
+    var k = stored[i];
+    if (!planOrderKeyIsFinite(k)) continue;
+    var lo = 0, hi = tails.length;
+    while (lo < hi) { var mid = (lo + hi) >> 1; if (tails[mid] < k) lo = mid + 1; else hi = mid; }
+    prev[i] = lo > 0 ? tailIdx[lo - 1] : -1;
+    if (lo === tails.length) { tails.push(k); tailIdx.push(i); }
+    else if (k < tails[lo]) { tails[lo] = k; tailIdx[lo] = i; }
+  }
+  var keep = {};
+  for (var c = tailIdx.length ? tailIdx[tailIdx.length - 1] : -1; c >= 0; c = prev[c]) keep[c] = true;
+  var out = new Array(n);
+  for (i = 0; i < n; i++) if (keep[i]) out[i] = stored[i];
+  // Place every other child evenly between its kept neighbours.
+  i = 0;
+  while (i < n) {
+    if (keep[i]) { i++; continue; }
+    var start = i; while (i < n && !keep[i]) i++;
+    var m = i - start;
+    var before = start > 0 ? out[start - 1] : null, after = i < n ? out[i] : null;
+    for (var j = 0; j < m; j++) {
+      var v;
+      if (before !== null && after !== null) v = before + (after - before) * (j + 1) / (m + 1);
+      else if (before !== null) v = before + (j + 1);
+      else if (after !== null) v = after - (m - j);
+      else v = j;
+      out[start + j] = v;
+    }
+  }
+  for (i = 0; i < n; i++) {
+    if (!planOrderKeyIsFinite(out[i]) || (i > 0 && !(out[i] > out[i - 1]))) return positions;   // no room left: renumber this parent
+  }
+  return out;
+}
+
 function planNormalizeCanonicalGraph(draft) {
   if (!draft || typeof draft !== 'object') {
     throw new Error('planNormalizeCanonicalGraph: draft must be an object');
@@ -1909,16 +1976,20 @@ function planNormalizeCanonicalGraph(draft) {
   }
 
   var microcycles = Array.isArray(draft.microcycles) ? draft.microcycles : [];
+  var keyOf = function (list) { return planAssignOrderKeys(list.map(function (x) { return x ? x.planOrderKey : undefined; }), PLAN_ORDER_KEYS_ALLOW_NEW_GAPS); };
+  var microcycleKeys = keyOf(microcycles);
   for (var mi = 0; mi < microcycles.length; mi++) {
     var mc = microcycles[mi];
     if (!mc.planMicrocycleId) throw new Error('planNormalizeCanonicalGraph: microcycle missing planMicrocycleId at index ' + mi);
 
     var sessions = Array.isArray(mc.sessions) ? mc.sessions : [];
+    var sessionKeys = keyOf(sessions);
     for (var si = 0; si < sessions.length; si++) {
       var sess = sessions[si];
       if (!sess.planSessionId) throw new Error('planNormalizeCanonicalGraph: session missing planSessionId at microcycle ' + mi + ' index ' + si);
 
       var exercises = Array.isArray(sess.exercises) ? sess.exercises : [];
+      var exerciseKeys = keyOf(exercises);
       for (var ei = 0; ei < exercises.length; ei++) {
         var ex = exercises[ei];
         if (!ex.planAssignmentId || !ex.planOpportunityId || !ex.planPrescriptionId || !ex.planRelationshipId) {
@@ -1959,15 +2030,15 @@ function planNormalizeCanonicalGraph(draft) {
           microcycle: planStripUndefined({
             microcycleId: mc.planMicrocycleId,
             name: planNormalizeAbsent(mc.name),
-            orderKey: mi
+            orderKey: microcycleKeys[mi]
           }),
           session: planStripUndefined({
             sessionId: sess.planSessionId,
             name: planNormalizeAbsent(sess.name),
             notes: planNormalizeAbsent(sess.notes),
-            orderKey: si
+            orderKey: sessionKeys[si]
           }),
-          orderKey: ei,
+          orderKey: exerciseKeys[ei],
           // V1 constant: the Template's Microcycle sequence itself is the
           // only recurrence concept the current editor models; there is no
           // independent recurrence/enactment-boundary configuration per
@@ -1982,6 +2053,7 @@ function planNormalizeCanonicalGraph(draft) {
         }, [ex.planAssignmentId]);
 
         var sets = Array.isArray(ex.sets) ? ex.sets : [];
+        var setKeys = keyOf(sets);
         var setIds = [];
         for (var seti = 0; seti < sets.length; seti++) {
           var s = sets[seti];
@@ -1994,7 +2066,7 @@ function planNormalizeCanonicalGraph(draft) {
           // otherwise Prescription<->Set would form a 2-node dependency
           // cycle, which §4/§9 explicitly forbid.
           addNode(s.planSetId, 'planSetSubject',
-            planNormalizeSetPayload(s, ex.planPrescriptionId, seti, fieldPathBase + '.sets[' + seti + ']'),
+            planNormalizeSetPayload(s, ex.planPrescriptionId, setKeys[seti], fieldPathBase + '.sets[' + seti + ']'),
             []);
         }
         setIds.sort();
@@ -8876,6 +8948,15 @@ function planBuildCanonicalTemplateEditSession(input) {
   }
   var profileView = profileResult.profileView;
 
+  // R1.1: the stored order keys, so the draft re-saves them unchanged.
+  var storedMcKey = {}, storedSessKey = {}, storedOppKey = {};
+  Object.keys(graph.scheduleOpportunities).forEach(function (oid) {
+    var op = graph.scheduleOpportunities[oid].semanticPayload;
+    storedMcKey[op.microcycle.microcycleId] = op.microcycle.orderKey;
+    storedSessKey[op.session.sessionId] = op.session.orderKey;
+    storedOppKey[oid] = op.orderKey;
+  });
+
   var draft = {
     planTemplateId: graph.templateId,
     name: profileView.name || '',
@@ -8885,10 +8966,12 @@ function planBuildCanonicalTemplateEditSession(input) {
     microcycles: profileView.microcycles.map(function (mc) {
       return {
         planMicrocycleId: mc.microcycleId,
+        planOrderKey: storedMcKey[mc.microcycleId],
         name: mc.name || '',
         sessions: mc.sessions.map(function (sess) {
           return {
             planSessionId: sess.sessionId,
+            planOrderKey: storedSessKey[sess.sessionId],
             name: sess.name || '',
             notes: sess.notes || '',
             exercises: sess.assignments.map(function (a) {
@@ -8899,6 +8982,7 @@ function planBuildCanonicalTemplateEditSession(input) {
                 notes: a.instructions || '',
                 planAssignmentId: a.assignmentSubjectId,
                 planOpportunityId: a.opportunitySubjectId,
+                planOrderKey: storedOppKey[a.opportunitySubjectId],
                 planPrescriptionId: a.prescriptionSubjectId,
                 planRelationshipId: graph.assignments[a.assignmentSubjectId] ? relationshipIdForAssignment(graph, a.assignmentSubjectId) : null,
                 sets: a.sets.map(function (setPayload) {
@@ -8908,7 +8992,8 @@ function planBuildCanonicalTemplateEditSession(input) {
                     effortType: setPayload.effortType || '', rir: numOrEmpty(setPayload.rir), minRir: numOrEmpty(setPayload.minRir), maxRir: numOrEmpty(setPayload.maxRir),
                     timeType: setPayload.timeType || '', seconds: numOrEmpty(setPayload.seconds), minSeconds: numOrEmpty(setPayload.minSeconds), maxSeconds: numOrEmpty(setPayload.maxSeconds),
                     notes: setPayload.notes || '',
-                    planSetId: setPayload.setId
+                    planSetId: setPayload.setId,
+                    planOrderKey: setPayload.orderKey
                   };
                 }),
                 progression: {
@@ -9468,6 +9553,7 @@ function planCanonicalAdaptSetField(st) {
     notes: planCanonicalAdapterOptionalString(st.notes)
   };
   if (typeof st.planSetId === 'string' && st.planSetId) out.planSetId = st.planSetId;
+  if (planOrderKeyIsFinite(st.planOrderKey)) out.planOrderKey = st.planOrderKey;   // R1.1: stored order key
   return out;
 }
 
@@ -9495,12 +9581,14 @@ function planCanonicalAdaptStructure(source, carryIds) {
     planCanonicalAdapterRequire(Array.isArray(mc.sessions), 'microcycle.sessions must be an array');
     var mcOut = { name: planCanonicalAdapterOptionalString(mc.name), sessions: [] };
     if (carryIds && typeof mc.planMicrocycleId === 'string' && mc.planMicrocycleId) mcOut.planMicrocycleId = mc.planMicrocycleId;
+    if (carryIds && planOrderKeyIsFinite(mc.planOrderKey)) mcOut.planOrderKey = mc.planOrderKey;   // R1.1
 
     mc.sessions.forEach(function (s) {
       planCanonicalAdapterRequire(s && typeof s === 'object', 'each session must be an object');
       planCanonicalAdapterRequire(Array.isArray(s.exercises), 'session.exercises must be an array');
       var sOut = { name: planCanonicalAdapterOptionalString(s.name), notes: planCanonicalAdapterOptionalString(s.notes), exercises: [] };
       if (carryIds && typeof s.planSessionId === 'string' && s.planSessionId) sOut.planSessionId = s.planSessionId;
+      if (carryIds && planOrderKeyIsFinite(s.planOrderKey)) sOut.planOrderKey = s.planOrderKey;   // R1.1
 
       s.exercises.forEach(function (ex) {
         planCanonicalAdapterRequire(ex && typeof ex === 'object', 'each exercise entry must be an object');
@@ -9517,6 +9605,7 @@ function planCanonicalAdaptStructure(source, carryIds) {
           if (typeof ex.planOpportunityId === 'string' && ex.planOpportunityId) exOut.planOpportunityId = ex.planOpportunityId;
           if (typeof ex.planPrescriptionId === 'string' && ex.planPrescriptionId) exOut.planPrescriptionId = ex.planPrescriptionId;
           if (typeof ex.planRelationshipId === 'string' && ex.planRelationshipId) exOut.planRelationshipId = ex.planRelationshipId;
+          if (planOrderKeyIsFinite(ex.planOrderKey)) exOut.planOrderKey = ex.planOrderKey;   // R1.1
         }
         sOut.exercises.push(exOut);
       });
