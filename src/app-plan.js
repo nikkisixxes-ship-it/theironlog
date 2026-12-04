@@ -6066,6 +6066,28 @@ function planExtractSemanticSubset(doc, expectedSemanticPayload) {
   return out;
 }
 
+// R2 rev 2: is a stored operation/gateway exactly the record this package
+// would write? Same key set; every field deep-equal, except committedAt, which
+// the package leaves to the server and which must be a server time.
+function planCommittedRecordMatchesCandidate(pkg, kind, existing) {
+  if (!existing || typeof existing !== 'object' || !pkg || !Array.isArray(pkg.candidateWrites)) return false;
+  var found = pkg.candidateWrites.filter(function (w) { return w && w.kind === kind; });
+  if (found.length !== 1 || !found[0].data || typeof found[0].data !== 'object') return false;
+  var cand = found[0].data;
+  var ka = Object.keys(existing).sort(), kb = Object.keys(cand).sort();
+  if (ka.length !== kb.length) return false;
+  for (var i = 0; i < ka.length; i++) {
+    if (ka[i] !== kb[i]) return false;
+    var k = ka[i];
+    if (k === 'committedAt') {
+      if (cand[k] !== PLAN_SERVER_TIMESTAMP_SENTINEL || !planReaderLooksLikeTimestampValue(existing[k])) return false;
+      continue;
+    }
+    if (!planDeepEqual(existing[k], cand[k])) return false;
+  }
+  return true;
+}
+
 function planValidateTemplateCommitReads(pkg, docs) {
   if (!pkg || typeof pkg !== 'object' || !pkg.readPlan) {
     throw new Error('planValidateTemplateCommitReads: package with a readPlan is required');
@@ -6334,7 +6356,15 @@ function planValidateTemplateCommitReads(pkg, docs) {
         gw.clientCreatedAt === pkg.operation.clientCreatedAt &&
         !!gw.committedAt &&
         gw.writeSetHash === pkg.writeSetHash;
-      if (operationFullyAgrees && gatewayFullyAgrees) {
+      // R2 rev 2: the committed operation and gateway must also be EXACTLY
+      // the records this save would write -- the same key set, every field
+      // equal, with committedAt a server time -- so no binding (head
+      // sequence, source references, provenance ...) can differ unnoticed.
+      // The same check serves an ordinary retry and the check after a rules
+      // refusal.
+      if (operationFullyAgrees && gatewayFullyAgrees &&
+          planCommittedRecordMatchesCandidate(pkg, 'canonicalOperation', existingOp) &&
+          planCommittedRecordMatchesCandidate(pkg, 'planCommitGateway', gw)) {
         var alreadyCommittedOutcome = {
           operationId: pkg.operation.operationId,
           templateId: pkg.intent.templateId,

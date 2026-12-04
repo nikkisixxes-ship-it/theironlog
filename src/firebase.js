@@ -1314,11 +1314,14 @@ const fsPlanPersistence = (function () {
   // this more than once on concurrent modification; it has no external side
   // effects until every read has resolved, Slice 1 has judged the exact
   // resulting docs, and every check below has passed.
-  async function runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn) {
+  // R2 rev 2: the planned reads of a save, shared by the transaction and by
+  // the evidence check after a rules refusal, so both judge the same records
+  // in the same way. getFn(ref) returns a snapshot.
+  async function readPlannedDocs(getFn, plan) {
     var docsAccumulator = {};
     for (var i = 0; i < plan.reads.length; i++) {
       var step = plan.reads[i];
-      var snapshot = await transaction.get(step.ref);
+      var snapshot = await getFn(step.ref);
       var mappedValue = mapSnapshotToValue(snapshot, step);
       setDocsSlot(docsAccumulator, step.docsPath, mappedValue, step.category);
     }
@@ -1338,13 +1341,17 @@ const fsPlanPersistence = (function () {
         var gwRef = null;
         try { gwRef = getCanonicalDocumentRef('planCommitGateway', gwIds[g], plan.ownerUid); } catch (refErr) { gwRef = null; }
         if (!gwRef) { chunkWriterGateways[gwIds[g]] = null; continue; }   // not a readable id: the validator reports writerGatewayMissing
-        var gwSnap = await transaction.get(gwRef);
+        var gwSnap = await getFn(gwRef);
         var gwVal = mapSnapshotToValue(gwSnap, { category: 'chunkWriterGateway', ref: gwRef });
         chunkWriterGateways[gwIds[g]] = gwVal ? Object.freeze(gwVal) : null;
       }
       docsAccumulator.chunkWriterGateways = Object.freeze(chunkWriterGateways);
     }
-    var docs = freezeDocsContainer(docsAccumulator);
+    return freezeDocsContainer(docsAccumulator);
+  }
+
+  async function runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn) {
+    var docs = await readPlannedDocs(function (ref) { return transaction.get(ref); }, plan);
 
     var writePlanResult;
     try {
@@ -1472,50 +1479,82 @@ const fsPlanPersistence = (function () {
     // R2: after a rules refusal of an M3 save. Reads only this account's own
     // records: this save's gateway (did it commit?) and the program head
     // (did it move since this save's base?). Never retries anything.
+    // R2 rev 2: after a rules refusal (permission-denied), decide what happened
+    // from owner-bound evidence, using EXACTLY the judgment a normal retry
+    // would make: the same planned reads (readPlannedDocs) and the same shared
+    // validator (planBuildTemplateCommitWrites -> planValidateTemplateCommitReads),
+    // which compares this save's operation and gateway field by field with
+    // what this save would have written. Outcomes:
+    //   * the validator proves this save already committed -> alreadyCommitted
+    //     (even if a later save has since moved the program head);
+    //   * none of this save's records exist, and the validator would block on
+    //     the head -> the plain "changed on another device" conflict;
+    //   * none exist, and the validator would write now -> a genuine refusal
+    //     (head unchanged), never reported as a conflict;
+    //   * none exist, and the validator blocks for another reason -> that block,
+    //     as a normal retry would report it;
+    //   * this save's records exist but are not proven complete and matching,
+    //     or the evidence is malformed or unreadable -> uncertain. The exact
+    //     attempt and the draft are kept; nothing is marked saved.
+    // The account is checked before and after the reads; a change means no
+    // evidence is used for the other account.
     async function resolvePermissionDenied(plan, authErr) {
       if (getCurrentUidFn() !== plan.ownerUid) {
         authErr.accountChanged = true;   // no evidence is read for another account
         return authErr;
       }
       if (typeof getDocumentFn !== 'function') return authErr;
-      var gwDoc, opDoc, headDoc;
+      var uncertain = function (why, cause) {
+        var e = new CanonicalPlanCommitUnavailableError(why, cause);
+        e.afterPermissionDenied = true;
+        return e;
+      };
+      var docs;
       try {
-        var reads = await Promise.all([
-          getDocumentFn(getCanonicalDocumentRef('planCommitGateway', plan.pkg.gatewayId, plan.ownerUid)),
-          getDocumentFn(getCanonicalDocumentRef('canonicalOperation', plan.pkg.operation.operationId, plan.ownerUid)),
-          getDocumentFn(getCanonicalDocumentRef('planTemplateSubject', plan.pkg.intent.templateId, plan.ownerUid))
-        ]);
-        gwDoc = reads[0] && reads[0].exists ? reads[0].data() : null;
-        opDoc = reads[1] && reads[1].exists ? reads[1].data() : null;
-        headDoc = reads[2] && reads[2].exists ? reads[2].data() : null;
+        docs = await readPlannedDocs(function (ref) {
+          return Promise.resolve(getDocumentFn(ref)).then(function (snap) {
+            // A snapshot read outside a transaction is matched to the ref it
+            // was read for (mapSnapshotToValue still checks its shape).
+            if (snap && typeof snap === 'object' && snap.ref === undefined) return { ref: ref, exists: snap.exists, data: snap.data };
+            return snap;
+          });
+        }, plan);
       } catch (readErr) {
-        var unknown = new CanonicalPlanCommitUnavailableError('the save was refused, and whether another save got there first could not be checked (offline?)', readErr);
-        unknown.afterPermissionDenied = true;
-        return unknown;
+        if (readErr instanceof CanonicalPlanCommitIntegrityError) return uncertain('the save was refused, and the records read to check it were malformed; the outcome is uncertain', readErr);
+        return uncertain('the save was refused, and whether another save got there first could not be checked (offline?)', readErr);
       }
       if (getCurrentUidFn() !== plan.ownerUid) { authErr.accountChanged = true; return authErr; }
-      if (gwDoc || opDoc) {
-        var ours = gwDoc && opDoc && gwDoc.operationId === plan.pkg.operation.operationId && gwDoc.writeSetHash === plan.pkg.writeSetHash &&
-          gwDoc.templateId === plan.pkg.intent.templateId && opDoc.intentFingerprint === plan.pkg.intent.intentFingerprint && opDoc.outcome === 'committed';
-        if (ours) {
-          return { result: 'alreadyCommitted', confirmedAfterPermissionDenied: true, outcome: { operationId: plan.pkg.operation.operationId, templateId: plan.pkg.intent.templateId, templateRevisionId: plan.pkg.intent.newTemplateRevisionId, gatewayId: plan.pkg.gatewayId, manifestId: plan.pkg.graph.manifest.manifestId, manifestHash: plan.pkg.graph.manifest.graphHash, writeSetHash: plan.pkg.writeSetHash } };
-        }
-        var odd = new CanonicalPlanCommitUnavailableError('the save was refused, but records with this save\'s identity exist and do not match it; the outcome is uncertain');
-        odd.afterPermissionDenied = true;
+      var judged;
+      try {
+        judged = planBuildTemplateCommitWritesFn(plan.pkg, docs);
+      } catch (buildErr) {
+        judged = isPlanCommitBlockedErrorFn(buildErr) ? { result: 'blocked', blockReason: buildErr.blockReason, details: buildErr.details } : null;
+        if (!judged) return uncertain('the save was refused, and its evidence could not be judged; the outcome is uncertain', buildErr);
+      }
+      if (judged && judged.result === 'alreadyCommitted' && Array.isArray(judged.writes) && judged.writes.length === 0) {
+        return { result: 'alreadyCommitted', confirmedAfterPermissionDenied: true, outcome: judged.outcome };
+      }
+      var ownRecordsExist = !!(docs.operation || docs.gatewayTarget);
+      if (ownRecordsExist) {
+        var odd = uncertain('the save was refused, but records with this save\'s identity exist and are not proven to match it; the outcome is uncertain');
+        odd.evidenceBlockReason = judged && judged.blockReason ? judged.blockReason : (judged && judged.result) || null;
         return odd;
       }
-      var ref = plan.pkg.readPlan.templateSubjectRef;
-      var headMoved = ref.expectedAbsent ? !!headDoc
-        : (!headDoc || headDoc.headRevisionId !== ref.expectedHeadRevisionId || headDoc.headSequence !== ref.expectedHeadSequence);
-      if (headMoved) {
-        return new CanonicalPlanCommitBlockedError('staleTemplateHead', {
-          evidence: 'afterPermissionDenied', templateId: plan.pkg.intent.templateId,
-          expectedHeadRevisionId: ref.expectedHeadRevisionId, actualHeadRevisionId: headDoc ? headDoc.headRevisionId : null,
-          expectedHeadSequence: ref.expectedHeadSequence, actualHeadSequence: headDoc ? headDoc.headSequence : null
-        });
+      if (judged && judged.result === 'blocked') {
+        var ref = plan.pkg.readPlan.templateSubjectRef, head = docs.templateSubject;
+        var details = Object.assign({}, judged.details || {}, { evidence: 'afterPermissionDenied' });
+        if (judged.blockReason === 'staleTemplateHead' || judged.blockReason === 'templateTargetCollision') {
+          details.templateId = plan.pkg.intent.templateId;
+          details.expectedHeadRevisionId = ref.expectedHeadRevisionId; details.actualHeadRevisionId = head ? head.headRevisionId : null;
+          details.expectedHeadSequence = ref.expectedHeadSequence; details.actualHeadSequence = head ? head.headSequence : null;
+        }
+        return new CanonicalPlanCommitBlockedError(judged.blockReason, details);
       }
-      authErr.refusedWithHeadUnchanged = true;   // a genuine refusal: not a race, nothing written
-      return authErr;
+      if (judged && judged.result === 'committed') {
+        authErr.refusedWithHeadUnchanged = true;   // a genuine refusal: not a race, nothing written
+        return authErr;
+      }
+      return uncertain('the save was refused, and its evidence gave no clear answer; the outcome is uncertain');
     }
 
     async function commit(packageValue) {
