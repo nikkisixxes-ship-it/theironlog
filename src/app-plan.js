@@ -5924,10 +5924,23 @@ function planM3NextStageMicrocycles(baseWeeks, targetWeeks, opts) {
     var t = targetById[idOf(current[i])];
     if (t && !same(t, current[i])) { current[i] = t; changed++; }
   }
-  targetWeeks.forEach(function (w) {
-    if (!baseById[idOf(w)] && changed < maxContentWeeks) { current.push(w); changed++; }
+  targetWeeks.forEach(function (w, ti) {
+    if (baseById[idOf(w)] || changed >= maxContentWeeks) return;
+    if (!PLAN_ORDER_KEYS_ALLOW_NEW_GAPS) { current.push(w); changed++; return; }
+    // R2 rev 2 (stable keys): a new week goes straight to its place -- after
+    // the nearest earlier target week already present -- since inserting
+    // costs the same anywhere; no later "order" step is needed for it.
+    var at = 0;
+    for (var tj = ti - 1; tj >= 0; tj--) {
+      var pid = idOf(targetWeeks[tj]), pos = -1;
+      for (var ci = 0; ci < current.length; ci++) if (idOf(current[ci]) === pid) { pos = ci; break; }
+      if (pos >= 0) { at = pos + 1; break; }
+    }
+    current.splice(at, 0, w); changed++;
   });
+  opts._phase = 'content';
   if (changed > 0) return current;
+  opts._phase = 'order';
 
   // 2. order: desired = target order, then removed weeks (base order) at the end
   var desired = targetWeeks.map(idOf).concat(baseIds.filter(function (id) { return !targetById[id]; }));
@@ -12087,6 +12100,10 @@ function planCanonicalEditorHandleDuplicateMicrocycle(mi) {
 
   var groupId = allocator();
   var clonedMc = planDeepClonePlain(sourceMc);
+  // R2 rev 2: the copy is a NEW week; it must not carry its source's order
+  // key (it gets a key between its neighbours when saved). Its days,
+  // exercises and sets keep their relative keys inside the copy.
+  delete clonedMc.planOrderKey;
 
   var oldMcId = clonedMc.planMicrocycleId;
   var newMcId = allocator();
@@ -13968,9 +13985,14 @@ async function planCanonicalEditorHandleSaveInSteps() {
       if (last && last.stagedFinished) return last;
       var stepOk = last && (last.status === 'success' || last.status === 'alreadyCommitted') && !last.savedButReopenFailed;
       if (stepOk) continue;
-      if (last && last.status === 'blocked' && last.details && last.details.writerFormat === 3 && (opts.maxShift > 1 || opts.maxContentWeeks > 1)) {
-        opts = { maxShift: Math.max(1, Math.floor(opts.maxShift / 2)), maxContentWeeks: Math.max(1, Math.floor(opts.maxContentWeeks / 2)) };
-        continue;   // the step was refused before sending anything: make the steps smaller
+      var smaller = opts._phase === 'order' ? opts.maxShift > 1 : opts.maxContentWeeks > 1;
+      if (last && last.status === 'blocked' && last.details && last.details.writerFormat === 3 && smaller) {
+        // the step was refused before sending anything: make THIS kind of step smaller (R2 rev 2:
+        // halving one kind no longer shrinks the other, so a few large new weeks do not turn
+        // every later reordering step into a tiny one)
+        if (opts._phase === 'order') opts = { maxShift: Math.max(1, Math.floor(opts.maxShift / 2)), maxContentWeeks: opts.maxContentWeeks };
+        else opts = { maxShift: opts.maxShift, maxContentWeeks: Math.max(1, Math.floor(opts.maxContentWeeks / 2)) };
+        continue;
       }
       if (last && last.status === 'blocked') {
         last.message = (last.message ? last.message + ' ' : '') + 'Saving in steps stopped (' + planM3StagedCountText(staged) + '); your full changes are still here, not saved yet.';
