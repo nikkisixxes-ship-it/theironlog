@@ -1898,9 +1898,17 @@ function planRecLibraryFromApp() {
 // so far) keeps today's behaviour: its children are numbered by position.
 // So this version never introduces gaps into such a program; gaps appear
 // only in programs that already have them (written by a later writer).
-// PLAN_ORDER_KEYS_ALLOW_NEW_GAPS must stay false until every device that
-// may open a program (the rollback floor) is on this version or newer.
-var PLAN_ORDER_KEYS_ALLOW_NEW_GAPS = false;
+// PLAN_ORDER_KEYS_ALLOW_NEW_GAPS had to stay false until every device that
+// may open a program (the rollback floor) was on R1.1 or newer.
+//
+// R2 rev 2 (the approved stable-order writer; R1.1, 2026-11-30a, is deployed
+// and is the rollback floor once this writes): new and moved children get a
+// key between their neighbours (midpoint; at the start min - 1, at the end
+// max + 1); every other child keeps its key, so ordinary edits never renumber
+// later items. Only when two neighbours would be closer than
+// PLAN_ORDER_KEY_MIN_GAP is that one parent's set of children renumbered.
+var PLAN_ORDER_KEYS_ALLOW_NEW_GAPS = true;
+var PLAN_ORDER_KEY_MIN_GAP = 1e-6;
 function planOrderKeyIsFinite(v) { return typeof v === 'number' && isFinite(v); }
 // stored: one carried key (or undefined) per child, in the draft's order.
 // parentIndexed: whether the parent's stored children were numbered exactly
@@ -1946,8 +1954,11 @@ function planAssignOrderKeys(stored, allowNewGaps, parentIndexed) {
       out[start + j] = v;
     }
   }
+  // Gaps exhausted (spec 10.2: neighbours closer than PLAN_ORDER_KEY_MIN_GAP,
+  // or not strictly increasing): renumber THIS parent's children only, by
+  // position (0, 1, 2, ...). Deterministic, and bounded to one parent.
   for (i = 0; i < n; i++) {
-    if (!planOrderKeyIsFinite(out[i]) || (i > 0 && !(out[i] > out[i - 1]))) return positions;   // no room left: renumber this parent
+    if (!planOrderKeyIsFinite(out[i]) || (i > 0 && !(out[i] - out[i - 1] >= PLAN_ORDER_KEY_MIN_GAP))) return positions;
   }
   return out;
 }
@@ -5189,13 +5200,14 @@ function planBuildTemplateCommitPackage(draft, basis, ids) {
 //     chunks; at most PLAN_MANIFEST_MAX_ENTRIES_PER_CHUNK entries per chunk.
 // The template entry lives in the root (templateEntry), never in a chunk.
 //
-// ORDER KEYS (C4): this writer keeps today's contiguous keys (orderKey = the
-// array position), because deployed R1's edit-session round trip rebuilds
-// the program with exactly those keys and refuses anything else
-// (roundTripPayloadHashMismatch). Gapped "stable" keys would make R2
-// programs uneditable and unstartable in R1 -- the agreed rollback floor.
-// Structural edits that would exceed the caps are split into ordinary,
-// valid, bounded saves instead (planM3PlanStagedReorganisation below).
+// ORDER KEYS (C4, R2 rev 2): stable keys (planAssignOrderKeys). Inserting,
+// duplicating, moving or deleting a week rewrites only the records of the
+// weeks actually changed; later weeks keep their keys. This needs every
+// device on R1.1 (2026-11-30a) or newer: R1 (2026-11-29b) refuses gapped
+// keys, so R1.1 is the rollback floor once a program is saved by this writer.
+// "Save in steps" (planM3PlanStagedReorganisation below) remains only for a
+// single change too large for one save (for example many weeks pasted at
+// once); every step is an ordinary, complete, valid save.
 
 var PLAN_WRITER_MANIFEST_FORMAT = 3;
 // Provisional (spec 10.1). Firestore's documented hard limit is the 10 MiB
@@ -5877,7 +5889,11 @@ function planM3BuildAcknowledgedEditSession(pkg, base, ackGateway, reusedChunkId
   return r;
 }
 
-// ---- Staged reorganisation (spec 10.2 recovery, adapted to contiguous keys)
+// ---- Staged saving ("Save in steps"; spec 10.2 recovery)
+// R2 rev 2: with stable keys, ordinary structural edits (insert, duplicate,
+// move or delete a week) fit one save at the 16-week target, so this path is
+// used only when one change is still too large for one save -- for example
+// several new weeks at once. It never substitutes for the stable keys.
 // When one save of the user's draft would exceed a cap, the change is split
 // into ordinary saves, each a complete, valid program that fits:
 //   1. content: each week's new content, in the base's order (new weeks at
