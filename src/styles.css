@@ -2407,6 +2407,7 @@ input[type=number]::-webkit-outer-spin-button, input[type=number]::-webkit-inner
 .pl-profile-name { margin: 4px 0 7px; font-family: var(--font-display); font-size: 32px; font-weight: 800; line-height: 1.05; text-transform: uppercase; color: var(--text); overflow-wrap: anywhere; }
 .pl-profile-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
 .pl-profile-actions .pl-profile-start { grid-column: 1 / -1; }
+.pl-profile-actions .pl-btn { padding-left: 6px; padding-right: 6px; }
 .pl-review-sessions { padding-left: 10px; background: var(--surface2); border-top: 1px solid var(--border); }
 .pl-review-sessions .pl-row + .pl-row { border-top: 1px solid var(--border); }
 .pl-read-ex { padding: 10px 12px; }
