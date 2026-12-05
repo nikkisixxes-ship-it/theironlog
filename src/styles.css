@@ -2506,3 +2506,12 @@ input[type=number]::-webkit-outer-spin-button, input[type=number]::-webkit-inner
 .app-update-banner .app-update-btn:disabled { opacity: .45; }
 .app-update-banner .app-update-later { flex: none; min-height: 40px; padding: 0 10px; border: 1px solid var(--border, #444); background: transparent; color: var(--text2, #bbb); border-radius: 3px; }
 body > .app-update-banner { position: fixed; left: 8px; right: 8px; bottom: calc(env(safe-area-inset-bottom, 0px) + 8px); z-index: 10000; margin: 0; }
+
+/* Pre-start optional starting load (Session preview) */
+.rsp-start-load { margin: 6px 0 10px; }
+.rsp-start-load-label { display: block; font-size: 13px; color: var(--text2); }
+.rsp-start-load-label span { display: block; margin-bottom: 4px; }
+.rsp-start-load input { width: 100%; min-height: 44px; box-sizing: border-box; padding: 8px 10px; font-size: 16px; background: var(--surface2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.rsp-start-load-help { font-size: 12px; color: var(--text3); margin-top: 4px; line-height: 1.35; }
+.rsp-start-load-error { font-size: 12px; color: #ff8a80; margin-top: 4px; }
+.rsp-load { color: var(--text2); }

@@ -209,14 +209,101 @@ function planRunUiHandlePreviewClick(event) {
     // launch function -- no read, no write happens here. See
     // app-plan-run-logger-ui.js's own header for what happens next.
     if (planRunUiLastPreviewRunOccurrence && typeof planRunLoggerLaunch === 'function') {
-      planRunLoggerLaunch(planRunUiLastPreviewRunOccurrence.run, planRunUiLastPreviewRunOccurrence.occurrence);
+      var last = planRunUiLastPreviewRunOccurrence;
+      var handoff = planRunUiCollectStartingLoads(last.run, last.occurrence);
+      if (handoff === false) { planRunUiRenderSessionPreviewContent(last.run, last.occurrence, last.refs); return; }
+      var launched = planRunLoggerLaunch(last.run, last.occurrence, handoff);
+      Promise.resolve(launched).then(function (ok) { if (ok === true && planRunUiStartingLoadEntries && handoff && planRunUiStartingLoadEntries.key === handoff.key) planRunUiStartingLoadEntries = null; });
     }
   }
 }
 function planRunUiWirePreviewEvents(el) {
   if (!el || el.__planRunUiWired) return;
   el.addEventListener('click', planRunUiHandlePreviewClick);
+  el.addEventListener('input', planRunUiHandlePreviewInput);
   el.__planRunUiWired = true;
+}
+// ---- PRE-START STARTING LOADS ----------------------------------------------
+function planRunUiStartingLoadKey(run, occurrence) {
+  return [planRunUiCurrentUid() || '', planRunUiAccountGen, run.planRunId, occurrence.occurrenceId].join('|');
+}
+function planRunUiAppUnit() { return (typeof planRunLoggerAppWeightUnit === 'function') ? planRunLoggerAppWeightUnit() : ''; }
+// The entries for THIS preview's context. A different owner/account
+// generation/Run/Session starts empty. If the weight unit changed since the
+// entries were typed, they are cleared (a number typed in one unit is never
+// reused in another) and `unitChanged` is set so the screen can say so.
+function planRunUiStartingLoadEntriesFor(run, occurrence) {
+  var key = planRunUiStartingLoadKey(run, occurrence), unit = planRunUiAppUnit();
+  var e = planRunUiStartingLoadEntries;
+  if (!e || e.key !== key) e = planRunUiStartingLoadEntries = { key: key, unit: unit, values: {}, errors: {}, unitChanged: false };
+  if (e.unit !== unit) {
+    var hadValues = Object.keys(e.values).some(function (k) { return String(e.values[k] == null ? '' : e.values[k]).trim() !== ''; });
+    e.unit = unit; e.values = {}; e.errors = {}; e.unitChanged = hadValues;
+  }
+  return e;
+}
+function planRunUiHandlePreviewInput(event) {
+  var el = event.target;
+  if (!el || !el.getAttribute || !el.hasAttribute('data-planrun-starting-load')) return;
+  var last = planRunUiLastPreviewRunOccurrence;
+  if (!last) return;
+  var entries = planRunUiStartingLoadEntriesFor(last.run, last.occurrence);
+  var aid = el.getAttribute('data-planrun-assignment-id');
+  entries.values[aid] = el.value;
+  if (entries.unitChanged || entries.unitNotice) {
+    entries.unitChanged = false; entries.unitNotice = false;
+    var note = document.querySelector('[data-testid="planrun-starting-load-unit-changed"]');
+    if (note) note.remove();
+  }
+  if (entries.errors[aid]) {
+    delete entries.errors[aid];
+    var err = el.parentNode && el.parentNode.parentNode ? el.parentNode.parentNode.querySelector('[data-testid="planrun-starting-load-error"]') : null;
+    if (err) err.remove();
+  }
+}
+// Validates and packages the typed starting loads for the logger. Empty
+// fields are simply left out (weights stay empty). Returns false when a
+// typed value is not a usable weight (the fields are redrawn with a
+// message), else the hand-off (or null when nothing was typed).
+function planRunUiCollectStartingLoads(run, occurrence) {
+  var entries = planRunUiStartingLoadEntriesFor(run, occurrence);
+  if (entries.unitChanged) { entries.unitChanged = false; entries.unitNotice = true; return false; }   // typed in another unit: cleared; the screen says so once, then Start works as usual
+  var byAssignmentId = {}, any = false, bad = false;
+  entries.errors = {};
+  Object.keys(entries.values).forEach(function (aid) {
+    var raw = String(entries.values[aid] == null ? '' : entries.values[aid]).trim();
+    if (raw === '') return;
+    var n = Number(raw);
+    if (!isFinite(n) || n <= 0 || n > 5000) { entries.errors[aid] = true; bad = true; return; }
+    byAssignmentId[aid] = n; any = true;
+  });
+  if (bad) return false;
+  if (!any) return null;
+  return { key: entries.key, ownerUid: planRunUiCurrentUid(), planRunId: run.planRunId, occurrenceId: occurrence.occurrenceId,
+    unit: entries.unit, byAssignmentId: byAssignmentId };
+}
+function planRunUiOrdinal(n) { return n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : n + 'th'; }
+// One optional field for an assignment whose sets would otherwise open with
+// an empty weight, labelled with the unit and the exercise occurrence, and
+// saying which sets it fills.
+function planRunUiStartingLoadFieldHtml(a, exName, position, targets, entries, unitLabel) {
+  var nB = targets.blank.length, nW = targets.workingLoad.length;
+  var setsWord = function (n) { return n + ' set' + (n === 1 ? '' : 's'); };
+  var parts = [];
+  if (nB) parts.push(setsWord(nB) + ' with no weight in the plan');
+  if (nW) parts.push(setsWord(nW) + ' that use' + (nW === 1 ? 's' : '') + ' your Working Load');
+  var help = 'Optional. Fills the ' + parts.join(' and the ') + ', for this workout only. Leave it empty to enter weights as you go.';
+  if (nW && targets.workingLoadState === 'unset') help += ' Your Working Load isn\u2019t set yet: your first logged weight becomes it when you finish.';
+  if (nW && targets.workingLoadState === 'otherUnit' && targets.reference) help += ' It doesn\u2019t change your recorded Working Load (' + targets.reference.amount + ' ' + targets.reference.unit + ').';
+  if (nB && targets.workingLoadState === 'set') help += ' Sets that use your Working Load are already filled from it.';
+  var val = entries.values[a.planAssignmentId] == null ? '' : entries.values[a.planAssignmentId];
+  var label = 'Starting load (' + unitLabel + ') \u2014 ' + exName + (position ? ' (' + position + ')' : '');
+  return '<div class="rsp-start-load" data-testid="planrun-starting-load" data-assignment-id="' + escapeHtml(a.planAssignmentId) + '">' +
+    '<label class="rsp-start-load-label"><span data-testid="planrun-starting-load-label">' + escapeHtml(label) + '</span>' +
+    '<input type="number" inputmode="decimal" step="any" min="0" data-testid="planrun-starting-load-input" data-planrun-starting-load data-planrun-assignment-id="' + escapeHtml(a.planAssignmentId) + '" value="' + escapeHtml(String(val)) + '" placeholder="Leave empty"></label>' +
+    '<div class="rsp-start-load-help" data-testid="planrun-starting-load-help">' + escapeHtml(help) + '</div>' +
+    (entries.errors[a.planAssignmentId] ? '<div class="rsp-start-load-error" data-testid="planrun-starting-load-error">Enter a weight above 0, or leave it empty.</div>' : '') +
+    '</div>';
 }
 
 // ---- In-memory UI state (never persisted; a reload always starts fresh --
@@ -266,6 +353,12 @@ var planRunUiState = {
 // a newer request has superseded it (guarded the same way every other
 // preview state already is -- see planRunUiIsPreviewResponseCurrent).
 var planRunUiLastPreviewRunOccurrence = null;
+// PRE-START STARTING LOADS: what the person typed into a Session preview's
+// optional starting-load fields -- in memory only, kept across redraws of
+// the SAME preview (owner, account generation, Run, Session and weight
+// unit), discarded for any other context and on every account change.
+var planRunUiStartingLoadEntries = null;   // { key, values: {planAssignmentId: text}, errors: {planAssignmentId: true} }
+var planRunUiAccountGen = 0;
 var planRunUiListEpoch = 0;          // list surface: first page + next page
 var planRunUiDetailEpochCounter = 0; // detail surface: shared counter, compared per-Run (see above)
 var planRunUiPreviewEpoch = 0;       // Session-preview surface
@@ -431,6 +524,8 @@ function planRunUiResetState() {
   planRunUiListEpoch++;
   planRunUiPreviewEpoch++;
   planRunUiLastPreviewRunOccurrence = null;
+  planRunUiStartingLoadEntries = null;
+  planRunUiAccountGen++;
   planRunUiMenuRunId = null;
   var previewEl = (typeof document !== 'undefined') ? document.getElementById('page-run-session-preview') : null;
   if (previewEl) previewEl.innerHTML = '';
@@ -1306,8 +1401,12 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
     // Session." line is removed; the read-only note is unchanged.
     if (!canOpenLogger) html += '<div style="padding:0 16px 8px;color:var(--text2);font-size:13px">Read-only preview — no changes are saved from this screen.</div>';
   }
+  if (canOpenLogger && planRunUiStartingLoadEntries && planRunUiStartingLoadEntries.key === planRunUiStartingLoadKey(run, occurrence)) {
+    var sle = planRunUiStartingLoadEntriesFor(run, occurrence);
+    if (sle.unitChanged || sle.unitNotice) html += '<div class="rsp-note rsp-start-load-error" data-testid="planrun-starting-load-unit-changed">Your weight unit changed to ' + escapeHtml(sle.unit) + ', so the starting loads you typed were cleared. Enter them again in ' + escapeHtml(sle.unit) + ', or leave them empty.</div>';
+  }
   html += '<div class="rsp-list" data-testid="planrun-preview-list">';
-  (occurrence.assignments || []).forEach(function (a) {
+  (occurrence.assignments || []).forEach(function (a, aIndex) {
     var effectiveExerciseId = planRunUiPreviewEffectiveExerciseId(a, seriesValuesByRuleId);
     var exName = (typeof planCanonicalGetExerciseName === 'function') ? planCanonicalGetExerciseName(effectiveExerciseId) : effectiveExerciseId;
     html += '<div class="rsp-ex" data-testid="planrun-preview-exercise" data-exercise-id="' + escapeHtml(effectiveExerciseId) + '"><div class="rsp-ex-name">' + escapeHtml(exName) + '</div>';
@@ -1327,6 +1426,11 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
     var rsv = (typeof planRunLoggerResolveAssignment === 'function') ? planRunLoggerResolveAssignment(a, refs || null) : null;
     var wlEligible = !!(rsv && rsv.ref && rsv.ref.rule.adjustmentType === 'addLoad');
     var unitLabel = (typeof planRunLoggerAppWeightUnit === 'function') ? planRunLoggerAppWeightUnit() : '';
+    if (canOpenLogger && rsv && rsv.startingLoadTargets && rsv.startingLoadTargets.indices.length) {
+      var sameBefore = 0, sameTotal = 0;
+      (occurrence.assignments || []).forEach(function (b2, bi) { var e2 = planRunUiPreviewEffectiveExerciseId(b2, seriesValuesByRuleId); if (e2 === effectiveExerciseId) { sameTotal++; if (bi < aIndex) sameBefore++; } });
+      html += planRunUiStartingLoadFieldHtml(a, exName, sameTotal > 1 ? planRunUiOrdinal(sameBefore + 1) : '', rsv.startingLoadTargets, planRunUiStartingLoadEntriesFor(run, occurrence), unitLabel);
+    }
     (frSets || []).forEach(function (s, si) {
       var summary = (typeof planFormatSetSummary === 'function') ? planFormatSetSummary(s.prescribed, false, wlEligible) : '';
       var ls = rsv && rsv.sets[si];

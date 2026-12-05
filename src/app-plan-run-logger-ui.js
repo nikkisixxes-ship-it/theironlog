@@ -430,6 +430,12 @@ function planRunLoggerLaunch(run, occurrence, startingLoads) {
   // exactly as before (synchronously, nothing extra read). A Session WITH one
   // first reads the current, committed series value(s) -- every time it is
   // opened -- and resolves Working Load / Training Max prescriptions from them.
+  // PRE-START STARTING LOADS: entries typed for another weight unit are
+  // never reinterpreted -- the person is asked to check them again.
+  if (startingLoads && startingLoads.unit !== planRunLoggerAppWeightUnit()) {
+    showToast('Your weight unit changed after you entered starting loads, so they weren\u2019t used. Check them and start again. Nothing was changed.', 'error');
+    return false;
+  }
   // STARTING-LOAD RESOLUTION: a Session with ANY enabled Rule -- series-
   // linked or standalone -- reads its committed references (series values
   // and standalone Rule values) every time it opens; a Session with none
@@ -576,16 +582,62 @@ function planRunLoggerReferenceForAssignment(a, refs) {
 // (planRunLoggerRunSets: a written weight stays, a blank fixed load takes the
 // Working Load, a %TM load comes from the Training Max, accepted reductions
 // apply). Only a reference in the app's current weight unit is used.
-function planRunLoggerResolveAssignment(a, refs) {
+function planRunLoggerResolveAssignment(a, refs, startingLoad) {
   var ref = planRunLoggerReferenceForAssignment(a, refs);
   var rowExerciseId = (ref && ref.isSeries && typeof ref.value.activeExerciseId === 'string') ? ref.value.activeExerciseId : a.exerciseId;
   var orderedSets = (ref && ref.isSeries && ref.value.scheduleOverride) ? ref.value.scheduleOverride.orderedSets : a.orderedSets;
   var sets = planRunLoggerRunSets(orderedSets, rowExerciseId, ref ? ref.rule : null, ref ? ref.value : null);
-  return { ref: ref, rowExerciseId: rowExerciseId, orderedSets: orderedSets, sets: sets, unitMismatch: !!(ref && ref.value.currentValue.amount !== null && !ref.usable) };
+  var out = { ref: ref, rowExerciseId: rowExerciseId, orderedSets: orderedSets, sets: sets, unitMismatch: !!(ref && ref.value.currentValue.amount !== null && !ref.usable) };
+  out.startingLoadTargets = planRunLoggerStartingLoadTargets(out);
+  // PRE-START STARTING LOADS: an optional, workout-only starting load fills
+  // ONLY the target sets (never a written weight, a %TM/%1RM set or a
+  // bodyweight set), in the logger's unit. It changes no template, Run or
+  // reference value.
+  if (typeof startingLoad === 'number' && isFinite(startingLoad) && startingLoad > 0) {
+    out.startingLoadTargets.indices.forEach(function (i) {
+      sets[i].weight = String(startingLoad);
+      sets[i].autoFilled = true;
+      sets[i].autoType = 'startingLoad';
+    });
+  }
+  return out;
+}
+// PRE-START STARTING LOADS -- which of an assignment's resolved sets a
+// starting load would fill: sets with no load written in PLAN (Blank, or a
+// fixed load with no number and no Working Load rule), and Working Load sets
+// (fixed load, no number, Add Load rule) that the reference did NOT fill
+// because it is unset or recorded in another unit. A Working Load set filled
+// from a compatible reference is never a target; neither is a written
+// weight, a %TM/%1RM set or a bodyweight set.
+//   workingLoadState: 'none' (no Add Load rule) | 'set' | 'unset' | 'otherUnit'
+function planRunLoggerStartingLoadTargets(resolved) {
+  var ref = resolved.ref;
+  var wlRule = !!(ref && ref.rule && ref.rule.adjustmentType === 'addLoad');
+  var wlState = !wlRule ? 'none' : (ref.value.currentValue.amount === null ? 'unset' : (!ref.usable ? 'otherUnit' : 'set'));
+  var blank = [], workingLoad = [];
+  (resolved.orderedSets || []).forEach(function (os, i) {
+    var p = os.prescribed || {};
+    var ls = resolved.sets[i];
+    if (!ls || ls.weight !== '') return;
+    var noNumber = p.weight === null || p.weight === undefined || p.weight === '';
+    if (!p.loadType) blank.push(i);
+    else if (p.loadType === 'fixed' && noNumber) { if (wlRule) workingLoad.push(i); else blank.push(i); }
+  });
+  return { blank: blank, workingLoad: workingLoad, indices: blank.concat(workingLoad).sort(function (x, y) { return x - y; }), workingLoadState: wlState,
+    reference: wlRule && ref.value.currentValue.amount !== null ? { amount: ref.value.currentValue.amount, unit: ref.value.currentValue.unit } : null };
+}
+// A starting-load hand-off from the Session preview is used only for the
+// SAME owner, Run, Session and weight unit it was entered for.
+function planRunLoggerStartingLoadsFor(startingLoads, occurrence) {
+  if (!startingLoads || typeof startingLoads !== 'object') return null;
+  if (startingLoads.ownerUid !== planRunLoggerCurrentUid() || startingLoads.planRunId !== occurrence.planRunId || startingLoads.occurrenceId !== occurrence.occurrenceId) return null;
+  if (startingLoads.unit !== planRunLoggerAppWeightUnit()) return null;
+  return startingLoads.byAssignmentId || null;
 }
 
 function planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads) {
   var seriesValuesByRuleId = refs ? refs.seriesValuesByRuleId : null;
+  var startingByAssignment = planRunLoggerStartingLoadsFor(startingLoads, occurrence);
   var seriesResolution = {};
   var unitMismatch = false;
   // RECOMMENDED REPLACEMENTS (in-memory, per open Session; saved only in the
@@ -619,7 +671,7 @@ function planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads) {
     // STARTING-LOAD RESOLUTION: the ONE resolution the Session preview also
     // uses (planRunLoggerResolveAssignment) -- series or standalone
     // reference, same exercise, same prescription, same sets.
-    var resolved = planRunLoggerResolveAssignment(a, refs);
+    var resolved = planRunLoggerResolveAssignment(a, refs, startingByAssignment ? startingByAssignment[a.planAssignmentId] : undefined);
     if (resolved.unitMismatch) unitMismatch = true;
     var frOrderedSets = resolved.orderedSets;
     var sets = resolved.sets.map(function (loggerSet, si) {

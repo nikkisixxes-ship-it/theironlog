@@ -647,9 +647,17 @@ function planRunStartOpen(templateId, ctxOverride) {
           suggestionState: 'unavailable', suggestion: null, amount: '', unit: planRunStartAppUnit(), confirmed: false, initializationSource: null, deferred: false
         };
       }));
+      // PRE-START STARTING LOADS: Working Loads are no longer entered for the
+      // whole Program here. Every Working Load row (standalone or series)
+      // starts unset ("set later", the already-supported deferred value); its
+      // workout's own start screen offers an optional starting load, and the
+      // first logged qualifying weight sets it at Finish, as before. Training
+      // Max rows -- the reference %TM sets need -- stay here unchanged.
+      var deferredWorkingLoads = enabledRules.filter(function (r) { return r.kind === 'workingLoad'; });
+      enabledRules = enabledRules.filter(function (r) { return r.kind !== 'workingLoad'; });
       planRunStartState = {
         phase: 'confirmingValues', epoch: epoch, ctx: ctx, templateId: templateId, ownerUid: ctx.ownerUid,
-        profile: profile, rules: enabledRules, submitting: false, submitError: null
+        profile: profile, rules: enabledRules, deferredWorkingLoads: deferredWorkingLoads, submitting: false, submitError: null
       };
       planRunStartRender();
       if (progressionAvailable) planRunStartFetchSuggestions(epoch, expectedUid);
@@ -883,12 +891,15 @@ function planRunStartSubmit() {
   // an invented default. A non-deferred row is unchanged from before this
   // correction. Key order matches PLAN_RUN_PROGRESSION_INITIAL_KEYS
   // (plan-run-model.js) in both branches.
-  var seriesValues = st.rules.filter(function (r) { return r.isSeries; }).map(function (r) {
+  var allRows = st.rules.concat((st.deferredWorkingLoads || []).map(function (r) {
+    return Object.assign({}, r, { deferred: true, confirmed: true, initializationSource: 'deferred' });
+  }));
+  var seriesValues = allRows.filter(function (r) { return r.isSeries; }).map(function (r) {
     return r.deferred
       ? { seriesId: r.seriesId, amount: null, unit: null, initializationSource: 'deferred' }
       : { seriesId: r.seriesId, amount: Number(r.amount), unit: r.unit, initializationSource: r.initializationSource };
   });
-  var progressionInitialValues = st.rules.filter(function (r) { return !r.isSeries; }).map(function (r) {
+  var progressionInitialValues = allRows.filter(function (r) { return !r.isSeries; }).map(function (r) {
     return r.deferred
       ? { planRuleId: r.planRuleId, planAssignmentId: r.planAssignmentId, ruleRevisionId: r.ruleRevisionId, exerciseId: r.exerciseId, kind: r.kind, amount: null, unit: null, initializationSource: 'deferred' }
       : { planRuleId: r.planRuleId, planAssignmentId: r.planAssignmentId, ruleRevisionId: r.ruleRevisionId, exerciseId: r.exerciseId, kind: r.kind, amount: Number(r.amount), unit: r.unit, initializationSource: r.initializationSource };
@@ -1273,8 +1284,12 @@ function planRunStartRender() {
     html += '</div>';
   } else if (st.phase === 'confirmingValues' || st.phase === 'rejected' || st.phase === 'uncertain' || st.phase === 'alreadyRunning') {
     var disabledRows = st.submitting || st.phase !== 'confirmingValues';
+    var wlCount = (st.deferredWorkingLoads || []).length;
+    if (wlCount) {
+      html += '<div data-testid="start-working-load-note" style="color:var(--text2);margin-bottom:8px">Working Loads are set at each workout: its start screen offers an optional starting load, and your first logged weight becomes the Working Load.</div>';
+    }
     if (st.rules.length === 0) {
-      html += '<div data-testid="start-no-rules" style="color:var(--text2);margin-bottom:8px">This Program has no progression Rules to configure.</div>';
+      if (!wlCount) html += '<div data-testid="start-no-rules" style="color:var(--text2);margin-bottom:8px">This Program has no progression Rules to configure.</div>';
     } else {
       html += st.rules.map(function (r) { return planRunStartRenderRuleRow(r, disabledRows); }).join('');
     }
