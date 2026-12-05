@@ -238,7 +238,7 @@ function planRunUiStartingLoadEntriesFor(run, occurrence) {
   if (!e || e.key !== key) e = planRunUiStartingLoadEntries = { key: key, unit: unit, values: {}, errors: {}, unitChanged: false };
   if (e.unit !== unit) {
     var hadValues = Object.keys(e.values).some(function (k) { return String(e.values[k] == null ? '' : e.values[k]).trim() !== ''; });
-    e.unit = unit; e.values = {}; e.errors = {}; e.unitChanged = hadValues;
+    e.unit = unit; e.values = {}; e.errors = {}; e.unitChanged = hadValues; e.unitNoticeShown = false;
   }
   return e;
 }
@@ -250,8 +250,8 @@ function planRunUiHandlePreviewInput(event) {
   var entries = planRunUiStartingLoadEntriesFor(last.run, last.occurrence);
   var aid = el.getAttribute('data-planrun-assignment-id');
   entries.values[aid] = el.value;
-  if (entries.unitChanged || entries.unitNotice) {
-    entries.unitChanged = false; entries.unitNotice = false;
+  if (entries.unitChanged) {
+    entries.unitChanged = false; entries.unitNoticeShown = false;
     var note = document.querySelector('[data-testid="planrun-starting-load-unit-changed"]');
     if (note) note.remove();
   }
@@ -267,7 +267,9 @@ function planRunUiHandlePreviewInput(event) {
 // message), else the hand-off (or null when nothing was typed).
 function planRunUiCollectStartingLoads(run, occurrence) {
   var entries = planRunUiStartingLoadEntriesFor(run, occurrence);
-  if (entries.unitChanged) { entries.unitChanged = false; entries.unitNotice = true; return false; }   // typed in another unit: cleared; the screen says so once, then Start works as usual
+  // Entries typed in another unit were cleared: if the screen has not said so
+  // yet, stop here so it can (one redraw); after that, Start works as usual.
+  if (entries.unitChanged && !entries.unitNoticeShown) return false;
   var byAssignmentId = {}, any = false, bad = false;
   entries.errors = {};
   Object.keys(entries.values).forEach(function (aid) {
@@ -1403,7 +1405,8 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
   }
   if (canOpenLogger && planRunUiStartingLoadEntries && planRunUiStartingLoadEntries.key === planRunUiStartingLoadKey(run, occurrence)) {
     var sle = planRunUiStartingLoadEntriesFor(run, occurrence);
-    if (sle.unitChanged || sle.unitNotice) html += '<div class="rsp-note rsp-start-load-error" data-testid="planrun-starting-load-unit-changed">Your weight unit changed to ' + escapeHtml(sle.unit) + ', so the starting loads you typed were cleared. Enter them again in ' + escapeHtml(sle.unit) + ', or leave them empty.</div>';
+    if (sle.unitChanged) sle.unitNoticeShown = true;
+    if (sle.unitChanged) html += '<div class="rsp-note rsp-start-load-error" data-testid="planrun-starting-load-unit-changed">Your weight unit changed to ' + escapeHtml(sle.unit) + ', so the starting loads you typed were cleared. Enter them again in ' + escapeHtml(sle.unit) + ', or leave them empty.</div>';
   }
   html += '<div class="rsp-list" data-testid="planrun-preview-list">';
   (occurrence.assignments || []).forEach(function (a, aIndex) {
