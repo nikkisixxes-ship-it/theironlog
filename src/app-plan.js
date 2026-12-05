@@ -15976,9 +15976,17 @@ function planCanonicalEditorRender() {
         : (sessRows ? '<div class="pl-rows">' + sessRows + '</div>' : '<p class="pl-note">No sessions yet.</p>') +
           '<button type="button" class="pl-add" data-testid="add-session"' + m1 + ' ' + lockedAttr + ' onclick="planUiAddSession(' + mi1 + ')">+ Add Session</button>') +
       '<h3 class="pl-h">Microcycle actions</h3>' +
-      '<div class="pl-actions">' + duplicateMicrocycleControlHtml(mi1, mc1) + '</div>' +
-      // Reordering microcycles is on the Program Outline (Reorder).
-      '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-danger" data-testid="remove-microcycle"' + m1 + ' ' + lockedAttr + ' onclick="planUiRemoveMicrocycle(' + mi1 + ')">Remove Microcycle</button></div>';
+      // Duplicate and Remove side by side (equal widths), like the Session and
+      // Set rows. While the duplicate confirmation is showing, it keeps its
+      // own full-width box above Remove, as before. Reordering microcycles is
+      // on the Program Outline (Reorder).
+      ((st._pendingDuplicateMicrocycleConfirm && st._pendingDuplicateMicrocycleConfirm.microcycle === mc1)
+        ? '<div class="pl-actions">' + duplicateMicrocycleControlHtml(mi1, mc1) + '</div>' +
+          '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-danger" data-testid="remove-microcycle"' + m1 + ' ' + lockedAttr + ' onclick="planUiRemoveMicrocycle(' + mi1 + ')">Remove Microcycle</button></div>'
+        : '<div class="pl-btn-pair" data-testid="microcycle-dup-remove-row"' + m1 + '>' +
+          duplicateMicrocycleControlHtml(mi1, mc1) +
+          '<button type="button" class="pl-btn pl-btn-danger" data-testid="remove-microcycle"' + m1 + ' ' + lockedAttr + ' onclick="planUiRemoveMicrocycle(' + mi1 + ')">Remove Microcycle</button>' +
+          '</div>');
 
   // ===========================================================================
   // SESSION WORKSPACE
