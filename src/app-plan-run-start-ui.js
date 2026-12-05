@@ -1174,7 +1174,7 @@ function planRunStartRenderRuleRow(row, disabled) {
   } else if (row.suggestionState === 'available' && row.suggestion) {
     suggestionHtml = '<div class="planrun-start-suggestion" data-testid="start-suggestion-value" style="font-size:12px">'
       + 'Suggested (from Program): ' + escapeHtml(String(row.suggestion.amount)) + ' ' + escapeHtml(row.suggestion.unit)
-      + ' <button type="button" class="btn-secondary" ' + d + ' data-planrun-start-action="use-suggestion" data-planrun-start-rule-id="' + escapeHtml(row.planRuleId) + '">Use suggested value</button>'
+      + ' <button type="button" class="pl-btn" ' + d + ' data-planrun-start-action="use-suggestion" data-planrun-start-rule-id="' + escapeHtml(row.planRuleId) + '">Use suggested value</button>'
       + '</div>';
   } else if (row.suggestionState === 'none') {
     suggestionHtml = '<div class="planrun-start-suggestion" style="color:var(--text2);font-size:12px">No existing starting value for this exercise yet — enter one below.</div>';
@@ -1254,16 +1254,16 @@ function planRunStartRender() {
     // wrong," and offers its own Retry control rather than only the nav-away-
     // and-reopen recovery readError relies on.
     html += '<div data-testid="start-read-timed-out" style="padding:8px;border-radius:6px;background:#ffe;color:#740">This is taking longer than expected. We couldn’t confirm this Program’s details. Nothing was started.</div>';
-    html += '<div style="margin-top:8px"><button type="button" class="btn-primary" data-testid="start-retry-read-btn" data-planrun-start-action="retry-read">Retry</button></div>';
+    html += '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-start" data-testid="start-retry-read-btn" data-planrun-start-action="retry-read">Retry</button></div>';
   } else if (st.phase === 'ineligible') {
     html += '<div data-testid="start-ineligible" style="color:var(--text2)">' + escapeHtml(planRunStartIneligibleMessage(st)) + '</div>';
   } else if (st.phase === 'changedOnAnotherDevice') {
     // R1 (PLAN-SAVE spec 5.4): another device saved this Program after it was opened here.
     html += '<div data-testid="start-changed-elsewhere" style="padding:8px;border-radius:6px;background:#ffe;color:#740">This Program was changed on another device after you opened it. Nothing was started.</div>';
-    html += '<div style="margin-top:8px">';
-    html += '<button type="button" class="btn-primary" data-testid="start-opened-version-btn" data-planrun-start-action="start-opened" ' + (st.submitting ? 'disabled' : '') + '>' + (st.submitting ? 'Starting…' : 'Start the version I have open') + '</button> ';
-    html += '<button type="button" class="btn-secondary" data-testid="start-open-latest-btn" data-planrun-start-action="open-latest" ' + (st.submitting ? 'disabled' : '') + '>Open the latest</button> ';
-    html += '<button type="button" class="btn-secondary" data-testid="start-close-btn" data-planrun-start-action="close">Cancel</button>';
+    html += '<div class="pl-actions">';
+    html += '<button type="button" class="pl-btn pl-btn-start" data-testid="start-opened-version-btn" data-planrun-start-action="start-opened" ' + (st.submitting ? 'disabled' : '') + '>' + (st.submitting ? 'Starting…' : 'Start the version I have open') + '</button> ';
+    html += '<button type="button" class="pl-btn" data-testid="start-open-latest-btn" data-planrun-start-action="open-latest" ' + (st.submitting ? 'disabled' : '') + '>Open the latest</button> ';
+    html += '<button type="button" class="pl-btn" data-testid="start-close-btn" data-planrun-start-action="close">Cancel</button>';
     html += '</div>';
   } else if (st.phase === 'confirmingValues' || st.phase === 'rejected' || st.phase === 'uncertain' || st.phase === 'alreadyRunning') {
     var disabledRows = st.submitting || st.phase !== 'confirmingValues';
@@ -1274,26 +1274,26 @@ function planRunStartRender() {
     }
     if (st.phase === 'confirmingValues') {
       var ready = planRunStartAllRowsReady(st.rules);
-      html += '<div style="margin-top:12px">';
-      html += '<button type="button" class="btn-primary" data-testid="start-submit-btn" data-planrun-start-action="submit" ' + ((!ready || st.submitting) ? 'disabled' : '') + '>' + (st.submitting ? 'Starting…' : 'Start Program') + '</button> ';
-      html += '<button type="button" class="btn-secondary" data-testid="start-close-btn" data-planrun-start-action="close">Cancel</button>';
+      html += '<div class="pl-actions" style="margin-top:12px">';
+      html += '<button type="button" class="pl-btn pl-btn-start" data-testid="start-submit-btn" data-planrun-start-action="submit" ' + ((!ready || st.submitting) ? 'disabled' : '') + '>' + (st.submitting ? 'Starting…' : 'Start Program') + '</button> ';
+      html += '<button type="button" class="pl-btn" data-testid="start-close-btn" data-planrun-start-action="close">Cancel</button>';
       html += '</div>';
       if (st.submitError === 'incomplete') {
         html += '<div data-testid="start-incomplete-error" style="color:#b00;margin-top:6px">Confirm a starting value — or choose to leave it blank — for every Rule above before starting.</div>';
       }
     } else if (st.phase === 'rejected') {
       html += '<div data-testid="start-rejected" style="padding:8px;border-radius:6px;background:#fee;color:#900;margin-top:8px">' + escapeHtml(planRunStartOutcomeMessage(st.rejection && st.rejection.outcome)) + '</div>';
-      html += '<button type="button" class="btn-secondary" data-testid="start-close-btn" data-planrun-start-action="close">Back to Programs</button>';
+      html += '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="start-close-btn" data-planrun-start-action="close">Back to Programs</button></div>';
     } else if (st.phase === 'uncertain') {
       html += '<div data-testid="start-uncertain" style="padding:8px;border-radius:6px;background:#ffe;color:#740;margin-top:8px">We couldn’t confirm whether this Program started. Nothing is shown as started until we know for sure.</div>';
-      html += '<div style="margin-top:8px">';
-      html += '<button type="button" class="btn-primary" data-testid="start-retry-btn" data-planrun-start-action="retry" ' + (st.submitting ? 'disabled' : '') + '>Retry</button> ';
-      html += '<button type="button" class="btn-secondary" data-testid="start-check-status-btn" data-planrun-start-action="check-status" ' + (st.submitting ? 'disabled' : '') + '>Check Status</button> ';
-      html += '<button type="button" class="btn-secondary" data-testid="start-abandon-btn" data-planrun-start-action="abandon" ' + (st.submitting ? 'disabled' : '') + '>Abandon</button>';
+      html += '<div class="pl-actions">';
+      html += '<button type="button" class="pl-btn pl-btn-start" data-testid="start-retry-btn" data-planrun-start-action="retry" ' + (st.submitting ? 'disabled' : '') + '>Retry</button> ';
+      html += '<button type="button" class="pl-btn" data-testid="start-check-status-btn" data-planrun-start-action="check-status" ' + (st.submitting ? 'disabled' : '') + '>Check Status</button> ';
+      html += '<button type="button" class="pl-btn" data-testid="start-abandon-btn" data-planrun-start-action="abandon" ' + (st.submitting ? 'disabled' : '') + '>Abandon</button>';
       html += '</div>';
     } else if (st.phase === 'alreadyRunning') {
       html += '<div data-testid="start-already-running" style="padding:8px;border-radius:6px;background:#eef;color:#046;margin-top:8px">This Program is already running.</div>';
-      html += '<button type="button" class="btn-primary" data-testid="start-go-to-active-run-btn" data-planrun-start-action="go-to-active-run">Go to Active Run</button>';
+      html += '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-start" data-testid="start-go-to-active-run-btn" data-planrun-start-action="go-to-active-run">Go to Active Run</button></div>';
     }
   }
   html += '</div>';

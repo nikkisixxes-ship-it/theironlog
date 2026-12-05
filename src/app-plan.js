@@ -13162,6 +13162,100 @@ function planCanonicalEditorHandleMoveExercise(mi, si, ei, delta) {
   planCanonicalEditorSwap(s.exercises, ei, target);
   planCanonicalEditorRender();
 }
+// ---- Duplicate Set / Duplicate Session (PLAN usability, first slice) ----
+// A copy is inserted immediately after its source, with the same
+// prescription, notes and configuration. It carries no identity of its own:
+// every subject id (and the copied item's order key) is removed, so the
+// existing identity allocator gives it fresh ids at save and the approved
+// stable-order allocator gives it a key between its neighbours. Nothing is
+// saved here; the draft simply becomes unsaved.
+//
+// Not carried: duplication provenance (duplicatedFromSubjectId). The
+// established lineage protocol (planPrepareDuplicationLineageForCommit)
+// accepts only whole-microcycle groups, so a session or set copy is saved as
+// ordinary new items, exactly like + Add Session / + Add Set. Provenance is
+// stored metadata only; nothing in the app reads it.
+var PLAN_DUPLICATE_EXERCISE_ID_KEYS = ['planAssignmentId', 'planOpportunityId', 'planPrescriptionId', 'planRelationshipId'];
+function planCanonicalEditorStripCopiedSet(set) {
+  delete set.planSetId;
+  delete set.planOrderKey;
+  return set;
+}
+function planCanonicalEditorStripCopiedSession(sess) {
+  delete sess.planSessionId;
+  delete sess.planOrderKey;
+  (Array.isArray(sess.exercises) ? sess.exercises : []).forEach(function (ex) {
+    PLAN_DUPLICATE_EXERCISE_ID_KEYS.forEach(function (k) { delete ex[k]; });
+    // Children keep their relative order keys inside the copy, exactly as
+    // Duplicate Microcycle does; only identities are removed.
+    (Array.isArray(ex.sets) ? ex.sets : []).forEach(function (set) { delete set.planSetId; });
+    // A fresh Rule identity. Series membership (progressionSeriesId/Name),
+    // the Gateway selection (an index into this exercise's own copied sets),
+    // recommended replacements and the recommendation on a miss are copied
+    // with the exercise, as Duplicate Microcycle copies them.
+    if (ex.progression && typeof ex.progression === 'object') delete ex.progression.planRuleId;
+  });
+  return sess;
+}
+// Copies sets[seti] to seti + 1. The original stays the Gateway set: a
+// Gateway after the source shifts down one with its set; the copy never
+// becomes a Gateway.
+function planCanonicalEditorHandleDuplicateSet(mi, si, ei, seti) {
+  if (!planCanonicalEditorGuardMutable('planCanonicalEditorHandleDuplicateSet')) return { status: 'ignored' };
+  var ex = planCanonicalEditorResolveExercise(mi, si, ei);
+  var source = ex.sets[seti];
+  if (!source) return { status: 'ignored', reason: 'noSuchSet' };
+  var copy = planCanonicalEditorStripCopiedSet(planDeepClonePlain(source));
+  ex.sets.splice(seti + 1, 0, copy);
+  var prog = ex.progression;
+  if (prog && typeof prog.gatewaySetIndex === 'number' && Number.isInteger(prog.gatewaySetIndex) && prog.gatewaySetIndex > seti) prog.gatewaySetIndex += 1;
+  planCanonicalEditorState.validationMessage = null;
+  planCanonicalEditorRender();
+  return { status: 'duplicated', index: seti + 1 };
+}
+// Copies sessions[si] to si + 1, named "<name> (Copy)" as the earlier PLAN
+// editor did. Series links are carried (each series still has at most one
+// member in each Session); a copy that would break a series restriction is
+// refused with the specific reason, never silently changed.
+function planCanonicalEditorHandleDuplicateSession(mi, si) {
+  if (!planCanonicalEditorGuardMutable('planCanonicalEditorHandleDuplicateSession')) return { status: 'ignored' };
+  var st = planCanonicalEditorState;
+  var mc = planCanonicalEditorResolveMicrocycle(mi);
+  var source = mc.sessions[si];
+  if (!source) return { status: 'ignored', reason: 'noSuchSession' };
+  var copy = planCanonicalEditorStripCopiedSession(planDeepClonePlain(source));
+  copy.name = (source.name || ('Session ' + (si + 1))) + ' (Copy)';
+  var seriesProblem = planCanonicalEditorCopiedSessionSeriesProblem(st.editorState, copy);
+  if (seriesProblem) {
+    st.validationMessage = seriesProblem;
+    planCanonicalEditorRender();
+    return { status: 'blocked', reason: 'progressionSeriesRestriction', message: seriesProblem };
+  }
+  mc.sessions.splice(si + 1, 0, copy);
+  st.validationMessage = null;
+  planCanonicalEditorRender();
+  return { status: 'duplicated', index: si + 1 };
+}
+// The series restrictions a copied Session could break (the same ones save
+// and Run Start check): at most one member of a series in one Session, and
+// at most the per-Session limit of series-linked entries. The copy has the
+// same entries as its source, so these hold unless the source itself was
+// already invalid; the check reports that plainly instead of copying it.
+function planCanonicalEditorCopiedSessionSeriesProblem(es, copy) {
+  var seen = {}, linked = 0;
+  var limit = (typeof PLAN_RUN_MAX_SERIES_MEMBERS_PER_OCCURRENCE === 'number') ? PLAN_RUN_MAX_SERIES_MEMBERS_PER_OCCURRENCE : PLAN_PROGRESSION_SERIES_MAX_PER_SESSION_FALLBACK;
+  var exs = Array.isArray(copy.exercises) ? copy.exercises : [];
+  for (var i = 0; i < exs.length; i++) {
+    var p = exs[i] && exs[i].progression;
+    if (!p || !p.enabled || typeof p.progressionSeriesId !== 'string' || !p.progressionSeriesId) continue;
+    linked++;
+    if (seen[p.progressionSeriesId]) return 'This Session can’t be duplicated: the series “' + (p.progressionSeriesName || 'Progression series') + '” already has more than one exercise in it, and a series may have only one exercise per Session. Fix the source Session first.';
+    seen[p.progressionSeriesId] = true;
+  }
+  if (linked > limit) return 'This Session can’t be duplicated: it has ' + linked + ' series-linked exercises, more than the ' + limit + ' allowed in one Session.';
+  return null;
+}
+
 function planCanonicalEditorHandleMoveSet(mi, si, ei, seti, delta) {
   if (!planCanonicalEditorGuardMutable('planCanonicalEditorHandleMoveSet')) return;
   var ex = planCanonicalEditorResolveExercise(mi, si, ei);
@@ -15047,6 +15141,17 @@ function planUiRemoveSet(mi, si, ei, seti) {
     planCanonicalEditorRender();
   }
 }
+// ---- Duplicate actions: open the copy, so the next edit goes to it ----
+function planUiDuplicateSet(mi, si, ei, seti) {
+  var r = planCanonicalEditorHandleDuplicateSet(mi, si, ei, seti);
+  if (r && r.status === 'duplicated') planCanonicalEditorNavOpenSet(mi, si, ei, r.index);
+  return r;
+}
+function planUiDuplicateSession(mi, si) {
+  var r = planCanonicalEditorHandleDuplicateSession(mi, si);
+  if (r && r.status === 'duplicated') planCanonicalEditorNavOpenSession(mi, r.index);
+  return r;
+}
 // ---- Move actions keep the moved item open and in view ----
 function planUiMoveExercise(mi, si, ei, delta) {
   planCanonicalEditorHandleMoveExercise(mi, si, ei, delta);
@@ -15754,6 +15859,9 @@ function planCanonicalEditorRender() {
             planUiRow(' data-testid="open-set"' + setIdx + ' aria-expanded="' + open + '" onclick="planUiToggleSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')"',
               'Set ' + (seti + 1), escapeHtml(planUiSetText(set, wl)) + (set.notes && set.notes.trim() ? ' <span class="plan-note-tag">NOTE</span>' : ''), open ? '&#8963;' : '&rsaquo;', 'pl-set-row') +
             (open ? '<div class="pl-form" data-testid="set-editor"' + setIdx + '>' + setFieldsHtml(mi2, si2, ei, set, seti) +
+              '<div class="pl-actions">' +
+              '<button type="button" class="pl-btn" data-testid="duplicate-set"' + setIdx + ' ' + lockedAttr + ' onclick="planUiDuplicateSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')">Duplicate Set</button>' +
+              '</div>' +
               '<div class="pl-actions pl-actions-split">' +
               '<button type="button" class="pl-btn pl-btn-danger" data-testid="remove-set"' + setIdx + ' ' + lockedAttr + ' onclick="planUiRemoveSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')">Remove Set</button>' +
               '<span class="pl-actions-group">' +
@@ -15795,6 +15903,7 @@ function planCanonicalEditorRender() {
       (exRows ? '<div class="pl-rows">' + exRows + '</div>' : '<p class="pl-note">No exercises yet.</p>') +
       '<button type="button" class="pl-add" data-testid="add-exercise"' + s2 + ' ' + lockedAttr + ' onclick="planUiAddExercise(' + mi2 + ',' + si2 + ')">+ Add Exercise</button>' +
       '<h3 class="pl-h">Session actions</h3>' +
+      '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="duplicate-session"' + s2 + ' ' + lockedAttr + ' onclick="planUiDuplicateSession(' + mi2 + ',' + si2 + ')">Duplicate Session</button></div>' +
       moveRemoveHtml(
         ' data-testid="move-session-up"' + s2 + ' ' + (lockedAttr || (si2 === 0 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveSession(' + mi2 + ',' + si2 + ',-1)"',
         ' data-testid="move-session-down"' + s2 + ' ' + (lockedAttr || (si2 === sessCount - 1 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveSession(' + mi2 + ',' + si2 + ',1)"',
