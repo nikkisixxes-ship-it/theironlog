@@ -14142,10 +14142,10 @@ async function planCanonicalEditorHandleStagedRefresh() {
 // R2: plain-language refusals for the save conflicts a person can meet.
 function planCanonicalEditorConflictMessage(blockReason) {
   if (blockReason === 'staleTemplateHead' || blockReason === 'staleTemplateSequence') {
-    return 'Not saved: this program was changed on another device after you opened it. Nothing was saved, and your changes are still here. Open the latest version to see the other change.';
+    return 'Not saved: this program was changed on another device after you opened it. Nothing was saved, and your changes are still here. Use Open the Latest Version to see the other change (it replaces your unsaved changes, after asking).';
   }
   if (blockReason === 'chunkConflict') {
-    return 'Not saved: some stored data for this program does not match what this save expected, so nothing was written. Your changes are still here. Reopen the program and try again.';
+    return 'Not saved: some stored data for this program does not match what this save expected, so nothing was written. Your changes are still here. Use Open the Latest Version, then make your change again.';
   }
   return null;
 }
@@ -14209,7 +14209,7 @@ async function planCanonicalEditorHandleSave(opts) {
   if (st.needsReopenBeforeNextSave) {
     st.outcome = {
       status: 'blocked', validation: true, needsReopen: true,
-      message: 'This Program was saved, but the confirmation reopen afterward failed. Reopen Template Id "' + st.lastSavedTemplateId + '" before saving again, so this Save updates that same Program instead of risking a second one.'
+      message: 'This Program was saved, but this device could not refresh it afterward. Use Reopen Last Saved before saving again, so this Save updates that same Program instead of risking a second one.'
     };
     st.validationMessage = st.outcome.message;
     planCanonicalEditorRender();
@@ -14649,7 +14649,7 @@ function planCanonicalEditorHandleAbandonUnresolvedSave(opts) {
   if (templateIdForReopen) st.reopenTemplateIdInput = templateIdForReopen;
   st.outcome = {
     status: 'abandoned',
-    message: 'The unresolved save attempt was abandoned. If a Program was actually created, it has NOT been deleted -- it can still be found later with Reopen using its Template Id' + (templateIdForReopen ? ' ("' + templateIdForReopen + '")' : '') + '.'
+    message: 'The unresolved save attempt was abandoned. If a Program was actually created, it has NOT been deleted -- it will appear in your Programs list.'
   };
   st.validationMessage = null;
   planCanonicalEditorRender();
@@ -14723,13 +14723,43 @@ async function planCanonicalEditorHandleReopen(templateId) {
     planCanonicalEditorRender();
   }
 }
-function planUiReopenFromMore(lastSaved) {
-  planCanonicalEditorRequireBooted('planUiReopenFromMore');
+// Reopen Last Saved / Open the Latest Version (the recovery actions shown
+// with their messages). Both replace the draft on screen with the stored
+// program, so whenever the screen holds anything not saved -- including the
+// full target of a save-in-steps run -- they first say exactly that and
+// offer Keep Editing. Nothing is discarded without that choice.
+function planUiReopenReplacing(title, msg, acceptLabel) {
+  planCanonicalEditorRequireBooted('planUiReopenReplacing');
   var st = planCanonicalEditorState;
-  var run = function () { return lastSaved ? planCanonicalEditorHandleReopenLastSaved() : planCanonicalEditorHandleReopen(); };
-  var tid = lastSaved ? st.lastSavedTemplateId : st.reopenTemplateIdInput;
-  if (!tid) return run();
-  return planUiConfirmDiscardThen(run);
+  var run = function () { return planCanonicalEditorHandleReopenLastSaved(); };
+  if (!st.lastSavedTemplateId) return run();
+  var stagedTarget = !!(st._staged && st.editorState === st._staged.target);
+  // While a save is unresolved or being checked, the reopen handler itself
+  // refuses (nothing is replaced), so there is nothing to ask about.
+  if (!planCanonicalEditorIsSafeToLeave() || !(stagedTarget || planUiDraftIsChanged(st)) || typeof confirm2 !== 'function') return run();
+  var token = {};
+  st._discardPrompt = token;
+  confirm2(title, msg, function () {
+    if (planCanonicalEditorState !== st || st._discardPrompt !== token) return;
+    st._discardPrompt = null;
+    run();
+  }, acceptLabel, true, function () {
+    if (st._discardPrompt === token) st._discardPrompt = null;
+  }, true, 'Keep Editing');
+  return { status: 'needsConfirmation' };
+}
+function planUiReopenLastSaved() {
+  var st = planCanonicalEditorState;
+  var staged = !!(st && st._staged && st.editorState === st._staged.target);
+  return planUiReopenReplacing('Reopen last saved version?',
+    staged ? 'Your full changes are still on this screen and are not all saved yet. Reopening shows only the last saved version and replaces them. To keep them, choose Keep Editing and use “Reopen and keep my changes”.'
+           : 'Changes on this screen that have not been saved will be replaced by the last saved version.',
+    'Reopen');
+}
+function planUiOpenLatestVersion() {
+  return planUiReopenReplacing('Open the latest version?',
+    'Your changes on this screen have not been saved. Opening the latest version replaces them with what is saved now.',
+    'Open Latest');
 }
 function planCanonicalEditorHandleReopenLastSaved() {
   planCanonicalEditorRequireBooted('planCanonicalEditorHandleReopenLastSaved');
@@ -14748,7 +14778,7 @@ function planCanonicalEditorOutcomeLabel(outcome) {
   // -- distinctly labeled so a person can tell "saved, but refresh/reopen
   // failed" apart from a save that fully confirmed, at a glance, without
   // reading the outcome's message text.
-  if (outcome.savedButReopenFailed) return 'Saved, but refresh/reopen failed -- reopen before saving again';
+  if (outcome.savedButReopenFailed) return 'Saved, but refresh failed -- Reopen Last Saved before saving again';
   // Acceptance correction (this round): 'permanent' is the writer's
   // catch-all for every unrecognized error, and (per the recovery-marker
   // CERTAINTY correction) is now treated as genuinely uncertain -- the
@@ -15252,16 +15282,6 @@ function planUiLeaveEditorNow() {
 
 // "Start a new blank program" (the existing New handler). A blank program
 // was not opened from any Profile, so Back from it returns to the Library.
-function planUiNewBlank() {
-  planCanonicalEditorRequireBooted('planUiNewBlank');
-  return planUiConfirmDiscardThen(planUiNewBlankNow);
-}
-function planUiNewBlankNow() {
-  var st = planCanonicalEditorState;
-  var before = st.editorState;
-  planCanonicalEditorHandleNew();
-  if (planCanonicalEditorState === st && st.editorState !== before) { st.returnTo = null; }
-}
 
 // ---- Save Template ----
 // Calls the one existing save handler, unchanged. That handler's verified
@@ -15470,6 +15490,24 @@ function planCanonicalEditorRender() {
       stagedOfferHtml = '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="save-in-steps-btn" onclick="planCanonicalEditorHandleSaveInSteps()">Continue saving in steps</button></div>';
     } else if (st.outcome && st.outcome.stagedAvailable) {
       stagedOfferHtml = '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="save-in-steps-btn" onclick="planCanonicalEditorHandleSaveInSteps()">Save in steps</button></div>';
+    }
+  }
+  // Recovery actions live with the messages they belong to (PLAN interface
+  // update: they used to sit under More options).
+  //  * Saved, but this device could not refresh it: Reopen Last Saved. In a
+  //    save-in-steps run, "Reopen and keep my changes" (above) stays the
+  //    main choice; Reopen Last Saved is offered beside it and always says
+  //    that it replaces the changes not saved yet.
+  //  * Not saved because the stored program changed: Open the latest
+  //    version, which first asks before replacing unsaved changes.
+  var recoveryActionsHtml = '';
+  if (!st.busy && !st._pendingSaveAttempt && !st._stagedRunning && !st.recoveryChecking && st.lastSavedTemplateId) {
+    if (st.needsReopenBeforeNextSave) {
+      var alreadyExplained = st.outcome && (st.outcome.savedButReopenFailed || st.outcome.needsReopen);
+      recoveryActionsHtml = (alreadyExplained ? '' : '<div class="pl-status pl-status-warn" data-testid="reopen-needed-notice">This program was saved, but this device could not refresh it. Reopen the last saved version before saving again.</div>') +
+        '<div class="pl-actions"><button type="button" class="pl-btn' + (stagedOfferHtml ? '' : ' pl-btn-accent') + '" data-testid="reopen-last-saved-btn" onclick="planUiReopenLastSaved()">Reopen Last Saved</button></div>';
+    } else if (st.outcome && st.outcome.status === 'conflict' && st.outcome.error && planCanonicalEditorConflictMessage(st.outcome.error.blockReason)) {
+      recoveryActionsHtml = '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="open-latest-btn" onclick="planUiOpenLatestVersion()">Open the Latest Version</button></div>';
     }
   }
   var staleNoticeHtml = nav.staleNotice
@@ -15790,19 +15828,7 @@ function planCanonicalEditorRender() {
       '</div></div>' +
       '<h3 class="pl-h">Microcycles</h3>' +
       (mcRows ? '<div class="pl-rows">' + mcRows + '</div>' : '<p class="pl-note">No microcycles yet.</p>') +
-      '<button type="button" class="pl-add" data-testid="add-microcycle-btn" ' + lockedAttr + ' onclick="planUiAddMicrocycle()">+ Add Microcycle</button>' +
-      // Existing editor-level actions with no place in the mockup: New
-      // (blank program) and the diagnostic Reopen-by-id tools.
-      '<details class="pl-more" data-testid="editor-more"' + (nav.moreOpen ? ' open' : '') + ' ontoggle="if(planCanonicalEditorState&&planCanonicalEditorState.nav)planCanonicalEditorState.nav.moreOpen=this.open">' +
-      '<summary>More options</summary>' +
-      '<div class="pl-more-body">' +
-      '<button type="button" class="pl-btn" data-testid="new-btn" ' + lockedAttr + ' onclick="planUiNewBlank()">Start a new blank program</button>' +
-      '<p class="pl-note">Replaces this draft with a new blank program. Unsaved changes here are discarded.</p>' +
-      '<div class="pl-fields" data-testid="reopen-diagnostic-area">' +
-      '<label class="pl-field"><span>Reopen Template Id (diagnostic)</span><input type="text" data-testid="reopen-template-id-input" ' + reopenLockedAttr + ' value="' + escapeHtml(st.reopenTemplateIdInput || '') + '" oninput="planCanonicalEditorState.reopenTemplateIdInput = this.value"></label>' +
-      '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="reopen-btn" ' + reopenLockedAttr + ' onclick="planUiReopenFromMore(false)">Reopen</button>' +
-      '<button type="button" class="pl-btn" data-testid="reopen-last-saved-btn" ' + (reopenLockedAttr || (!st.lastSavedTemplateId ? 'disabled' : '')) + ' onclick="planUiReopenFromMore(true)">Reopen Last Saved</button></div>' +
-      '</div></div></details>';
+      '<button type="button" class="pl-add" data-testid="add-microcycle-btn" ' + lockedAttr + ' onclick="planUiAddMicrocycle()">+ Add Microcycle</button>';
 
   // ===========================================================================
   // MICROCYCLE
@@ -15859,16 +15885,19 @@ function planCanonicalEditorRender() {
             planUiRow(' data-testid="open-set"' + setIdx + ' aria-expanded="' + open + '" onclick="planUiToggleSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')"',
               'Set ' + (seti + 1), escapeHtml(planUiSetText(set, wl)) + (set.notes && set.notes.trim() ? ' <span class="plan-note-tag">NOTE</span>' : ''), open ? '&#8963;' : '&rsaquo;', 'pl-set-row') +
             (open ? '<div class="pl-form" data-testid="set-editor"' + setIdx + '>' + setFieldsHtml(mi2, si2, ei, set, seti) +
-              '<div class="pl-actions">' +
+              // Duplicate and Remove side by side (equal widths); moving and
+              // Done on the row below.
+              '<div class="pl-btn-pair" data-testid="set-dup-remove-row"' + setIdx + '>' +
               '<button type="button" class="pl-btn" data-testid="duplicate-set"' + setIdx + ' ' + lockedAttr + ' onclick="planUiDuplicateSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')">Duplicate Set</button>' +
-              '</div>' +
-              '<div class="pl-actions pl-actions-split">' +
               '<button type="button" class="pl-btn pl-btn-danger" data-testid="remove-set"' + setIdx + ' ' + lockedAttr + ' onclick="planUiRemoveSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')">Remove Set</button>' +
+              '</div>' +
+              '<div class="pl-actions pl-actions-split" data-testid="set-move-row"' + setIdx + '>' +
               '<span class="pl-actions-group">' +
               '<button type="button" class="pl-icon-btn" aria-label="Move set up" data-testid="move-set-up"' + setIdx + ' ' + (lockedAttr || (seti === 0 ? 'disabled' : '')) + ' onclick="planUiMoveSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ',-1)">&uarr;</button>' +
               '<button type="button" class="pl-icon-btn" aria-label="Move set down" data-testid="move-set-down"' + setIdx + ' ' + (lockedAttr || (seti === ex.sets.length - 1 ? 'disabled' : '')) + ' onclick="planUiMoveSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ',1)">&darr;</button>' +
+              '</span>' +
               '<button type="button" class="pl-btn" data-testid="set-done"' + setIdx + ' onclick="planUiSetDone()">Done</button>' +
-              '</span></div></div>' : '') +
+              '</div></div>' : '') +
             '</div>';
         }).join('');
         var progOn = !!(ex.progression && ex.progression.enabled);
@@ -15903,12 +15932,15 @@ function planCanonicalEditorRender() {
       (exRows ? '<div class="pl-rows">' + exRows + '</div>' : '<p class="pl-note">No exercises yet.</p>') +
       '<button type="button" class="pl-add" data-testid="add-exercise"' + s2 + ' ' + lockedAttr + ' onclick="planUiAddExercise(' + mi2 + ',' + si2 + ')">+ Add Exercise</button>' +
       '<h3 class="pl-h">Session actions</h3>' +
-      '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="duplicate-session"' + s2 + ' ' + lockedAttr + ' onclick="planUiDuplicateSession(' + mi2 + ',' + si2 + ')">Duplicate Session</button></div>' +
-      moveRemoveHtml(
-        ' data-testid="move-session-up"' + s2 + ' ' + (lockedAttr || (si2 === 0 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveSession(' + mi2 + ',' + si2 + ',-1)"',
-        ' data-testid="move-session-down"' + s2 + ' ' + (lockedAttr || (si2 === sessCount - 1 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveSession(' + mi2 + ',' + si2 + ',1)"',
-        ' data-testid="remove-session"' + s2 + ' ' + lockedAttr + ' onclick="planUiRemoveSession(' + mi2 + ',' + si2 + ')"',
-        'Move earlier', 'Move later', 'Remove Session');
+      // Duplicate and Remove side by side (equal widths); moving below.
+      '<div class="pl-btn-pair" data-testid="session-dup-remove-row"' + s2 + '>' +
+      '<button type="button" class="pl-btn" data-testid="duplicate-session"' + s2 + ' ' + lockedAttr + ' onclick="planUiDuplicateSession(' + mi2 + ',' + si2 + ')">Duplicate Session</button>' +
+      '<button type="button" class="pl-btn pl-btn-danger" data-testid="remove-session"' + s2 + ' ' + lockedAttr + ' onclick="planUiRemoveSession(' + mi2 + ',' + si2 + ')">Remove Session</button>' +
+      '</div>' +
+      '<div class="pl-actions" data-testid="session-move-row"' + s2 + '>' +
+      '<button type="button" class="pl-btn" data-testid="move-session-up"' + s2 + ' ' + (lockedAttr || (si2 === 0 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveSession(' + mi2 + ',' + si2 + ',-1)">Move earlier</button>' +
+      '<button type="button" class="pl-btn" data-testid="move-session-down"' + s2 + ' ' + (lockedAttr || (si2 === sessCount - 1 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveSession(' + mi2 + ',' + si2 + ',1)">Move later</button>' +
+      '</div>';
 
   // ===========================================================================
   // PROGRESSION
@@ -15930,7 +15962,7 @@ function planCanonicalEditorRender() {
     '</div>' +
     '<div class="pl-main plan-editor">' +
     (context ? '<p class="pl-context" data-testid="plan-context">' + escapeHtml(context) + '</p>' : '') +
-    savePhaseHtml + outcomeHtml + stagedOfferHtml + validationHtml + reloadWarningHtml + staleNoticeHtml + saveBlockHtml +
+    savePhaseHtml + outcomeHtml + stagedOfferHtml + recoveryActionsHtml + validationHtml + reloadWarningHtml + staleNoticeHtml + saveBlockHtml +
     bodyHtml +
     '</div></div>';
 
@@ -16014,7 +16046,15 @@ function planCanonicalLibraryBoot(ctxOverride) {
     nextCursor: null,
     error: null,
     openingTemplateId: null,
-    openError: null
+    openError: null,
+    // PLAN interface update: search and sort cover the WHOLE list. Every
+    // page is loaded automatically (complete === true once the last page
+    // has arrived); a later page that fails keeps what was loaded and says
+    // so (moreError), never presenting a partial list as complete.
+    complete: false,
+    moreError: null,
+    query: planCanonicalLibraryPrefsFor(ctx.ownerUid).query,
+    sort: planCanonicalLibraryPrefsFor(ctx.ownerUid).sort
   };
   planCanonicalLibraryState = st;
   planCanonicalLibraryRender();
@@ -16044,11 +16084,21 @@ async function planCanonicalLibraryRunFetch(st, cursor, append) {
   if (planCanonicalLibraryState !== st) return;
   st.status = 'loading';
   st.error = null;
+  st.moreError = null;
+  if (!append) { st.complete = false; st.pagesLoaded = 0; }
   planCanonicalLibraryRender();
+  var continueWith = null;
   try {
     var page = await st.ctx.listTemplateSummaries({ ownerUid: st.ctx.ownerUid, cursor: cursor || null });
     if (planCanonicalLibraryState !== st) return;
     if (page && page.outcome === 'retryableFailure') {
+      if (append) {
+        // A later page failed: keep the programs already loaded, mark the
+        // list incomplete, and offer to load the rest.
+        st.status = 'ready';
+        st.moreError = { status: 'retryable', error: { message: page.reason || 'retryable failure' }, result: page };
+        return;
+      }
       st.status = 'retryable';
       st.error = { status: 'retryable', error: { message: page.reason || 'retryable failure' }, result: page };
       return;
@@ -16061,18 +16111,34 @@ async function planCanonicalLibraryRunFetch(st, cursor, append) {
     } else {
       st.items = incoming.slice();
     }
+    st.pagesLoaded = (st.pagesLoaded || 0) + 1;
+    var prevCursor = cursor || null;
     st.hasMore = !!(page && page.hasMore);
     st.nextCursor = (page && page.nextCursor) || null;
     st.status = 'ready';
+    // Load the next page automatically, so search and sort see every
+    // program. Stops on a cursor that does not advance (never loops) and
+    // after PLAN_LIBRARY_MAX_PAGES pages (marked incomplete, not complete).
+    var advanced = !!(st.nextCursor && (!prevCursor || st.nextCursor.afterTemplateId !== prevCursor.afterTemplateId || st.nextCursor.afterFreshnessCheckpoint !== prevCursor.afterFreshnessCheckpoint));
+    if (st.hasMore && advanced && st.pagesLoaded < PLAN_LIBRARY_MAX_PAGES) continueWith = st.nextCursor;
+    else if (st.hasMore) st.moreError = { status: 'incomplete', error: { message: 'stopped after ' + st.pagesLoaded + ' pages' } };
+    st.complete = !st.hasMore;
   } catch (err) {
     if (planCanonicalLibraryState !== st) return;
     var classified = planClassifyCanonicalReadError(err);
+    if (append) {
+      st.status = 'ready';
+      st.moreError = classified;
+      return;
+    }
     st.status = (classified.status === 'disabled') ? 'disabled' : (classified.status === 'retryable') ? 'retryable' : 'error';
     st.error = classified;
   } finally {
     if (planCanonicalLibraryState === st) planCanonicalLibraryRender();
+    if (continueWith && planCanonicalLibraryState === st) planCanonicalLibraryRunFetch(st, continueWith, true);
   }
 }
+var PLAN_LIBRARY_MAX_PAGES = 200;   // 10,000 programs
 
 function planCanonicalLibraryHandleRetry() {
   planCanonicalLibraryRequireBooted('planCanonicalLibraryHandleRetry');
@@ -16083,7 +16149,83 @@ function planCanonicalLibraryHandleLoadMore() {
   planCanonicalLibraryRequireBooted('planCanonicalLibraryHandleLoadMore');
   var st = planCanonicalLibraryState;
   if (st.status === 'loading' || !st.hasMore || !st.nextCursor) return { status: 'ignored', reason: 'noMoreOrBusy' };
+  st.pagesLoaded = 0;   // a deliberate "load the rest" gets a fresh page budget
   return planCanonicalLibraryRunFetch(st, st.nextCursor, true);
+}
+
+// ---- Program search and sort (PLAN interface update) ----
+// Kept per signed-in account for this page load only, so returning from
+// the editor keeps the person's search; another account starts fresh.
+var planCanonicalLibraryPrefs = { ownerUid: null, query: '', sort: 'recent' };
+function planCanonicalLibraryPrefsFor(ownerUid) {
+  if (planCanonicalLibraryPrefs.ownerUid !== ownerUid) planCanonicalLibraryPrefs = { ownerUid: ownerUid, query: '', sort: 'recent' };
+  return planCanonicalLibraryPrefs;
+}
+function planCanonicalLibrarySearchText(s) {
+  s = String(s == null ? '' : s);
+  if (s.normalize) s = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+  return s.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+function planCanonicalLibraryFreshnessMs(item) {
+  var f = item && item.freshnessCheckpoint;
+  if (!f) return null;
+  if (typeof f.toMillis === 'function') { try { return f.toMillis(); } catch (e) { return null; } }
+  if (typeof f.seconds === 'number') return f.seconds * 1000 + (typeof f.nanoseconds === 'number' ? f.nanoseconds / 1e6 : 0);
+  return null;
+}
+// The rows to show for the current search and sort. Recently Edited:
+// newest change first (the stored freshness checkpoint), ties by template
+// id, the same order the list is read in. A–Z: by name (case- and
+// accent-insensitive, numbers in natural order), ties by template id.
+function planCanonicalLibraryVisibleItems(st) {
+  var terms = planCanonicalLibrarySearchText(st.query).split(' ').filter(Boolean);
+  var items = st.items.map(function (it, idx) { return { it: it, idx: idx }; });
+  if (terms.length) {
+    items = items.filter(function (x) {
+      var name = planCanonicalLibrarySearchText(x.it.name || 'Untitled Program');
+      return terms.every(function (t) { return name.indexOf(t) !== -1; });
+    });
+  }
+  var byId = function (a, b) { var x = String(a.it.templateId), y = String(b.it.templateId); return x < y ? -1 : x > y ? 1 : 0; };
+  if (st.sort === 'az') {
+    items.sort(function (a, b) {
+      var c = String(a.it.name || 'Untitled Program').localeCompare(String(b.it.name || 'Untitled Program'), undefined, { sensitivity: 'base', numeric: true });
+      return c || byId(a, b);
+    });
+  } else {
+    items.sort(function (a, b) {
+      var fa = planCanonicalLibraryFreshnessMs(a.it), fb = planCanonicalLibraryFreshnessMs(b.it);
+      if (fa !== null && fb !== null && fa !== fb) return fb - fa;
+      if ((fa === null) !== (fb === null)) return fa === null ? 1 : -1;
+      return byId(a, b) || (a.idx - b.idx);
+    });
+  }
+  return items.map(function (x) { return x.it; });
+}
+function planCanonicalLibrarySetQuery(value) {
+  var st = planCanonicalLibraryState; if (!st) return;
+  st.query = String(value == null ? '' : value);
+  planCanonicalLibraryPrefsFor(st.ctx.ownerUid).query = st.query;
+  planCanonicalLibraryRenderResults();
+}
+function planCanonicalLibrarySetSort(value) {
+  var st = planCanonicalLibraryState; if (!st) return;
+  st.sort = (value === 'az') ? 'az' : 'recent';
+  planCanonicalLibraryPrefsFor(st.ctx.ownerUid).sort = st.sort;
+  planCanonicalLibraryRenderResults();
+}
+function planCanonicalLibraryClearQuery() {
+  planCanonicalLibrarySetQuery('');
+  var box = typeof document !== 'undefined' && document.querySelector('[data-testid="library-search"]');
+  if (box) { box.value = ''; box.focus(); }
+}
+// Redraws only the results (not the search box), so typing keeps focus.
+function planCanonicalLibraryRenderResults() {
+  if (typeof document === 'undefined' || !planCanonicalLibraryState || planCanonicalEditorState) return;
+  var st = planCanonicalLibraryState;
+  var box = document.getElementById('pl-lib-results');
+  if (!box || st.view === 'profile' || st.view === 'review') { planCanonicalLibraryRender(); return; }
+  box.innerHTML = planCanonicalLibraryResultsHtml(st);
 }
 
 // ---- planCanonicalLibraryMountEditorContainer() ----
@@ -16154,6 +16296,7 @@ async function planCanonicalLibraryHandleOpen(templateId) {
   var recoveryCheck = planCanonicalLibraryCheckAndLockOnPendingRecovery(st.ctx);
   if (recoveryCheck.locked) return { status: 'ignored', reason: 'recoveryPending', editorState: recoveryCheck.editorState };
   st.openingTemplateId = templateId;
+  st.openingKind = 'edit';
   // PLAN redesign: each open gets a sequence number. Navigating away from
   // the Program Profile (Back to the Library, another Profile, a read-only
   // session, Start on Train) cancels it via
@@ -16256,14 +16399,21 @@ function planCanonicalLibraryRender() {
   st.scrollTarget = null;
   if (st.view === 'profile' && st.profile) { root.innerHTML = planCanonicalLibraryProfileHtml(st); planUiApplyScrollTarget(root, target); return; }
   if (st.view === 'review' && st.profile && st.profile.program) { root.innerHTML = planCanonicalLibraryReviewHtml(st); planUiApplyScrollTarget(root, target); return; }
+  // While the person is typing in the search box, a later page arriving
+  // redraws only the results, so the box keeps focus and the keyboard.
+  var activeSearch = document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-testid') === 'library-search' && root.contains(document.activeElement);
+  if (activeSearch && st.items.length && document.getElementById('pl-lib-results') && st.status !== 'retryable' && st.status !== 'error' && st.status !== 'disabled') {
+    document.getElementById('pl-lib-results').innerHTML = planCanonicalLibraryResultsHtml(st);
+    return;
+  }
   root.innerHTML = planCanonicalLibraryListHtml(st);
   planUiApplyScrollTarget(root, target);
 }
 
-function planCanonicalLibraryBarHtml(backAction, backTestid, title) {
+function planCanonicalLibraryBarHtml(backAction, backTestid, title, rightHtml) {
   return '<div class="pl-bar">' +
     (backAction ? '<button type="button" class="pl-back" data-testid="' + backTestid + '" aria-label="Back" onclick="' + backAction + '">&larr;</button>' : '') +
-    '<h2 class="pl-title" data-testid="plan-screen-title">' + escapeHtml(title) + '</h2></div>';
+    '<h2 class="pl-title" data-testid="plan-screen-title">' + escapeHtml(title) + '</h2>' + (rightHtml || '') + '</div>';
 }
 
 function planCanonicalLibraryListHtml(st) {
@@ -16290,10 +16440,38 @@ function planCanonicalLibraryListHtml(st) {
       (st.openError.error && st.openError.error.message ? ' -- ' + escapeHtml(st.openError.error.message) : '') +
       '</div>'
     : '';
+  // Search and sort appear once there is at least one program.
+  var toolsHtml = st.items.length
+    ? '<div class="pl-lib-tools" data-testid="library-tools">' +
+      '<label class="pl-field pl-lib-search"><span class="pl-sr">Search programs</span><input type="search" data-testid="library-search" placeholder="Search programs" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" value="' + escapeHtml(st.query || '') + '" oninput="planCanonicalLibrarySetQuery(this.value)"></label>' +
+      '<label class="pl-field pl-lib-sort"><span class="pl-sr">Sort programs</span><select data-testid="library-sort" onchange="planCanonicalLibrarySetSort(this.value)">' +
+      '<option value="recent"' + (st.sort !== 'az' ? ' selected' : '') + '>Recently Edited</option>' +
+      '<option value="az"' + (st.sort === 'az' ? ' selected' : '') + '>A–Z</option></select></label>' +
+      '</div>'
+    : '';
+  return head + openErrorHtml + newBtnHtml + toolsHtml +
+    '<div id="pl-lib-results">' + planCanonicalLibraryResultsHtml(st) + '</div>' + tail;
+}
+function planCanonicalLibraryResultsHtml(st) {
+  var loadingRest = st.status === 'loading' && st.items.length > 0;
+  var incomplete = !st.complete;
+  var statusHtml = '';
+  if (loadingRest) {
+    statusHtml = '<p class="pl-note" data-testid="library-loading-more">Loading all programs... ' + st.items.length + ' so far. Search and sort will cover the rest when it arrives.</p>';
+  } else if (st.moreError) {
+    statusHtml = '<div class="pl-status pl-status-warn" data-testid="library-incomplete">Could not load all programs -- showing the ' + st.items.length + ' loaded so far. Search and sort cover only these.' +
+      '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="library-load-rest-btn" onclick="planCanonicalLibraryHandleLoadMore()">Load the rest</button></div></div>';
+  }
+  if (!st.items.length) {
+    if (incomplete) return statusHtml;
+    return '<div data-testid="library-cards"><p class="pl-note" data-testid="library-empty">No Programs yet. Use New Program to create one.</p></div>';
+  }
+  var visible = planCanonicalLibraryVisibleItems(st);
+  var q = (st.query || '').trim();
   // One row per template summary: name, description, structure label and
   // the summary's assignment count. Microcycle/session counts are on the
   // Profile, which reads the whole template.
-  var rows = st.items.map(function (item) {
+  var rows = visible.map(function (item) {
     var safeTemplateId = escapeHtml(item.templateId).replace(/'/g, "\\'");
     var detailBits = [item.description, item.structureLabel].filter(function (x) { return x && String(x).trim(); }).map(function (x) { return escapeHtml(String(x).trim()); });
     // Same assignment count the previous Library row showed, when the
@@ -16304,12 +16482,15 @@ function planCanonicalLibraryListHtml(st) {
       planUiRow(' data-testid="library-open-btn" data-template-id="' + escapeHtml(item.templateId) + '" onclick="planCanonicalLibraryOpenProfile(\'' + safeTemplateId + '\')"', item.name || 'Untitled Program', detail) +
       '</div>';
   }).join('');
-  var loadMoreHtml = st.hasMore
-    ? '<button type="button" class="pl-add" data-testid="library-load-more-btn" ' + (st.status === 'loading' ? 'disabled' : '') + ' onclick="planCanonicalLibraryHandleLoadMore()">Load More</button>'
+  var countHtml = q
+    ? '<p class="pl-note" data-testid="library-count">' + visible.length + ' of ' + st.items.length + (incomplete ? ' loaded' : '') + ' programs match “' + escapeHtml(q) + '”</p>'
     : '';
-  return head + openErrorHtml + newBtnHtml +
-    '<div data-testid="library-cards">' + (rows ? '<div class="pl-rows">' + rows + '</div>' : '<p class="pl-note" data-testid="library-empty">No Programs yet. Use New Program to create one.</p>') + '</div>' +
-    loadMoreHtml + tail;
+  var noMatchHtml = (q && !visible.length)
+    ? '<div data-testid="library-no-match"><p class="pl-note">No programs match “' + escapeHtml(q) + '”' + (incomplete ? ' among those loaded so far' : '') + '.</p>' +
+      '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="library-clear-search-btn" onclick="planCanonicalLibraryClearQuery()">Clear Search</button></div></div>'
+    : '';
+  return statusHtml + countHtml + noMatchHtml +
+    '<div data-testid="library-cards">' + (rows ? '<div class="pl-rows">' + rows + '</div>' : '') + '</div>';
 }
 
 // ---- Program Profile ----
@@ -16404,6 +16585,103 @@ function planCanonicalLibraryBackToProfile() {
 }
 // Edit Template: the existing open-for-editing path (recovery check,
 // verified read, editor mount). The editor remembers to come back here.
+// ---- Duplicate Template (Program Profile ••• menu) ----
+function planCanonicalLibraryOpenProfileMenu(btn) {
+  if (typeof showDropdown !== 'function') return;
+  showDropdown(btn, [{ label: 'Duplicate Template', icon: '⧉', action: 'planCanonicalLibraryDuplicateFromProfile()' }]);
+}
+// Builds the copy from a verified read of the original: same structure,
+// prescriptions, notes and Progression settings, under the name
+// "<name> (Copy)". Every stored identity is removed (the save gives the new
+// Template and everything in it fresh ids, exactly as for New Program), as
+// are order keys and internal fields. Series inside the copy stay linked to
+// each other but get new series ids, so they can never be linked to the
+// original's series. Gateway selections are set positions within each
+// exercise's own sets, so they point at the copied sets unchanged.
+// Nothing about Runs, workouts or progression state is part of a Template,
+// so none of it is copied.
+function planCanonicalBuildTemplateCopy(src, allocator) {
+  var copy = planDeepClonePlain({ name: src.name, description: src.description, structureLabel: src.structureLabel, notes: src.notes, microcycles: src.microcycles || [] });
+  var strip = function (o) {
+    if (Array.isArray(o)) { o.forEach(strip); return; }
+    if (!o || typeof o !== 'object') return;
+    Object.keys(o).forEach(function (k) {
+      if (/^plan[A-Z]\w*Id$/.test(k) || k === 'planOrderKey' || k === 'planChildKeysIndexed' || k.charAt(0) === '_') { delete o[k]; return; }
+      strip(o[k]);
+    });
+  };
+  strip(copy);
+  var seriesMap = {};
+  copy.microcycles.forEach(function (mc) {
+    (mc.sessions || []).forEach(function (sess) {
+      (sess.exercises || []).forEach(function (ex) {
+        var p = ex.progression;
+        if (p && typeof p.progressionSeriesId === 'string' && p.progressionSeriesId) {
+          if (!seriesMap[p.progressionSeriesId]) seriesMap[p.progressionSeriesId] = allocator();
+          p.progressionSeriesId = seriesMap[p.progressionSeriesId];
+        }
+      });
+    });
+  });
+  var baseName = (typeof src.name === 'string' && src.name.trim()) ? src.name.trim() : 'Untitled Program';
+  copy.name = baseName + ' (Copy)';
+  ['description', 'structureLabel', 'notes'].forEach(function (k) { if (typeof copy[k] !== 'string') copy[k] = ''; });
+  return copy;
+}
+// Reads the original afresh (the same verified read Edit Template uses),
+// then opens the copy in the editor as a new, unsaved Program. Nothing is
+// written until Save Template; leaving first asks to discard the copy.
+async function planCanonicalLibraryDuplicateFromProfile() {
+  planCanonicalLibraryRequireBooted('planCanonicalLibraryDuplicateFromProfile');
+  var st = planCanonicalLibraryState;
+  var prof = st.profile;
+  if (!prof || prof.status !== 'ready') return { status: 'ignored', reason: 'noProfile' };
+  if (st.openingTemplateId) return { status: 'ignored', reason: 'openInProgress' };
+  // Same recovery check as New Program and Edit Template: an unresolved
+  // save on this device takes over instead.
+  var recoveryCheck = planCanonicalLibraryCheckAndLockOnPendingRecovery(st.ctx);
+  if (recoveryCheck.locked) return { status: 'ignored', reason: 'recoveryPending', editorState: recoveryCheck.editorState };
+  var templateId = prof.templateId;
+  st.openingTemplateId = templateId;
+  st.openingKind = 'duplicate';
+  var mySeq = st.openSeq = (st.openSeq || 0) + 1;
+  st.openError = null;
+  planCanonicalLibraryRender();
+  var opened = false;
+  try {
+    var editorCtx = st.ctx.buildEditorCtx();
+    var result = await planReopenCanonicalTemplate(editorCtx.ownerUid, templateId, editorCtx);
+    if (planCanonicalLibraryState !== st) return result;
+    if (st.openSeq !== mySeq) return { status: 'ignored', reason: 'navigatedAway', result: result };
+    if (!(result && result.status === 'success' && result.editorState)) { st.openError = result; return result; }
+    var allocator = (editorCtx && typeof editorCtx.allocateId === 'function') ? editorCtx.allocateId : planDefaultIdAllocator;
+    var copy = planCanonicalBuildTemplateCopy(result.editorState, allocator);
+    var fresh = planCanonicalEditorBuildFreshState(editorCtx);
+    fresh.editorState = copy;
+    // Unsaved from the start: the clean baseline is an empty new Program,
+    // so the copy shows as unsaved and leaving asks before discarding it.
+    fresh._draftBaselineFor = copy;
+    fresh._draftBaseline = planUiDraftFingerprint(planCanonicalEditorFreshState());
+    st.openingTemplateId = null;
+    st.openingKind = null;
+    planCanonicalLibraryMountEditorContainer();
+    planCanonicalEditorState = fresh;
+    opened = true;
+    planCanonicalEditorRender();
+    return { status: 'duplicated', sourceTemplateId: templateId };
+  } catch (err) {
+    var classified = planClassifyCanonicalReadError(err);
+    if (planCanonicalLibraryState === st && st.openSeq === mySeq) st.openError = classified;
+    return classified;
+  } finally {
+    if (!opened && planCanonicalLibraryState === st && st.openSeq === mySeq) {
+      st.openingTemplateId = null;
+      st.openingKind = null;
+      planCanonicalLibraryRender();
+    }
+  }
+}
+
 async function planCanonicalLibraryEditFromProfile() {
   planCanonicalLibraryRequireBooted('planCanonicalLibraryEditFromProfile');
   var st = planCanonicalLibraryState;
@@ -16443,6 +16721,11 @@ function planCanonicalLibraryProfileHtml(st) {
   }
   var p = prof.program;
   var opening = st.openingTemplateId === prof.templateId;
+  var duplicating = opening && st.openingKind === 'duplicate';
+  // The ••• menu (Duplicate Template) sits in the top bar once the program
+  // has been read. The bar was drawn above without it; draw it again here.
+  head = '<div class="pl-screen" data-testid="plan-profile">' + planCanonicalLibraryBarHtml('planCanonicalLibraryBackToList()', 'profile-back-btn', 'Program Profile',
+    '<button type="button" class="pl-bar-menu" data-testid="profile-menu-btn" aria-label="Program options" title="Program options" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryOpenProfileMenu(this)">•••</button>') + '<div class="pl-main">';
   var openErrorHtml = st.openError
     ? '<div class="pl-status pl-status-error" data-testid="library-open-error">' + escapeHtml(planCanonicalLibraryOutcomeLabel(st.openError)) +
       (st.openError.error && st.openError.error.message ? ' -- ' + escapeHtml(st.openError.error.message) : '') + '</div>'
@@ -16469,7 +16752,7 @@ function planCanonicalLibraryProfileHtml(st) {
     '<p class="pl-note" data-testid="profile-meta">' + escapeHtml(planUiProgramMeta(p)) + '</p>' +
     '<div class="pl-profile-actions">' +
     '<button type="button" class="pl-btn pl-btn-start" data-testid="profile-start-btn" onclick="planCanonicalLibraryStartFromProfile()">Start on Train</button>' +
-    '<button type="button" class="pl-btn" data-testid="profile-edit-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryEditFromProfile()">' + (opening ? 'Opening...' : 'Edit Template') + '</button>' +
+    '<button type="button" class="pl-btn" data-testid="profile-edit-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryEditFromProfile()">' + (duplicating ? 'Duplicating...' : opening ? 'Opening...' : 'Edit Template') + '</button>' +
     '</div>' +
     (p.notes ? '<h3 class="pl-h">Program notes</h3><p class="pl-note" data-testid="profile-notes">' + escapeHtml(p.notes) + '</p>' : '') +
     '<h3 class="pl-h">Program structure</h3>' +
