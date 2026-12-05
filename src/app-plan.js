@@ -13124,17 +13124,17 @@ function planCanonicalEditorHandleRemoveSet(mi, si, ei, seti) {
   planCanonicalEditorRender();
 }
 
-// ---- Reordering controls, added ONLY where array position materially
-// affects Program execution (requirement 1: "Add reordering only where
-// order materially affects Program execution"). Every one of these four
-// levels qualifies: planNormalizeCanonicalGraph (the already-accepted
-// canonical writer, app-plan.js ~line 1849/1855/1857/1884) derives each
-// microcycle/session/exercise/set's stored orderKey PURELY from its array
-// position at commit time (orderKey: mi / si / ei / seti) -- and the
-// reader (~line 7482/7486/7498/7511) sorts strictly by that orderKey to
-// reconstruct which week, day, exercise, and set comes first. Reordering
-// any of these four arrays is therefore a real change to how the Program
-// executes, not merely a display change.
+// ---- Reordering (microcycles, sessions, exercises, sets) ----
+// Order matters at all four levels: the reader rebuilds weeks, days,
+// exercises and sets in stored order-key order. These handlers only swap
+// neighbours in the draft. At save, the established stable-order writer
+// (planAssignOrderKeys) decides the stored keys: it keeps the longest run of
+// carried keys that is still in order, gives the other children keys
+// between their kept neighbours, and renumbers that one sibling list by
+// position only when the gaps are exhausted. (The keys are NOT simply the
+// array positions any more -- that was the pre-gapped writer.)
+// The PLAN screens reach these handlers only through the shared inline
+// reorder mode (planUiReorder*, see the editor UI section).
 function planCanonicalEditorSwap(arr, i, j) {
   var tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
 }
@@ -15182,20 +15182,149 @@ function planUiDuplicateSession(mi, si) {
   if (r && r.status === 'duplicated') planCanonicalEditorNavOpenSession(mi, r.index);
   return r;
 }
-// ---- Move actions keep the moved item open and in view ----
-function planUiMoveExercise(mi, si, ei, delta) {
-  planCanonicalEditorHandleMoveExercise(mi, si, ei, delta);
+// ---- Inline reorder mode (PLAN interface revision 3) ----
+// One shared mechanism for the four lists: Microcycles (Program Outline),
+// Sessions (Microcycle), Exercises (Session) and Sets (expanded exercise).
+// State lives only in st.nav.reorder -- transient, outside editorState, so
+// it is never stored, never part of the unsaved-changes fingerprint, and is
+// discarded with nav whenever nav is rebuilt (successful save, reopen,
+// staged-save reopen, account change). It holds object references:
+//   { level, es, parent, list, moved }
+// es: the draft it belongs to; parent: the owning object (the draft itself
+// for microcycles); list: the sibling array; moved: the last-moved item.
+// Every render checks those references against the CURRENT draft and the
+// current screen (planUiReorderCurrent). If the draft object was replaced
+// or the list/screen no longer matches, reorder mode simply ends -- it is
+// never re-pointed at a different draft, so a stale reference can never
+// move anything in an obsolete or replaced draft.
+// Moves go through the four existing handlers (guards, gateway remap and
+// render included); this layer only finds the indices, keeps the moved row
+// in view and keeps focus on a usable arrow.
+var PLAN_REORDER_LEVELS = { microcycle: 'Microcycles', session: 'Sessions', exercise: 'Exercises', set: 'Sets' };
+function planUiReorderPath(es, level, parent) {
+  // Returns the indices of `parent` in the current draft, or null.
+  if (level === 'microcycle') return parent === es ? {} : null;
+  for (var mi = 0; mi < es.microcycles.length; mi++) {
+    var mc = es.microcycles[mi];
+    if (level === 'session') { if (mc === parent) return { mi: mi }; continue; }
+    for (var si = 0; si < mc.sessions.length; si++) {
+      var sess = mc.sessions[si];
+      if (level === 'exercise') { if (sess === parent) return { mi: mi, si: si }; continue; }
+      for (var ei = 0; ei < sess.exercises.length; ei++) {
+        if (sess.exercises[ei] === parent) return { mi: mi, si: si, ei: ei };
+      }
+    }
+  }
+  return null;
+}
+function planUiReorderListOf(level, parent) {
+  if (!parent) return null;
+  return level === 'microcycle' ? parent.microcycles : level === 'session' ? parent.sessions : level === 'exercise' ? parent.exercises : parent.sets;
+}
+// The reorder state if it is still valid for the current draft and screen;
+// otherwise ends reorder mode and returns null.
+function planUiReorderCurrent(st) {
+  var nav = st && st.nav;
+  var r = nav && nav.reorder;
+  if (!r) return null;
+  var ok = r.es === st.editorState && planUiReorderListOf(r.level, r.parent) === r.list && Array.isArray(r.list) &&
+    planUiReorderPath(st.editorState, r.level, r.parent) !== null;
+  if (ok) {
+    var screen = nav.screen === 'exercise' || nav.screen === 'set' ? 'session' : nav.screen;
+    if (r.level === 'microcycle') ok = screen === 'program';
+    else if (r.level === 'session') ok = screen === 'microcycle' && nav.microcycle === r.parent;
+    else if (r.level === 'exercise') ok = screen === 'session' && nav.session === r.parent && !nav.exercise;
+    else ok = screen === 'session' && nav.exercise === r.parent && !nav.set;
+  }
+  if (!ok) { nav.reorder = null; return null; }
+  if (r.moved && r.list.indexOf(r.moved) === -1) r.moved = null;
+  return r;
+}
+function planUiReorderStart(level) {
+  planCanonicalEditorRequireBooted('planUiReorderStart');
+  var st = planCanonicalEditorState;
   var nav = planCanonicalEditorNavEnsure();
-  var to = ei + delta;
-  nav.scrollTarget = { selector: '[data-testid="open-exercise"][data-ei="' + to + '"]', block: 'start' };
+  var loc = planCanonicalEditorResolveNavLocation();
+  var parent = null;
+  if (level === 'microcycle' && loc.screen === 'program') parent = st.editorState;
+  else if (level === 'session' && loc.screen === 'microcycle') parent = nav.microcycle;
+  else if (level === 'exercise' && loc.screen === 'session') parent = nav.session;
+  else if (level === 'set' && loc.screen === 'session') parent = nav.exercise;
+  var list = planUiReorderListOf(level, parent);
+  if (!parent || !Array.isArray(list) || list.length < 2) return { status: 'ignored' };
+  // Close the expanded editor that would otherwise sit inside the list.
+  if (level === 'exercise') { nav.exercise = null; nav.set = null; }
+  if (level === 'set') nav.set = null;
+  nav.staleNotice = null;
+  nav.reorder = { level: level, es: st.editorState, parent: parent, list: list, moved: null };
+  nav.scrollTarget = { selector: '[data-testid="reorder-done"]', block: 'nearest', focus: true };
+  planCanonicalEditorRender();
+  return { status: 'reordering', level: level };
+}
+function planUiReorderDone() {
+  planCanonicalEditorRequireBooted('planUiReorderDone');
+  var st = planCanonicalEditorState;
+  var r = planUiReorderCurrent(st);
+  var nav = planCanonicalEditorNavEnsure();
+  nav.reorder = null;
+  if (r) {
+    var idx = r.moved ? r.list.indexOf(r.moved) : -1;
+    var openTid = { microcycle: 'open-microcycle', session: 'open-session', exercise: 'open-exercise', set: 'open-set' }[r.level];
+    nav.scrollTarget = idx >= 0
+      ? { selector: '[data-testid="' + openTid + '"][data-' + (r.level === 'microcycle' ? 'mi' : r.level === 'session' ? 'si' : r.level === 'exercise' ? 'ei' : 'seti') + '="' + idx + '"]', block: 'nearest', focus: true }
+      : { selector: '[data-testid="reorder-btn"][data-reorder-level="' + r.level + '"]', block: 'nearest', focus: true };
+  }
   planCanonicalEditorRender();
 }
-function planUiMoveSet(mi, si, ei, seti, delta) {
-  planCanonicalEditorHandleMoveSet(mi, si, ei, seti, delta);
-  var nav = planCanonicalEditorNavEnsure();
-  var to = seti + delta;
-  nav.scrollTarget = { selector: '[data-testid="open-set"][data-ei="' + ei + '"][data-seti="' + to + '"]', block: 'start' };
+// One tap: move the item at `idx` one place (delta -1 / +1) through the
+// level's own handler. idx comes from the row just drawn; the item is
+// re-read from the live list before anything moves.
+function planUiReorderMove(idx, delta) {
+  planCanonicalEditorRequireBooted('planUiReorderMove');
+  var st = planCanonicalEditorState;
+  var r = planUiReorderCurrent(st);
+  if (!r) { planCanonicalEditorRender(); return { status: 'ignored', reason: 'notReordering' }; }
+  var item = r.list[idx];
+  var target = idx + delta;
+  if (!item || target < 0 || target >= r.list.length) return { status: 'ignored', reason: 'boundary' };
+  var p = planUiReorderPath(st.editorState, r.level, r.parent);
+  if (r.level === 'microcycle') planCanonicalEditorHandleMoveMicrocycle(idx, delta);
+  else if (r.level === 'session') planCanonicalEditorHandleMoveSession(p.mi, idx, delta);
+  else if (r.level === 'exercise') planCanonicalEditorHandleMoveExercise(p.mi, p.si, idx, delta);
+  else planCanonicalEditorHandleMoveSet(p.mi, p.si, p.ei, idx, delta);
+  var now = r.list.indexOf(item);
+  if (now !== target) return { status: 'ignored', reason: 'refused' };   // a save lock refused the move
+  r.moved = item;
+  // Keep focus on the same arrow at the item's new place; at the end of
+  // the list that arrow is disabled, so focus the other one instead.
+  var dir = delta < 0 ? 'up' : 'down';
+  if ((delta < 0 && now === 0) || (delta > 0 && now === r.list.length - 1)) dir = delta < 0 ? 'down' : 'up';
+  planCanonicalEditorNavEnsure().scrollTarget = { selector: '[data-testid="reorder-' + dir + '"][data-reorder-idx="' + now + '"]', block: 'nearest', focus: true };
   planCanonicalEditorRender();
+  return { status: 'moved', index: now };
+}
+// Heading with its Reorder / Done button (Reorder only for 2+ items).
+function planUiReorderHeadingHtml(level, count, reorder) {
+  var label = PLAN_REORDER_LEVELS[level];
+  var active = !!(reorder && reorder.level === level);
+  var btn = active
+    ? '<button type="button" class="pl-btn pl-btn-accent pl-btn-compact" data-testid="reorder-done" data-reorder-level="' + level + '" onclick="planUiReorderDone()">Done</button>'
+    : (count >= 2 ? '<button type="button" class="pl-btn pl-btn-compact" data-testid="reorder-btn" data-reorder-level="' + level + '" aria-label="Reorder ' + label.toLowerCase() + '" onclick="planUiReorderStart(\'' + level + '\')">Reorder</button>' : '');
+  return '<div class="pl-h-row"><h3 class="pl-h">' + label + '</h3>' + btn + '</div>';
+}
+// The list in reorder mode: plain blocks (no row button, so nothing opens),
+// each with its own ↑ ↓ buttons beside it.
+function planUiReorderRowsHtml(reorder, items, titleOf, detailOf, lockedAttr) {
+  var n = items.length;
+  return '<div class="pl-rows" data-testid="reorder-list" data-reorder-level="' + reorder.level + '">' + items.map(function (item, i) {
+    var title = titleOf(item, i), moved = reorder.moved === item;
+    return '<div class="pl-entry pl-reorder-row' + (moved ? ' pl-reorder-moved' : '') + '" data-testid="reorder-row" data-reorder-idx="' + i + '"' + (moved ? ' data-moved="true"' : '') + '>' +
+      '<span class="pl-row-text"><strong>' + escapeHtml(title) + '</strong>' + (detailOf ? '<small>' + detailOf(item, i) + '</small>' : '') + '</span>' +
+      '<span class="pl-actions-group">' +
+      '<button type="button" class="pl-icon-btn" data-testid="reorder-up" data-reorder-idx="' + i + '" aria-label="Move ' + escapeHtml(title) + ' up" ' + (lockedAttr || (i === 0 ? 'disabled' : '')) + ' onclick="planUiReorderMove(' + i + ',-1)">&uarr;</button>' +
+      '<button type="button" class="pl-icon-btn" data-testid="reorder-down" data-reorder-idx="' + i + '" aria-label="Move ' + escapeHtml(title) + ' down" ' + (lockedAttr || (i === n - 1 ? 'disabled' : '')) + ' onclick="planUiReorderMove(' + i + ',1)">&darr;</button>' +
+      '</span></div>';
+  }).join('') + '</div>';
 }
 
 // ---- Back (top bar) ----
@@ -15462,6 +15591,7 @@ function planCanonicalEditorRender() {
   planCanonicalEditorSyncBeforeUnloadGuard(!planCanonicalEditorIsSafeToLeave());
   var busyAttr = st.busy ? 'disabled' : '';
   var lockedAttr = (st.busy || st._pendingSaveAttempt || st.recoveryChecking) ? 'disabled' : '';
+  var reorder = planUiReorderCurrent(st);   // null unless valid for this draft and screen
 
   // ---- Status messages (same sources and testids as before) ----
   var outcomeHtml = st.outcome
@@ -15789,13 +15919,6 @@ function planCanonicalEditorRender() {
         '</div>')
       : ('<button type="button" class="pl-btn" data-testid="duplicate-microcycle"' + mcIdx + ' ' + lockedAttr + ' onclick="planCanonicalEditorHandleRequestDuplicateMicrocycle(' + mi + ')">Duplicate Microcycle</button>');
   }
-  function moveRemoveHtml(upAttrs, downAttrs, removeAttrs, upLabel, downLabel, removeLabel) {
-    return '<div class="pl-actions">' +
-      '<button type="button" class="pl-btn"' + upAttrs + '>' + upLabel + '</button>' +
-      '<button type="button" class="pl-btn"' + downAttrs + '>' + downLabel + '</button>' +
-      '<button type="button" class="pl-btn pl-btn-danger"' + removeAttrs + '>' + removeLabel + '</button>' +
-      '</div>';
-  }
 
   var title = 'Program Outline';
   var backTestid = 'back-to-programs-btn';
@@ -15825,16 +15948,17 @@ function planCanonicalEditorRender() {
         textField('Program notes', 'program-notes', '', es.notes, 'planCanonicalEditorHandleSetProgramField(\'notes\',this.value)', { area: true }) +
         '</div>' : '') +
       '</div></div>' +
-      '<h3 class="pl-h">Microcycles</h3>' +
-      (mcRows ? '<div class="pl-rows">' + mcRows + '</div>' : '<p class="pl-note">No microcycles yet.</p>') +
-      '<button type="button" class="pl-add" data-testid="add-microcycle-btn" ' + lockedAttr + ' onclick="planUiAddMicrocycle()">+ Add Microcycle</button>';
+      planUiReorderHeadingHtml('microcycle', es.microcycles.length, reorder) +
+      ((reorder && reorder.level === 'microcycle')
+        ? planUiReorderRowsHtml(reorder, es.microcycles, function (mc, mi) { return mc.name || ('Microcycle ' + (mi + 1)); }, function (mc) { return escapeHtml(planUiCount((mc.sessions || []).length, 'session')); }, lockedAttr)
+        : (mcRows ? '<div class="pl-rows">' + mcRows + '</div>' : '<p class="pl-note">No microcycles yet.</p>') +
+          '<button type="button" class="pl-add" data-testid="add-microcycle-btn" ' + lockedAttr + ' onclick="planUiAddMicrocycle()">+ Add Microcycle</button>');
 
   // ===========================================================================
   // MICROCYCLE
   // ===========================================================================
   } else if (loc.screen === 'microcycle') {
     var mc1 = loc.mc, mi1 = loc.mi;
-    var mcCount = es.microcycles.length;
     title = mc1.name || ('Microcycle ' + (mi1 + 1));
     backTestid = 'nav-back-to-program';
     context = programName;
@@ -15846,23 +15970,21 @@ function planCanonicalEditorRender() {
     var m1 = planCanonicalEditorIdxAttrs(mi1);
     bodyHtml =
       '<div class="pl-fields">' + textField('Microcycle name', 'microcycle-name', m1, mc1.name, 'planCanonicalEditorHandleSetMicrocycleField(' + mi1 + ',\'name\',this.value)') + '</div>' +
-      '<h3 class="pl-h">Sessions</h3>' +
-      (sessRows ? '<div class="pl-rows">' + sessRows + '</div>' : '<p class="pl-note">No sessions yet.</p>') +
-      '<button type="button" class="pl-add" data-testid="add-session"' + m1 + ' ' + lockedAttr + ' onclick="planUiAddSession(' + mi1 + ')">+ Add Session</button>' +
+      planUiReorderHeadingHtml('session', mc1.sessions.length, reorder) +
+      ((reorder && reorder.level === 'session')
+        ? planUiReorderRowsHtml(reorder, mc1.sessions, function (s, si) { return s.name || ('Session ' + (si + 1)); }, function (s) { return escapeHtml(planUiSessionSummary(s)); }, lockedAttr)
+        : (sessRows ? '<div class="pl-rows">' + sessRows + '</div>' : '<p class="pl-note">No sessions yet.</p>') +
+          '<button type="button" class="pl-add" data-testid="add-session"' + m1 + ' ' + lockedAttr + ' onclick="planUiAddSession(' + mi1 + ')">+ Add Session</button>') +
       '<h3 class="pl-h">Microcycle actions</h3>' +
       '<div class="pl-actions">' + duplicateMicrocycleControlHtml(mi1, mc1) + '</div>' +
-      moveRemoveHtml(
-        ' data-testid="move-microcycle-up"' + m1 + ' ' + (lockedAttr || (mi1 === 0 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveMicrocycle(' + mi1 + ',-1)"',
-        ' data-testid="move-microcycle-down"' + m1 + ' ' + (lockedAttr || (mi1 === mcCount - 1 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveMicrocycle(' + mi1 + ',1)"',
-        ' data-testid="remove-microcycle"' + m1 + ' ' + lockedAttr + ' onclick="planUiRemoveMicrocycle(' + mi1 + ')"',
-        'Move earlier', 'Move later', 'Remove Microcycle');
+      // Reordering microcycles is on the Program Outline (Reorder).
+      '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-danger" data-testid="remove-microcycle"' + m1 + ' ' + lockedAttr + ' onclick="planUiRemoveMicrocycle(' + mi1 + ')">Remove Microcycle</button></div>';
 
   // ===========================================================================
   // SESSION WORKSPACE
   // ===========================================================================
   } else if (loc.screen === 'session') {
     var mi2 = loc.mi, si2 = loc.si, sess2 = loc.session, mc2 = loc.mc;
-    var sessCount = mc2.sessions.length;
     title = sess2.name || ('Session ' + (si2 + 1));
     backTestid = 'nav-back-to-microcycle';
     context = programName + ' / ' + (mc2.name || ('Microcycle ' + (mi2 + 1)));
@@ -15884,17 +16006,13 @@ function planCanonicalEditorRender() {
             planUiRow(' data-testid="open-set"' + setIdx + ' aria-expanded="' + open + '" onclick="planUiToggleSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')"',
               'Set ' + (seti + 1), escapeHtml(planUiSetText(set, wl)) + (set.notes && set.notes.trim() ? ' <span class="plan-note-tag">NOTE</span>' : ''), open ? '&#8963;' : '&rsaquo;', 'pl-set-row') +
             (open ? '<div class="pl-form" data-testid="set-editor"' + setIdx + '>' + setFieldsHtml(mi2, si2, ei, set, seti) +
-              // Duplicate and Remove side by side (equal widths); moving and
-              // Done on the row below.
+              // Duplicate and Remove side by side (equal widths); Done below.
               '<div class="pl-btn-pair" data-testid="set-dup-remove-row"' + setIdx + '>' +
               '<button type="button" class="pl-btn" data-testid="duplicate-set"' + setIdx + ' ' + lockedAttr + ' onclick="planUiDuplicateSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')">Duplicate Set</button>' +
               '<button type="button" class="pl-btn pl-btn-danger" data-testid="remove-set"' + setIdx + ' ' + lockedAttr + ' onclick="planUiRemoveSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ')">Remove Set</button>' +
               '</div>' +
-              '<div class="pl-actions pl-actions-split" data-testid="set-move-row"' + setIdx + '>' +
-              '<span class="pl-actions-group">' +
-              '<button type="button" class="pl-icon-btn" aria-label="Move set up" data-testid="move-set-up"' + setIdx + ' ' + (lockedAttr || (seti === 0 ? 'disabled' : '')) + ' onclick="planUiMoveSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ',-1)">&uarr;</button>' +
-              '<button type="button" class="pl-icon-btn" aria-label="Move set down" data-testid="move-set-down"' + setIdx + ' ' + (lockedAttr || (seti === ex.sets.length - 1 ? 'disabled' : '')) + ' onclick="planUiMoveSet(' + mi2 + ',' + si2 + ',' + ei + ',' + seti + ',1)">&darr;</button>' +
-              '</span>' +
+              // Reordering sets is in the Sets list (Reorder); the editor keeps Done.
+              '<div class="pl-actions pl-actions-end" data-testid="set-done-row"' + setIdx + '>' +
               '<button type="button" class="pl-btn" data-testid="set-done"' + setIdx + ' onclick="planUiSetDone()">Done</button>' +
               '</div></div>' : '') +
             '</div>';
@@ -15903,9 +16021,11 @@ function planCanonicalEditorRender() {
         html += '<div class="pl-open" data-testid="exercise-workspace"' + eIdx + '>' +
           '<div class="pl-fields">' + exerciseSelectHtml(mi2, si2, ei, ex) +
           textField('Prescription notes', 'exercise-notes', eIdx, ex.notes, 'planCanonicalEditorHandleSetExerciseField(' + mi2 + ',' + si2 + ',' + ei + ',\'notes\',this.value)', { area: true }) + '</div>' +
-          '<h3 class="pl-h">Sets</h3>' +
-          (setRows ? '<div class="pl-rows">' + setRows + '</div>' : '<p class="pl-note">No sets yet.</p>') +
-          '<button type="button" class="pl-add" data-testid="add-set"' + eIdx + ' ' + lockedAttr + ' onclick="planUiAddSet(' + mi2 + ',' + si2 + ',' + ei + ')">+ Add Set</button>' +
+          planUiReorderHeadingHtml('set', ex.sets.length, reorder) +
+          ((reorder && reorder.level === 'set' && reorder.parent === ex)
+            ? planUiReorderRowsHtml(reorder, ex.sets, function (set, k) { return 'Set ' + (k + 1); }, function (set) { return escapeHtml(planUiSetText(set, wl)) + (set.notes && set.notes.trim() ? ' <span class="plan-note-tag">NOTE</span>' : ''); }, lockedAttr)
+            : (setRows ? '<div class="pl-rows">' + setRows + '</div>' : '<p class="pl-note">No sets yet.</p>') +
+              '<button type="button" class="pl-add" data-testid="add-set"' + eIdx + ' ' + lockedAttr + ' onclick="planUiAddSet(' + mi2 + ',' + si2 + ',' + ei + ')">+ Add Set</button>') +
           // GATEWAY SET IDENTITY: next to the sets, where a removed Gateway set
           // was just deleted -- the Progression row below opens the choice.
           (planGatewayNeedsSelection(ex) ? '<p class="pl-note pl-note-warn" role="alert" data-testid="gateway-needs-selection-inline"' + eIdx + '>Select a new Gateway set: open Progression below.</p>' : '') +
@@ -15913,9 +16033,8 @@ function planCanonicalEditorRender() {
           '<div class="pl-rows" data-testid="progression-row"' + eIdx + '>' +
           planUiRow(' data-testid="open-progression"' + eIdx + ' onclick="planCanonicalEditorNavOpenProgression(' + mi2 + ',' + si2 + ',' + ei + ')"', 'Progression', escapeHtml(progOn ? planUiProgressionShort(ex) : 'Off')) +
           '</div>' +
+          // Reordering exercises is in the Exercises list (Reorder).
           '<div class="pl-actions pl-ex-actions">' +
-          '<button type="button" class="pl-btn" data-testid="move-exercise-up"' + eIdx + ' ' + (lockedAttr || (ei === 0 ? 'disabled' : '')) + ' onclick="planUiMoveExercise(' + mi2 + ',' + si2 + ',' + ei + ',-1)">Move up</button>' +
-          '<button type="button" class="pl-btn" data-testid="move-exercise-down"' + eIdx + ' ' + (lockedAttr || (ei === exCount - 1 ? 'disabled' : '')) + ' onclick="planUiMoveExercise(' + mi2 + ',' + si2 + ',' + ei + ',1)">Move down</button>' +
           '<button type="button" class="pl-btn pl-btn-danger" data-testid="remove-exercise"' + eIdx + ' ' + lockedAttr + ' onclick="planUiRemoveExercise(' + mi2 + ',' + si2 + ',' + ei + ')">Remove Exercise</button>' +
           '</div></div>';
       }
@@ -15926,19 +16045,18 @@ function planCanonicalEditorRender() {
       textField('Session name', 'session-name', s2, sess2.name, 'planCanonicalEditorHandleSetSessionField(' + mi2 + ',' + si2 + ',\'name\',this.value)') +
       textField('Session notes', 'session-notes', s2, sess2.notes, 'planCanonicalEditorHandleSetSessionField(' + mi2 + ',' + si2 + ',\'notes\',this.value)', { area: true, rows: 2 }) +
       '</div>' +
-      '<h3 class="pl-h">Exercises</h3>' +
+      planUiReorderHeadingHtml('exercise', exCount, reorder) +
       '<p class="pl-note" data-testid="session-summary">' + escapeHtml(planUiSessionSummary(sess2)) + '</p>' +
-      (exRows ? '<div class="pl-rows">' + exRows + '</div>' : '<p class="pl-note">No exercises yet.</p>') +
-      '<button type="button" class="pl-add" data-testid="add-exercise"' + s2 + ' ' + lockedAttr + ' onclick="planUiAddExercise(' + mi2 + ',' + si2 + ')">+ Add Exercise</button>' +
+      ((reorder && reorder.level === 'exercise')
+        ? planUiReorderRowsHtml(reorder, sess2.exercises, function (ex) { var n = planCanonicalGetExerciseName(ex.exerciseId); return n === '(no exercise selected)' ? 'Select exercise' : n; }, function (ex) { return escapeHtml(planUiExerciseRowSub(ex)); }, lockedAttr)
+        : (exRows ? '<div class="pl-rows">' + exRows + '</div>' : '<p class="pl-note">No exercises yet.</p>') +
+          '<button type="button" class="pl-add" data-testid="add-exercise"' + s2 + ' ' + lockedAttr + ' onclick="planUiAddExercise(' + mi2 + ',' + si2 + ')">+ Add Exercise</button>') +
       '<h3 class="pl-h">Session actions</h3>' +
-      // Duplicate and Remove side by side (equal widths); moving below.
+      // Duplicate and Remove side by side (equal widths). Reordering sessions
+      // is in the Microcycle's Sessions list (Reorder).
       '<div class="pl-btn-pair" data-testid="session-dup-remove-row"' + s2 + '>' +
       '<button type="button" class="pl-btn" data-testid="duplicate-session"' + s2 + ' ' + lockedAttr + ' onclick="planUiDuplicateSession(' + mi2 + ',' + si2 + ')">Duplicate Session</button>' +
       '<button type="button" class="pl-btn pl-btn-danger" data-testid="remove-session"' + s2 + ' ' + lockedAttr + ' onclick="planUiRemoveSession(' + mi2 + ',' + si2 + ')">Remove Session</button>' +
-      '</div>' +
-      '<div class="pl-actions" data-testid="session-move-row"' + s2 + '>' +
-      '<button type="button" class="pl-btn" data-testid="move-session-up"' + s2 + ' ' + (lockedAttr || (si2 === 0 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveSession(' + mi2 + ',' + si2 + ',-1)">Move earlier</button>' +
-      '<button type="button" class="pl-btn" data-testid="move-session-down"' + s2 + ' ' + (lockedAttr || (si2 === sessCount - 1 ? 'disabled' : '')) + ' onclick="planCanonicalEditorHandleMoveSession(' + mi2 + ',' + si2 + ',1)">Move later</button>' +
       '</div>';
 
   // ===========================================================================
@@ -16053,7 +16171,8 @@ function planCanonicalLibraryBoot(ctxOverride) {
     complete: false,
     moreError: null,
     query: planCanonicalLibraryPrefsFor(ctx.ownerUid).query,
-    sort: planCanonicalLibraryPrefsFor(ctx.ownerUid).sort
+    sort: planCanonicalLibraryPrefsFor(ctx.ownerUid).sort,
+    searchOpen: planCanonicalLibraryPrefsFor(ctx.ownerUid).searchOpen || !!planCanonicalLibraryPrefsFor(ctx.ownerUid).query
   };
   planCanonicalLibraryState = st;
   planCanonicalLibraryRender();
@@ -16155,10 +16274,43 @@ function planCanonicalLibraryHandleLoadMore() {
 // ---- Program search and sort (PLAN interface update) ----
 // Kept per signed-in account for this page load only, so returning from
 // the editor keeps the person's search; another account starts fresh.
-var planCanonicalLibraryPrefs = { ownerUid: null, query: '', sort: 'recent' };
+var planCanonicalLibraryPrefs = { ownerUid: null, query: '', sort: 'recent', searchOpen: false };
 function planCanonicalLibraryPrefsFor(ownerUid) {
-  if (planCanonicalLibraryPrefs.ownerUid !== ownerUid) planCanonicalLibraryPrefs = { ownerUid: ownerUid, query: '', sort: 'recent' };
+  if (planCanonicalLibraryPrefs.ownerUid !== ownerUid) planCanonicalLibraryPrefs = { ownerUid: ownerUid, query: '', sort: 'recent', searchOpen: false };
   return planCanonicalLibraryPrefs;
+}
+// ---- Library ••• menu (PLAN interface revision 3) ----
+// Search Programs reveals the search field; the two sorts are menu choices,
+// the selected one marked ✓. Same search and sort as before.
+function planCanonicalLibraryMenuAvailable(st) {
+  return !!(st && st.items.length && st.status !== 'retryable' && st.status !== 'error' && st.status !== 'disabled');
+}
+function planCanonicalLibraryOpenMenu(btn) {
+  var st = planCanonicalLibraryState;
+  if (!st || typeof showDropdown !== 'function' || !planCanonicalLibraryMenuAvailable(st)) return;
+  showDropdown(btn, [
+    { label: 'Search Programs', icon: '', action: 'planCanonicalLibraryOpenSearch()' },
+    { label: 'Sort Recently Edited', icon: st.sort !== 'az' ? '✓' : '', action: 'planCanonicalLibrarySetSort(\'recent\')' },
+    { label: 'Sort A–Z', icon: st.sort === 'az' ? '✓' : '', action: 'planCanonicalLibrarySetSort(\'az\')' }
+  ]);
+}
+function planCanonicalLibraryOpenSearch() {
+  var st = planCanonicalLibraryState; if (!st) return;
+  st.searchOpen = true;
+  planCanonicalLibraryPrefsFor(st.ctx.ownerUid).searchOpen = true;
+  planCanonicalLibraryRender();
+  var box = typeof document !== 'undefined' && document.querySelector('[data-testid="library-search"]');
+  if (box) box.focus();
+}
+// ✕: clears the filter and closes the field; the full list returns.
+function planCanonicalLibraryCloseSearch() {
+  var st = planCanonicalLibraryState; if (!st) return;
+  st.searchOpen = false; st.query = '';
+  var prefs = planCanonicalLibraryPrefsFor(st.ctx.ownerUid);
+  prefs.searchOpen = false; prefs.query = '';
+  planCanonicalLibraryRender();
+  var menu = typeof document !== 'undefined' && document.querySelector('[data-testid="library-menu-btn"]');
+  if (menu) menu.focus();
 }
 function planCanonicalLibrarySearchText(s) {
   s = String(s == null ? '' : s);
@@ -16417,7 +16569,10 @@ function planCanonicalLibraryBarHtml(backAction, backTestid, title, rightHtml) {
 
 function planCanonicalLibraryListHtml(st) {
   var newBtnHtml = '<button type="button" class="pl-new" data-testid="library-new-btn" onclick="planCanonicalLibraryHandleNew()">+ New Program</button>';
-  var head = '<div class="pl-screen" data-testid="plan-library">' + planCanonicalLibraryBarHtml('', '', 'Programs') + '<div class="pl-main">';
+  var menuHtml = planCanonicalLibraryMenuAvailable(st)
+    ? '<button type="button" class="pl-bar-menu" data-testid="library-menu-btn" aria-label="Search and sort programs" title="Search and sort" onclick="planCanonicalLibraryOpenMenu(this)">•••</button>'
+    : '';
+  var head = '<div class="pl-screen" data-testid="plan-library">' + planCanonicalLibraryBarHtml('', '', 'Programs', menuHtml) + '<div class="pl-main">';
   var tail = '</div></div>';
   if (st.status === 'loading' && !st.items.length) {
     return head + '<p class="pl-note" data-testid="library-loading">Loading Programs...</p>' + tail;
@@ -16439,13 +16594,12 @@ function planCanonicalLibraryListHtml(st) {
       (st.openError.error && st.openError.error.message ? ' -- ' + escapeHtml(st.openError.error.message) : '') +
       '</div>'
     : '';
-  // Search and sort appear once there is at least one program.
-  var toolsHtml = st.items.length
+  // The search field is shown only after Search Programs (or while a search
+  // is active); its ✕ clears the filter and closes it. Sort is in the menu.
+  var toolsHtml = (st.items.length && (st.searchOpen || (st.query || '').trim()))
     ? '<div class="pl-lib-tools" data-testid="library-tools">' +
       '<label class="pl-field pl-lib-search"><span class="pl-sr">Search programs</span><input type="search" data-testid="library-search" placeholder="Search programs" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" value="' + escapeHtml(st.query || '') + '" oninput="planCanonicalLibrarySetQuery(this.value)"></label>' +
-      '<label class="pl-field pl-lib-sort"><span class="pl-sr">Sort programs</span><select data-testid="library-sort" onchange="planCanonicalLibrarySetSort(this.value)">' +
-      '<option value="recent"' + (st.sort !== 'az' ? ' selected' : '') + '>Recently Edited</option>' +
-      '<option value="az"' + (st.sort === 'az' ? ' selected' : '') + '>A–Z</option></select></label>' +
+      '<button type="button" class="pl-icon-btn" data-testid="library-search-close" aria-label="Close search" title="Close search" onclick="planCanonicalLibraryCloseSearch()">&#x2715;</button>' +
       '</div>'
     : '';
   return head + openErrorHtml + newBtnHtml + toolsHtml +
@@ -16582,13 +16736,7 @@ function planCanonicalLibraryBackToProfile() {
     : null;
   planCanonicalLibraryRender();
 }
-// Edit Template: the existing open-for-editing path (recovery check,
-// verified read, editor mount). The editor remembers to come back here.
-// ---- Duplicate Template (Program Profile ••• menu) ----
-function planCanonicalLibraryOpenProfileMenu(btn) {
-  if (typeof showDropdown !== 'function') return;
-  showDropdown(btn, [{ label: 'Duplicate Template', icon: '⧉', action: 'planCanonicalLibraryDuplicateFromProfile()' }]);
-}
+// ---- Duplicate Template (Program Profile button) ----
 // Builds the copy from a verified read of the original: same structure,
 // prescriptions, notes and Progression settings, under the name
 // "<name> (Copy)". Every stored identity is removed (the save gives the new
@@ -16681,6 +16829,8 @@ async function planCanonicalLibraryDuplicateFromProfile() {
   }
 }
 
+// Edit Template: the existing open-for-editing path (recovery check,
+// verified read, editor mount). The editor remembers to come back here.
 async function planCanonicalLibraryEditFromProfile() {
   planCanonicalLibraryRequireBooted('planCanonicalLibraryEditFromProfile');
   var st = planCanonicalLibraryState;
@@ -16721,10 +16871,6 @@ function planCanonicalLibraryProfileHtml(st) {
   var p = prof.program;
   var opening = st.openingTemplateId === prof.templateId;
   var duplicating = opening && st.openingKind === 'duplicate';
-  // The ••• menu (Duplicate Template) sits in the top bar once the program
-  // has been read. The bar was drawn above without it; draw it again here.
-  head = '<div class="pl-screen" data-testid="plan-profile">' + planCanonicalLibraryBarHtml('planCanonicalLibraryBackToList()', 'profile-back-btn', 'Program Profile',
-    '<button type="button" class="pl-bar-menu" data-testid="profile-menu-btn" aria-label="Program options" title="Program options" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryOpenProfileMenu(this)">•••</button>') + '<div class="pl-main">';
   var openErrorHtml = st.openError
     ? '<div class="pl-status pl-status-error" data-testid="library-open-error">' + escapeHtml(planCanonicalLibraryOutcomeLabel(st.openError)) +
       (st.openError.error && st.openError.error.message ? ' -- ' + escapeHtml(st.openError.error.message) : '') + '</div>'
@@ -16749,9 +16895,12 @@ function planCanonicalLibraryProfileHtml(st) {
     '<h2 class="pl-profile-name" data-testid="profile-name">' + escapeHtml(p.name || 'Untitled Program') + '</h2>' +
     (p.description ? '<p class="pl-note" data-testid="profile-description">' + escapeHtml(p.description) + '</p>' : '') +
     '<p class="pl-note" data-testid="profile-meta">' + escapeHtml(planUiProgramMeta(p)) + '</p>' +
+    // Start on Train full width; Edit Template | Duplicate Template below
+    // (equal widths), both disabled while an open is in progress.
     '<div class="pl-profile-actions">' +
-    '<button type="button" class="pl-btn pl-btn-start" data-testid="profile-start-btn" onclick="planCanonicalLibraryStartFromProfile()">Start on Train</button>' +
-    '<button type="button" class="pl-btn" data-testid="profile-edit-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryEditFromProfile()">' + (duplicating ? 'Duplicating...' : opening ? 'Opening...' : 'Edit Template') + '</button>' +
+    '<button type="button" class="pl-btn pl-btn-start pl-profile-start" data-testid="profile-start-btn" onclick="planCanonicalLibraryStartFromProfile()">Start on Train</button>' +
+    '<button type="button" class="pl-btn" data-testid="profile-edit-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryEditFromProfile()">' + (opening && !duplicating ? 'Opening...' : 'Edit Template') + '</button>' +
+    '<button type="button" class="pl-btn" data-testid="profile-duplicate-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryDuplicateFromProfile()">' + (duplicating ? 'Duplicating...' : 'Duplicate Template') + '</button>' +
     '</div>' +
     (p.notes ? '<h3 class="pl-h">Program notes</h3><p class="pl-note" data-testid="profile-notes">' + escapeHtml(p.notes) + '</p>' : '') +
     '<h3 class="pl-h">Program structure</h3>' +
@@ -16898,6 +17047,9 @@ function planOpenCanonicalLibraryFromPlanNavigation(ctxOverride) {
     // plain nav click. "Back to Programs" is the explicit, safety-checked
     // way back to the library (see planCanonicalEditorHandleBackToPrograms).
     planCanonicalLibraryMountEditorContainer();
+    // Coming back to PLAN from another tab ends any reorder mode (the moves
+    // stay in the draft).
+    if (planCanonicalEditorState.nav) planCanonicalEditorState.nav.reorder = null;
     planCanonicalEditorRender();
     return planCanonicalEditorState;
   }
