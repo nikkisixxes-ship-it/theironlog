@@ -2392,7 +2392,7 @@ input[type=number]::-webkit-outer-spin-button, input[type=number]::-webkit-inner
 /* Inline reorder mode (four PLAN lists) */
 .pl-h-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 18px 0 7px; }
 .pl-h-row .pl-h { margin: 0; }
-.pl-btn-compact { min-height: 36px; padding: 5px 14px; }
+.pl-btn-compact { min-height: 44px; padding: 5px 16px; }
 .pl-reorder-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 12px; }
 .pl-reorder-row .pl-row-text { flex: 1 1 auto; min-width: 0; }
 .pl-reorder-row .pl-row-text strong, .pl-reorder-row .pl-row-text small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
