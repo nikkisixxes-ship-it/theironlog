@@ -10,16 +10,16 @@
 <link rel="apple-touch-icon" sizes="152x152" href="icons/il-touch-152-90378b27.png">
 <link rel="icon" type="image/png" sizes="32x32" href="icons/il-favicon-32-334ab2b4.png">
 <title>IRON LOG</title>
-<meta name="ironlog-build" content="2026-12-04b">
+<meta name="ironlog-build" content="2026-12-05a">
 <script>window.__ironlogPreviewFeatures = { failureRecommendations: true };</script>
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700;900&family=Barlow:wght@300;400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="releases/2026-12-04b/styles.css">
+<link rel="stylesheet" href="releases/2026-12-05a/styles.css">
 <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js"></script>
 <!-- Chart.js for E1RM progress graph -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
-<script src="releases/2026-12-04b/app-update.js"></script>
+<script src="releases/2026-12-05a/app-update.js"></script>
 </head>
 <body>
 
@@ -670,14 +670,14 @@
 <div id="toast"></div>
 
 <!-- Scripts — order matters: firebase -> data -> library -> core -->
-<script src="releases/2026-12-04b/firebase.js"></script>
-<script src="releases/2026-12-04b/stats-exact.js"></script>
-<script src="releases/2026-12-04b/app-data.js"></script>
-<script src="releases/2026-12-04b/app-library.js"></script>
-<script src="releases/2026-12-04b/app-collections.js"></script>
-<script src="releases/2026-12-04b/app-plan.js"></script>
-<script src="releases/2026-12-04b/plan-save-worker.js"></script>
-<script src="releases/2026-12-04b/firebase-plan-progression.js"></script>
+<script src="releases/2026-12-05a/firebase.js"></script>
+<script src="releases/2026-12-05a/stats-exact.js"></script>
+<script src="releases/2026-12-05a/app-data.js"></script>
+<script src="releases/2026-12-05a/app-library.js"></script>
+<script src="releases/2026-12-05a/app-collections.js"></script>
+<script src="releases/2026-12-05a/app-plan.js"></script>
+<script src="releases/2026-12-05a/plan-save-worker.js"></script>
+<script src="releases/2026-12-05a/firebase-plan-progression.js"></script>
 <!-- SLICE 1 ADDITION -- canonical Program-Run persistence + UI.
      ROUND 5 CORRECTION: this comment previously said
      "CANONICAL_PLAN_RUN_CAPABILITY_ENABLED is hardcoded false in
@@ -688,11 +688,11 @@
      supplemental-set deployment, a confirmed baseline fact for this round,
      not a new finding), so loading these scripts DOES change what a real
      user sees today. -->
-<script src="releases/2026-12-04b/plan-run-model.js"></script>
-<script src="releases/2026-12-04b/plan-run-failure-model.js"></script>
-<script src="releases/2026-12-04b/firebase-plan-run.js"></script>
-<script src="releases/2026-12-04b/app-plan-run-ui.js"></script>
-<script src="releases/2026-12-04b/app-plan-run-start-ui.js"></script>
+<script src="releases/2026-12-05a/plan-run-model.js"></script>
+<script src="releases/2026-12-05a/plan-run-failure-model.js"></script>
+<script src="releases/2026-12-05a/firebase-plan-run.js"></script>
+<script src="releases/2026-12-05a/app-plan-run-ui.js"></script>
+<script src="releases/2026-12-05a/app-plan-run-start-ui.js"></script>
 <!-- OPTIONAL PROGRESSION STARTING VALUES ROUND 6 CORRECTION ADDITION -- the
      "Needs Attention" (unresolved training-max) surface (see this file's
      own header). ROUND 5 CORRECTION: this previously said loading it
@@ -702,15 +702,15 @@
      been enabled since Stage 6, so this DOES change what a real user sees
      today. VISUAL-ALIGNMENT CORRECTION: this file is now the contextual
      Training Max prompt (#modal-planrun-tm), not a TRAIN section. -->
-<script src="releases/2026-12-04b/app-plan-run-training-max-ui.js"></script>
+<script src="releases/2026-12-05a/app-plan-run-training-max-ui.js"></script>
 <!-- LOGGER-FINISH SLICE ADDITION -- Run-aware real logger launch + Finish
      (see this file's own header). ROUND 5 CORRECTION: this previously said
      loading it "changes nothing a real user sees until CANONICAL_PLAN_RUN_
      CAPABILITY_ENABLED is separately, explicitly activated" -- stale/
      wrong, same correction as above: the capability has been enabled since
      Stage 6, so this DOES change what a real user sees today. -->
-<script src="releases/2026-12-04b/app-plan-run-logger-ui.js"></script>
-<script src="releases/2026-12-04b/app-plan-run-failure-ui.js"></script>
+<script src="releases/2026-12-05a/app-plan-run-logger-ui.js"></script>
+<script src="releases/2026-12-05a/app-plan-run-failure-ui.js"></script>
 <!-- END RUN SLICE ADDITION -- the End Run control on the active-Run card
      (see this file's own header). ROUND 5 CORRECTION: this previously said
      loading it "changes nothing a real user sees until CANONICAL_PLAN_RUN_
@@ -718,13 +718,13 @@
      wrong, same correction as the script-tag comments above: the
      capability has been enabled since Stage 6, so this DOES change what a
      real user sees today. -->
-<script src="releases/2026-12-04b/app-plan-run-end-ui.js"></script>
-<script src="releases/2026-12-04b/app-core.js"></script>
-<script src="releases/2026-12-04b/load-solver.js"></script>
-<script src="releases/2026-12-04b/app-equipment.js"></script>
-<script src="releases/2026-12-04b/app-exercise-loading.js"></script>
-<script src="releases/2026-12-04b/app-load-calc.js"></script>
-<script src="releases/2026-12-04b/app-recording.js"></script>
-<script src="releases/2026-12-04b/app-rest-timer.js"></script>
+<script src="releases/2026-12-05a/app-plan-run-end-ui.js"></script>
+<script src="releases/2026-12-05a/app-core.js"></script>
+<script src="releases/2026-12-05a/load-solver.js"></script>
+<script src="releases/2026-12-05a/app-equipment.js"></script>
+<script src="releases/2026-12-05a/app-exercise-loading.js"></script>
+<script src="releases/2026-12-05a/app-load-calc.js"></script>
+<script src="releases/2026-12-05a/app-recording.js"></script>
+<script src="releases/2026-12-05a/app-rest-timer.js"></script>
 </body>
 </html>
