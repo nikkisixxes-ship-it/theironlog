@@ -12273,6 +12273,123 @@ function planCanonicalEditorCollectLiveIds(editorState) {
   return live;
 }
 
+// ---- Remove-scoped detachment of duplication provenance ----
+// A copy made by Duplicate Microcycle keeps provenance records (the
+// pending-lineage sidecar) naming the item each copied node came from. When
+// a Remove action deletes an ORIGINAL (or part of one), the copy itself is
+// still valid content: only the provenance records that named the removed
+// originals -- and the records below those destinations in the same
+// duplication group, which depend on them -- become invalid. They are
+// dropped here, decided strictly from the draft immediately before and
+// after that one Remove (planCanonicalEditorCollectStructuralIds), never by
+// a general "source missing" sweep: a record whose source vanished for any
+// other reason is left alone, so Save's own checks still refuse it.
+// The copy keeps its content, identities, series links and Gateway
+// selection; it is saved without a "duplicated from" note for the
+// detached part (the same as any newly added item).
+function planCanonicalEditorCollectStructuralIds(editorState) {
+  // Every identity in the draft, including a disabled Rule's id (a disabled
+  // Rule is still a structural source node for lineage purposes).
+  var ids = {};
+  (editorState && Array.isArray(editorState.microcycles) ? editorState.microcycles : []).forEach(function (mc) {
+    if (!mc) return;
+    if (mc.planMicrocycleId) ids[mc.planMicrocycleId] = true;
+    (Array.isArray(mc.sessions) ? mc.sessions : []).forEach(function (se) {
+      if (!se) return;
+      if (se.planSessionId) ids[se.planSessionId] = true;
+      (Array.isArray(se.exercises) ? se.exercises : []).forEach(function (ex) {
+        if (!ex) return;
+        ['planAssignmentId', 'planOpportunityId', 'planPrescriptionId', 'planRelationshipId'].forEach(function (k) { if (ex[k]) ids[ex[k]] = true; });
+        (Array.isArray(ex.sets) ? ex.sets : []).forEach(function (s) { if (s && s.planSetId) ids[s.planSetId] = true; });
+        if (ex.progression && ex.progression.planRuleId) ids[ex.progression.planRuleId] = true;
+      });
+    });
+  });
+  return ids;
+}
+function planCanonicalEditorStructuralAncestry(editorState) {
+  // id -> the ids of its containers (microcycle, session, assignment), from
+  // the CURRENT draft; used only to find records that depend on a detached
+  // destination.
+  var anc = {};
+  (editorState && Array.isArray(editorState.microcycles) ? editorState.microcycles : []).forEach(function (mc) {
+    if (!mc) return;
+    var m = mc.planMicrocycleId || null;
+    if (m) anc[m] = [];
+    (Array.isArray(mc.sessions) ? mc.sessions : []).forEach(function (se) {
+      if (!se) return;
+      var s = se.planSessionId || null;
+      if (s) anc[s] = [m];
+      (Array.isArray(se.exercises) ? se.exercises : []).forEach(function (ex) {
+        if (!ex) return;
+        var a = ex.planAssignmentId || null;
+        if (a) anc[a] = [m, s];
+        var under = [m, s, a];
+        ['planOpportunityId', 'planPrescriptionId', 'planRelationshipId'].forEach(function (k) { if (ex[k]) anc[ex[k]] = under; });
+        (Array.isArray(ex.sets) ? ex.sets : []).forEach(function (st) { if (st && st.planSetId) anc[st.planSetId] = under; });
+        if (ex.progression && ex.progression.planRuleId) anc[ex.progression.planRuleId] = under;
+      });
+    });
+  });
+  return anc;
+}
+// Drops, from one sidecar-shaped object, the records whose SOURCE is in
+// removedIds, plus every record in the same group whose destination lies
+// under a dropped destination. Returns the number of records dropped.
+function planCanonicalEditorDetachRemovedSourcesIn(sidecar, removedIds, editorState) {
+  if (!sidecar || typeof sidecar !== 'object' || !removedIds) return 0;
+  var removedList = Object.keys(removedIds);
+  if (!removedList.length) return 0;
+  var roots = [];
+  var local = sidecar.localScope, canon = sidecar.canonicalSubjects;
+  if (local && typeof local === 'object') Object.keys(local).forEach(function (d) {
+    var e = local[d];
+    if (e && typeof e.structuralSourceLocalId === 'string' && Object.prototype.hasOwnProperty.call(removedIds, e.structuralSourceLocalId)) roots.push({ dest: d, groupId: e.groupId });
+  });
+  if (canon && typeof canon === 'object') Object.keys(canon).forEach(function (d) {
+    var e = canon[d];
+    if (e && typeof e.structuralSourceSubjectId === 'string' && Object.prototype.hasOwnProperty.call(removedIds, e.structuralSourceSubjectId)) roots.push({ dest: d, groupId: e.groupId });
+  });
+  if (!roots.length) return 0;
+  var anc = planCanonicalEditorStructuralAncestry(editorState);
+  var dropped = 0;
+  ['canonicalSubjects', 'localScope', 'expectedDuplicationManifest'].forEach(function (key) {
+    var map = sidecar[key];
+    if (!map || typeof map !== 'object') return;
+    Object.keys(map).forEach(function (d) {
+      var e = map[d];
+      var chain = anc[d] || [];
+      for (var i = 0; i < roots.length; i++) {
+        var r = roots[i];
+        if (d === r.dest || (e && e.groupId === r.groupId && chain.indexOf(r.dest) !== -1)) { delete map[d]; dropped++; return; }
+      }
+    });
+  });
+  return dropped;
+}
+// Called by each structural Remove action with the identities the draft had
+// immediately BEFORE that removal.
+function planCanonicalEditorDetachRemovedSources(st, beforeIds) {
+  if (!st || !st.editorState || !beforeIds) return;
+  var after = planCanonicalEditorCollectStructuralIds(st.editorState);
+  var removed = {};
+  Object.keys(beforeIds).forEach(function (id) { if (!Object.prototype.hasOwnProperty.call(after, id)) removed[id] = true; });
+  if (!Object.keys(removed).length) return;
+  var es = st.editorState;
+  planCanonicalEditorDetachRemovedSourcesIn(es._pendingDuplicationLineage, removed, es);
+  var sc = es._pendingDuplicationLineage;
+  if (sc && typeof sc === 'object') {
+    var cEmpty = !sc.canonicalSubjects || Object.keys(sc.canonicalSubjects).length === 0;
+    var lEmpty = !sc.localScope || Object.keys(sc.localScope).length === 0;
+    if (cEmpty && lEmpty) delete es._pendingDuplicationLineage;
+  }
+  // A stopped save-in-steps keeps its own copy of the records for the same
+  // target draft; the same removal invalidates the same records there.
+  if (st._staged && st._staged.lineage && st._staged.target === es) {
+    planCanonicalEditorDetachRemovedSourcesIn(st._staged.lineage, removed, es);
+  }
+}
+
 // ---- planCanonicalEditorPruneDuplicationLineage(editorState) ----
 // [Round 10 Section 6.5, "Delete-time pruning of pending lineage"] Called
 // after every structural Remove action below. Drops any pending-lineage
@@ -13069,8 +13186,10 @@ function planCanonicalEditorHandleRemoveMicrocycle(mi) {
     planCanonicalEditorRender();
     return;
   }
+  var beforeIds = planCanonicalEditorCollectStructuralIds(planCanonicalEditorState.editorState);
   mcs.splice(mi, 1);
   planCanonicalEditorPruneDuplicationLineage(planCanonicalEditorState.editorState);
+  planCanonicalEditorDetachRemovedSources(planCanonicalEditorState, beforeIds);
   planCanonicalEditorState.validationMessage = null;
   planCanonicalEditorRender();
 }
@@ -13083,8 +13202,10 @@ function planCanonicalEditorHandleRemoveSession(mi, si) {
     planCanonicalEditorRender();
     return;
   }
+  var beforeIds = planCanonicalEditorCollectStructuralIds(planCanonicalEditorState.editorState);
   mc.sessions.splice(si, 1);
   planCanonicalEditorPruneDuplicationLineage(planCanonicalEditorState.editorState);
+  planCanonicalEditorDetachRemovedSources(planCanonicalEditorState, beforeIds);
   planCanonicalEditorState.validationMessage = null;
   planCanonicalEditorRender();
 }
@@ -13097,8 +13218,10 @@ function planCanonicalEditorHandleRemoveExercise(mi, si, ei) {
     planCanonicalEditorRender();
     return;
   }
+  var beforeIds = planCanonicalEditorCollectStructuralIds(planCanonicalEditorState.editorState);
   s.exercises.splice(ei, 1);
   planCanonicalEditorPruneDuplicationLineage(planCanonicalEditorState.editorState);
+  planCanonicalEditorDetachRemovedSources(planCanonicalEditorState, beforeIds);
   planCanonicalEditorState.validationMessage = null;
   planCanonicalEditorRender();
 }
@@ -13112,12 +13235,14 @@ function planCanonicalEditorHandleRemoveSet(mi, si, ei, seti) {
     return;
   }
   if (!planFailureAllowSetEdit(ex, ex.sets.filter(function (x, i) { return i !== seti; }), 'Removing Set ' + (seti + 1))) return;
+  var beforeIds = planCanonicalEditorCollectStructuralIds(planCanonicalEditorState.editorState);
   ex.sets.splice(seti, 1);
   // GATEWAY SET IDENTITY: the Gateway stays tied to the same prescribed set.
   // Removing a set before it shifts it down one; removing the Gateway set
   // itself clears the selection (never silently moving it to another set).
   var gatewayCleared = planGatewayRemapAfterRemove(ex, seti);
   planCanonicalEditorPruneDuplicationLineage(planCanonicalEditorState.editorState);
+  planCanonicalEditorDetachRemovedSources(planCanonicalEditorState, beforeIds);
   planCanonicalEditorState.validationMessage = (gatewayCleared && planGatewayNeedsSelection(ex))
     ? 'Set ' + (seti + 1) + ' was the Gateway set for ' + planGatewayExerciseName(ex) + '. Select a new Gateway set.'
     : null;
@@ -14274,7 +14399,7 @@ async function planCanonicalEditorHandleSave(opts) {
       // "Blocked". Say what happened, that nothing was saved and that the
       // draft is still here. Wording only: the caps, the check and the draft
       // are unchanged.
-      var blockedMessage = planCanonicalEditorBlockedSaveMessage(blockedResult);
+      var blockedMessage = planCanonicalEditorBlockedSaveMessage(blockedResult, { staged: !!st._stagedInternal });
       if (blockedMessage) blockedResult.message = blockedMessage;
       st.outcome = blockedResult;
       return blockedResult;
@@ -14333,8 +14458,18 @@ async function planCanonicalEditorHandleSave(opts) {
 // whole program, not on the last edit. Returns null for other reasons,
 // which keep their existing presentation. (Brought forward unchanged from
 // a9bc724 into R1 rev 1.)
-function planCanonicalEditorBlockedSaveMessage(blocked) {
+function planCanonicalEditorBlockedSaveMessage(blocked, opts) {
   var d = blocked && blocked.details;
+  if (blocked && (blocked.blockReason === 'pendingDuplicationLineageInvalid' || blocked.blockReason === 'duplicationLineageInvalid')) {
+    // The duplication-provenance check runs before anything is sent. In a
+    // save-in-steps run, earlier steps may already be saved (the staged
+    // wording appended by the caller says how many), so only THIS step is
+    // described as unsent there.
+    var why = 'a copied microcycle no longer matches the item it was copied from, so the app stopped before sending anything.';
+    return (opts && opts.staged)
+      ? 'This step was not saved: ' + why
+      : 'Not saved: ' + why + ' Nothing was saved, and your changes are still here.';
+  }
   if (blocked && blocked.blockReason === 'selfValidationFailed') {
     return 'Not saved: this save did not pass the app\'s own check, so nothing was sent. Your changes are still here. Please report this.';
   }
