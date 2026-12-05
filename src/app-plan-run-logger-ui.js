@@ -402,7 +402,7 @@ function planRunLoggerBlocksEndForRun(planRunId) {
 // opening `#page-log` is entirely synchronous, local state -- no write of
 // any kind happens at launch; the first real write this whole path can
 // possibly cause is the person's own later, explicit Finish.
-function planRunLoggerLaunch(run, occurrence) {
+function planRunLoggerLaunch(run, occurrence, startingLoads) {
   if (!planRunLoggerCapabilityEnabled()) return false;
   if (!run || !occurrence || !Array.isArray(occurrence.assignments) || occurrence.assignments.length === 0) return false;
   // LIFECYCLE-SAFETY CORRECTION, issue 3 -- opening a Run Session must never
@@ -430,9 +430,13 @@ function planRunLoggerLaunch(run, occurrence) {
   // exactly as before (synchronously, nothing extra read). A Session WITH one
   // first reads the current, committed series value(s) -- every time it is
   // opened -- and resolves Working Load / Training Max prescriptions from them.
+  // STARTING-LOAD RESOLUTION: a Session with ANY enabled Rule -- series-
+  // linked or standalone -- reads its committed references (series values
+  // and standalone Rule values) every time it opens; a Session with none
+  // opens exactly as before (synchronously, nothing read).
   var seriesLinked = planRunLoggerOccurrenceSeriesLinks(occurrence);
-  if (seriesLinked.length === 0) return planRunLoggerOpenOccurrence(run, occurrence, null);
-  if (typeof planProgressionSeriesFeatureEnabled !== 'function' || !planProgressionSeriesFeatureEnabled()) {
+  if (!planRunLoggerOccurrenceHasEnabledRule(occurrence)) return planRunLoggerOpenOccurrence(run, occurrence, null, startingLoads);
+  if (seriesLinked.length && (typeof planProgressionSeriesFeatureEnabled !== 'function' || !planProgressionSeriesFeatureEnabled())) {
     showToast('This Session uses a Progression series, which needs the newer version of the app. Nothing was changed.', 'error');
     return false;
   }
@@ -442,7 +446,7 @@ function planRunLoggerLaunch(run, occurrence) {
   planRunLoggerSeriesLaunchPending = token;
   var readPromise;
   try {
-    readPromise = Promise.resolve(fsPlanRunPersistence.fsPlanRunReadSeriesForOccurrence({ ownerUid: ownerAtStart, planRunId: occurrence.planRunId, occurrence: occurrence }));
+    readPromise = Promise.resolve(fsPlanRunPersistence.fsPlanRunReadReferencesForOccurrence({ ownerUid: ownerAtStart, planRunId: occurrence.planRunId, occurrence: occurrence }));
   } catch (err) {
     readPromise = Promise.reject(err);
   }
@@ -453,13 +457,15 @@ function planRunLoggerLaunch(run, occurrence) {
     // changed while the read was in flight.
     if (planRunLoggerCurrentUid() !== ownerAtStart || currentWorkout) return false;
     if (typeof planRunEndBlocksNewWorkoutForRun === 'function' && planRunEndBlocksNewWorkoutForRun(run.planRunId)) return false;
-    if (!result || result.outcome !== 'verified') {
-      showToast('This Session\u2019s Progression series values can\u2019t be confirmed right now, so it wasn\u2019t opened. Nothing was changed.', 'error');
+    if (!result || (result.outcome !== 'verified' && result.outcome !== 'noReferences')) {
+      showToast('This Session\u2019s starting values can\u2019t be confirmed right now, so it wasn\u2019t opened. Nothing was changed.', 'error');
       return false;
     }
+    var refs = result.outcome === 'verified' ? { seriesValuesByRuleId: result.seriesValuesByRuleId || null, ruleValuesByRuleId: result.ruleValuesByRuleId || null } : null;
+    var seriesVals = (refs && refs.seriesValuesByRuleId) || {};
     // FAILURE RECOMMENDATIONS: a series with an undecided miss waits for the
     // lifter's decision before its next Session opens.
-    var pendingSeries = Object.keys(result.valuesByRuleId).map(function (k) { return result.valuesByRuleId[k]; }).filter(function (v) { return v.pendingDecisionIds && v.pendingDecisionIds.length; });
+    var pendingSeries = Object.keys(seriesVals).map(function (k) { return seriesVals[k]; }).filter(function (v) { return v.pendingDecisionIds && v.pendingDecisionIds.length; });
     if (pendingSeries.length) {
       var frKinds = (pendingSeries[0].pendingDecisions || []).map(function (d) { return d.kind; });
       showToast(frKinds.indexOf('failure') === -1
@@ -468,11 +474,11 @@ function planRunLoggerLaunch(run, occurrence) {
       if (typeof planRunFailureUiOpenForRun === 'function') planRunFailureUiOpenForRun(run.planRunId);
       return false;
     }
-    return planRunLoggerOpenOccurrence(run, occurrence, result.valuesByRuleId);
+    return planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads);
   }, function () {
     if (planRunLoggerSeriesLaunchPending !== token) return false;
     planRunLoggerSeriesLaunchPending = null;
-    showToast('Couldn\u2019t load this Session\u2019s Progression series values. Check your connection and try again.', 'error');
+    showToast('Couldn\u2019t load this Session\u2019s starting values. Check your connection and try again. Nothing was changed.', 'error');
     return false;
   });
 }
@@ -540,7 +546,46 @@ function planRunLoggerSeriesValueForAssignment(a, seriesValuesByRuleId) {
   return null;
 }
 
-function planRunLoggerOpenOccurrence(run, occurrence, seriesValuesByRuleId) {
+// STARTING-LOAD RESOLUTION -- standalone Rules.
+function planRunLoggerOccurrenceHasEnabledRule(occurrence) {
+  return (occurrence.assignments || []).some(function (a) { return (a.rules || []).some(function (rl) { return rl.enabled; }); });
+}
+// A standalone Rule's own committed value for this assignment (series-
+// linked Rules are resolved by planRunLoggerSeriesValueForAssignment).
+function planRunLoggerRuleValueForAssignment(a, ruleValuesByRuleId) {
+  if (!ruleValuesByRuleId) return null;
+  for (var i = 0; i < (a.rules || []).length; i++) {
+    var rl = a.rules[i];
+    if (!rl.enabled || !Object.prototype.hasOwnProperty.call(ruleValuesByRuleId, rl.planRuleId)) continue;
+    var v = ruleValuesByRuleId[rl.planRuleId];
+    return { rule: rl, value: v, usable: v.currentValue.amount !== null && v.currentValue.unit === planRunLoggerAppWeightUnit() };
+  }
+  return null;
+}
+// The one reference an assignment resolves from: its series value when its
+// Rule is series-linked, else its standalone Rule's value, else none.
+function planRunLoggerReferenceForAssignment(a, refs) {
+  var sv = planRunLoggerSeriesValueForAssignment(a, refs ? refs.seriesValuesByRuleId : null);
+  if (sv) return { isSeries: true, rule: sv.rule, value: sv.value, usable: sv.usable };
+  var rv = planRunLoggerRuleValueForAssignment(a, refs ? refs.ruleValuesByRuleId : null);
+  return rv ? { isSeries: false, rule: rv.rule, value: rv.value, usable: rv.usable } : null;
+}
+// THE load resolution shared by the Session preview and the logger: the
+// exercise the row opens with, the prescription it runs (a series' Repeat
+// Prescription may move a different one in), and the logger sets
+// (planRunLoggerRunSets: a written weight stays, a blank fixed load takes the
+// Working Load, a %TM load comes from the Training Max, accepted reductions
+// apply). Only a reference in the app's current weight unit is used.
+function planRunLoggerResolveAssignment(a, refs) {
+  var ref = planRunLoggerReferenceForAssignment(a, refs);
+  var rowExerciseId = (ref && ref.isSeries && typeof ref.value.activeExerciseId === 'string') ? ref.value.activeExerciseId : a.exerciseId;
+  var orderedSets = (ref && ref.isSeries && ref.value.scheduleOverride) ? ref.value.scheduleOverride.orderedSets : a.orderedSets;
+  var sets = planRunLoggerRunSets(orderedSets, rowExerciseId, ref ? ref.rule : null, ref ? ref.value : null);
+  return { ref: ref, rowExerciseId: rowExerciseId, orderedSets: orderedSets, sets: sets, unitMismatch: !!(ref && ref.value.currentValue.amount !== null && !ref.usable) };
+}
+
+function planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads) {
+  var seriesValuesByRuleId = refs ? refs.seriesValuesByRuleId : null;
   var seriesResolution = {};
   var unitMismatch = false;
   // RECOMMENDED REPLACEMENTS (in-memory, per open Session; saved only in the
@@ -554,7 +599,6 @@ function planRunLoggerOpenOccurrence(run, occurrence, seriesValuesByRuleId) {
   var effectiveExerciseByAssignmentId = {}, seriesByAssignmentId = {}, recommendedByAssignmentId = {};
   var exercises = occurrence.assignments.map(function (a) {
     var sv = planRunLoggerSeriesValueForAssignment(a, seriesValuesByRuleId);
-    var activeCtx = null, progressionCtx = null;
     var rowExerciseId = a.exerciseId;
     (a.rules || []).forEach(function (rl) {
       var rec = (typeof planRunRuleEntryRecommendedIds === 'function') ? planRunRuleEntryRecommendedIds(rl) : null;
@@ -567,21 +611,18 @@ function planRunLoggerOpenOccurrence(run, occurrence, seriesValuesByRuleId) {
     effectiveExerciseByAssignmentId[a.planAssignmentId] = rowExerciseId;
     if (sv) {
       seriesResolution[a.planAssignmentId] = { planRuleId: sv.rule.planRuleId, seriesId: sv.value.seriesId, seriesName: sv.value.seriesName, valueKind: sv.value.valueKind, amount: sv.value.currentValue.amount, unit: sv.value.currentValue.unit, used: sv.usable };
-      if (sv.value.currentValue.amount !== null && !sv.usable) unitMismatch = true;
-      if (sv.usable) {
-        var holder = {}; holder[rowExerciseId] = { value: sv.value.currentValue.amount };
-        activeCtx = sv.value.valueKind === 'workingLoad' ? { workingLoads: holder } : { trainingMaxes: holder };
-        progressionCtx = { enabled: true, adjustmentType: sv.rule.adjustmentType };
-      }
     }
     // FAILURE RECOMMENDATIONS: an accepted Repeat Prescription may have moved
     // a different prescription into this Session for this series; accepted
     // reductions adjust the loads filled in below. Both come from the same
     // verified series read; the Session snapshot itself is unchanged.
-    var frOrderedSets = (sv && sv.value.scheduleOverride) ? sv.value.scheduleOverride.orderedSets : a.orderedSets;
-    // The same load resolution the decision previews use (one function, so
-    // what a preview says a set will get is what the logger fills).
-    var sets = planRunLoggerRunSets(frOrderedSets, rowExerciseId, sv ? sv.rule : null, sv ? sv.value : null).map(function (loggerSet, si) {
+    // STARTING-LOAD RESOLUTION: the ONE resolution the Session preview also
+    // uses (planRunLoggerResolveAssignment) -- series or standalone
+    // reference, same exercise, same prescription, same sets.
+    var resolved = planRunLoggerResolveAssignment(a, refs);
+    if (resolved.unitMismatch) unitMismatch = true;
+    var frOrderedSets = resolved.orderedSets;
+    var sets = resolved.sets.map(function (loggerSet, si) {
       var os = frOrderedSets[si];
       loggerSet.planSetId = os.planSetId;
       loggerSet.isPR = false;
@@ -659,7 +700,7 @@ function planRunLoggerOpenOccurrence(run, occurrence, seriesValuesByRuleId) {
   showPage('page-log');
   startWorkoutTimer();
   if (typeof awDraftBeginForCurrentWorkout === 'function') awDraftBeginForCurrentWorkout(); // ACTIVE-WORKOUT RECOVERY
-  if (unitMismatch) showToast('A Progression series value is recorded in a different weight unit than your current setting, so it was not filled in.', 'error');
+  if (unitMismatch) showToast('A starting value is recorded in a different weight unit than your current setting, so it was not filled in.', 'error');
   return true;
 }
 

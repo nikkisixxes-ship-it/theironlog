@@ -362,6 +362,12 @@ function planRunStartBuildPackage(profile, planRunId, operationId, progressionIn
 // DOM / UI layer -- everything below needs a real browser (or jsdom) realm.
 // -----------------------------------------------------------------------------
 
+// STARTING-LOAD RESOLUTION: a new starting value is entered in the
+// account's current weight unit by default (the logger fills only values in
+// that unit); the person can still choose the other unit explicitly.
+function planRunStartAppUnit() {
+  return (typeof appDb !== 'undefined' && appDb && appDb.unit === 'kg') ? 'kg' : 'lb';
+}
 function planRunStartCapabilityEnabled() {
   if (typeof window !== 'undefined' && window.__PLAN_RUN_TEST_OVERRIDE_ENABLED__ === true) return true;
   return typeof window !== 'undefined' && window.CANONICAL_PLAN_RUN_CAPABILITY_ENABLED === true;
@@ -631,14 +637,14 @@ function planRunStartOpen(templateId, ctxOverride) {
         return Object.assign({}, r, {
           exerciseName: planCanonicalGetExerciseName(r.exerciseId),
           suggestionState: progressionAvailable ? 'loading' : 'unavailable',
-          suggestion: null, amount: '', unit: 'lb', confirmed: false, initializationSource: null, deferred: false
+          suggestion: null, amount: '', unit: planRunStartAppUnit(), confirmed: false, initializationSource: null, deferred: false
         });
       }).concat(collectedSeries.series.map(function (e) {
         return {
           isSeries: true, planRuleId: 'series:' + e.seriesId, seriesId: e.seriesId, seriesName: e.seriesName,
           memberCount: e.members.length, exerciseId: e.exerciseId, adjustmentType: e.adjustmentType, kind: e.kind,
           exerciseName: planCanonicalGetExerciseName(e.exerciseId),
-          suggestionState: 'unavailable', suggestion: null, amount: '', unit: 'lb', confirmed: false, initializationSource: null, deferred: false
+          suggestionState: 'unavailable', suggestion: null, amount: '', unit: planRunStartAppUnit(), confirmed: false, initializationSource: null, deferred: false
         };
       }));
       planRunStartState = {

@@ -1184,10 +1184,13 @@ function planRunUiOpenSessionPreview(planRunId, occurrenceId) {
     // as before. Anything else -- missing, malformed, foreign or mismatched
     // series state, a failed read -- shows the existing "can't be shown
     // safely" screen rather than a possibly stale original exercise.
-    return planRunUiReadPreviewSeries(expectedUid, result.occurrence).then(function (seriesValuesByRuleId) {
+    // STARTING-LOAD RESOLUTION: the same committed references the logger
+    // reads (series values AND standalone Rule values), so the preview shows
+    // the loads the logger will fill.
+    return planRunUiReadPreviewReferences(expectedUid, result.occurrence).then(function (refs) {
       if (!planRunUiIsPreviewResponseCurrent(epoch, expectedUid)) return;
-      if (seriesValuesByRuleId === false) { planRunUiRenderSessionPreviewError(); return; }
-      planRunUiRenderSessionPreviewContent(result.run, result.occurrence, seriesValuesByRuleId);
+      if (refs === false) { planRunUiRenderSessionPreviewError(); return; }
+      planRunUiRenderSessionPreviewContent(result.run, result.occurrence, refs);
     });
   }).catch(function (err) {
     if (!planRunUiIsPreviewResponseCurrent(epoch, expectedUid)) return;
@@ -1195,29 +1198,30 @@ function planRunUiOpenSessionPreview(planRunId, occurrenceId) {
   });
 }
 
-// SESSION-PREVIEW CORRECTION -- resolves to:
-//   null  -- the Session has no series-linked Rule (render as before);
-//   { planRuleId: verified series values } -- from the logger's own read;
-//   false -- the series state could not be verified (render the safe error).
-// Only the next unfinished Session (pending/inProgress) reaches this screen;
-// for any other status the CURRENT series exercise may not be the one that
-// Session used, so a series-linked Session in any other status is refused
-// rather than guessed.
-function planRunUiReadPreviewSeries(ownerUid, occurrence) {
+// STARTING-LOAD RESOLUTION -- resolves to:
+//   null  -- no enabled Rule in this Session (render as before);
+//   { seriesValuesByRuleId, ruleValuesByRuleId } -- the logger's own read
+//            (fsPlanRunReadReferencesForOccurrence);
+//   false -- a reference could not be verified (render the safe error).
+// A series-linked Session in any status other than pending/inProgress is
+// refused, as before; a standalone-only one renders its prescriptions only.
+function planRunUiReadPreviewReferences(ownerUid, occurrence) {
+  var anyEnabled = (occurrence.assignments || []).some(function (a) { return (a.rules || []).some(function (rl) { return rl.enabled; }); });
+  if (!anyEnabled) return Promise.resolve(null);
   var linked = (occurrence.assignments || []).some(function (a) {
     return (a.rules || []).some(function (rl) { return rl.enabled && typeof planRunRuleEntrySeriesId === 'function' && planRunRuleEntrySeriesId(rl) !== null; });
   });
-  if (!linked) return Promise.resolve(null);
-  if (occurrence.status !== 'pending' && occurrence.status !== 'inProgress') return Promise.resolve(false);
-  if (typeof planRunLoggerSeriesValueForAssignment !== 'function') return Promise.resolve(false);
+  if (occurrence.status !== 'pending' && occurrence.status !== 'inProgress') return Promise.resolve(linked ? false : null);
+  if (typeof planRunLoggerResolveAssignment !== 'function') return Promise.resolve(false);
   var p;
   try {
-    p = Promise.resolve(fsPlanRunPersistence.fsPlanRunReadSeriesForOccurrence({ ownerUid: ownerUid, planRunId: occurrence.planRunId, occurrence: occurrence }));
+    p = Promise.resolve(fsPlanRunPersistence.fsPlanRunReadReferencesForOccurrence({ ownerUid: ownerUid, planRunId: occurrence.planRunId, occurrence: occurrence }));
   } catch (err) {
     return Promise.resolve(false);
   }
   return p.then(function (r) {
-    return (r && r.outcome === 'verified' && r.valuesByRuleId) ? r.valuesByRuleId : false;
+    if (r && r.outcome === 'noReferences') return null;
+    return (r && r.outcome === 'verified') ? { seriesValuesByRuleId: r.seriesValuesByRuleId || null, ruleValuesByRuleId: r.ruleValuesByRuleId || null } : false;
   }, function () { return false; });
 }
 
@@ -1240,8 +1244,9 @@ function planRunUiRenderSessionPreviewError() {
     + '<div style="padding:0 16px"><button class="btn-secondary" data-planrun-action="back">Back</button></div>';
 }
 
-function planRunUiRenderSessionPreviewContent(run, occurrence, seriesValuesByRuleId) {
-  planRunUiLastPreviewRunOccurrence = { run: run, occurrence: occurrence };
+function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
+  var seriesValuesByRuleId = refs ? refs.seriesValuesByRuleId : null;
+  planRunUiLastPreviewRunOccurrence = { run: run, occurrence: occurrence, refs: refs || null };
   var container = document.getElementById('page-run-session-preview');
   if (!container) return;
   var occInProgress = occurrence.status === 'inProgress';
@@ -1314,18 +1319,22 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, seriesValuesByRul
     frAdj.forEach(function (x) {
       html += '<div class="rsp-note" data-testid="planrun-preview-reduction">Reduced ' + (x.a.target === 'trainingMax' ? 'Training Max' : 'working loads') + ' by ' + x.a.amount + (x.a.unit === '%' ? '%' : ' ' + x.a.unit) + ' (' + x.t + ').</div>';
     });
-    (frSets || []).forEach(function (s) {
-      // planFormatSetSummary is the existing, UNMODIFIED descriptive-text
-      // formatter (app-plan.js) -- it needs only the prescribed sub-object
-      // itself, no %TM/%1RM/working-load NUMERIC resolution. No canonical
-      // equivalent of that numeric auto-fill exists or is specified
-      // anywhere traced for this feature; this slice deliberately shows
-      // descriptive text only (e.g. "70% TM × 5") and does not
-      // fabricate a numeric value. Disclosed as a stopped-and-reported gap
-      // in the implementation report, not guessed at here.
-      var summary = (typeof planFormatSetSummary === 'function') ? planFormatSetSummary(s.prescribed, false, false) : '';
-      html += '<div class="rsp-set">' + escapeHtml(summary) + '</div>';
+    // STARTING-LOAD RESOLUTION: each set shows its prescription and, when
+    // the logger will fill a weight from a committed reference, that weight
+    // -- resolved by the SAME function the logger uses
+    // (planRunLoggerResolveAssignment), so the preview never promises a
+    // load the logger will not fill.
+    var rsv = (typeof planRunLoggerResolveAssignment === 'function') ? planRunLoggerResolveAssignment(a, refs || null) : null;
+    var wlEligible = !!(rsv && rsv.ref && rsv.ref.rule.adjustmentType === 'addLoad');
+    var unitLabel = (typeof planRunLoggerAppWeightUnit === 'function') ? planRunLoggerAppWeightUnit() : '';
+    (frSets || []).forEach(function (s, si) {
+      var summary = (typeof planFormatSetSummary === 'function') ? planFormatSetSummary(s.prescribed, false, wlEligible) : '';
+      var ls = rsv && rsv.sets[si];
+      var filled = !!(ls && ls.autoFilled && ls.weight !== '');
+      html += '<div class="rsp-set" data-testid="planrun-preview-set" data-weight="' + escapeHtml(ls ? String(ls.weight) : '') + '">' + escapeHtml(summary) +
+        (filled ? ' <span class="rsp-load" data-testid="planrun-preview-load">· ' + escapeHtml(String(ls.weight)) + ' ' + escapeHtml(unitLabel) + '</span>' : '') + '</div>';
     });
+    if (rsv && rsv.unitMismatch) html += '<div class="rsp-note" data-testid="planrun-preview-unit-mismatch">' + escapeHtml((rsv.ref.value.valueKind === 'trainingMax' ? 'Training Max' : 'Working Load') + ' is recorded in ' + rsv.ref.value.currentValue.unit + ' (' + rsv.ref.value.currentValue.amount + ' ' + rsv.ref.value.currentValue.unit + '), not your current unit (' + unitLabel + '), so it is not filled in.') + '</div>';
     html += '</div>';
   });
   html += '</div>';

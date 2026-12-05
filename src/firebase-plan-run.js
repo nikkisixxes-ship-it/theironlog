@@ -2488,6 +2488,73 @@
     }
 
     // =========================================================================
+    // STARTING-LOAD RESOLUTION -- every committed progression reference a
+    // Session's enabled Rules resolve from: the series values (exactly as
+    // fsPlanRunReadSeriesForOccurrence reads them, unchanged) PLUS each
+    // standalone (not series-linked) Rule's own per-Run state document.
+    // Read-only (zero writes). Each standalone state must be a valid
+    // document of either schema version, for THIS owner/Run/Rule, naming
+    // THIS Session's assignment and exercise, and holding the value kind the
+    // Rule's adjustment uses -- otherwise the Session is refused honestly,
+    // like a series (never guessed).
+    //   { outcome: 'verified', seriesValuesByRuleId: {...} | null,
+    //     ruleValuesByRuleId: { planRuleId: { stateKind: 'rule', valueKind,
+    //       currentValue, status, needsManualReviewReason,
+    //       temporaryAdjustments, loadAdjustments, pendingDecisionIds } } }
+    //   { outcome: 'noReferences' }  -- no enabled Rule in this Session
+    //   any series failure outcome, or
+    //   { outcome: 'ruleStateMissing' | 'ruleStateMalformed' |
+    //       'ruleStateMismatch' | 'invalidInput', reason? }
+    // =========================================================================
+    async function fsPlanRunReadReferencesForOccurrence(pkg) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(pkg)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      var ownerUid = pkg.ownerUid, planRunId = pkg.planRunId, occ = pkg.occurrence;
+      if (!M('planRunIsId')(ownerUid) || !M('planRunIsId')(planRunId)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      if (!M('planRunOccurrenceDocValid')(occ) || !M('planRunOccurrenceIdentityOk')(occ, ownerUid, planRunId, occ.occurrenceId)) {
+        return { outcome: 'invalidInput', reason: 'occurrenceMalformed' };
+      }
+      var standalone = [], anyEnabled = false;
+      occ.assignments.forEach(function (a) {
+        a.rules.forEach(function (rl) {
+          if (!rl.enabled) return;
+          anyEnabled = true;
+          if (M('planRunRuleEntrySeriesId')(rl) === null) standalone.push({ assignment: a, rule: rl });
+        });
+      });
+      if (!anyEnabled) return { outcome: 'noReferences' };
+      var series = await fsPlanRunReadSeriesForOccurrence(pkg);
+      if (series.outcome !== 'verified' && series.outcome !== 'noSeries') return series;
+      var ruleValuesByRuleId = {};
+      for (var i = 0; i < standalone.length; i++) {
+        var S = standalone[i];
+        var raw;
+        try {
+          raw = await deps.getDoc(colPath(ownerUid, 'progressionState', M('planRunBuildRuleStateId')(planRunId, S.rule.planRuleId)));
+        } catch (err) { throw classifyRunTransactionFailure(err); }
+        if (!raw.exists) return { outcome: 'ruleStateMissing', reason: S.rule.planRuleId };
+        var d = raw.data;
+        if (!M('planRunProgressionStateDocValidAnyVersion')(d) || !M('planRunStateIdentityOk')(d, ownerUid, planRunId, S.rule.planRuleId)) {
+          return { outcome: 'ruleStateMalformed', reason: S.rule.planRuleId };
+        }
+        if (d.planAssignmentId !== S.assignment.planAssignmentId || d.exerciseId !== S.assignment.exerciseId ||
+            d.currentValue.kind !== M('planRunValueKindForAdjustment')(S.rule.adjustmentType)) {
+          return { outcome: 'ruleStateMismatch', reason: S.rule.planRuleId };
+        }
+        ruleValuesByRuleId[S.rule.planRuleId] = {
+          stateKind: 'rule', valueKind: d.currentValue.kind,
+          currentValue: { kind: d.currentValue.kind, amount: d.currentValue.amount, unit: d.currentValue.unit },
+          status: d.status, needsManualReviewReason: d.needsManualReviewReason,
+          temporaryAdjustments: M('planRunDeepClone')(d.temporaryAdjustments || []),
+          loadAdjustments: M('planRunDeepClone')(d.loadAdjustments || []),
+          pendingDecisionIds: (d.progressionDecisions || []).filter(function (x) { return x.status === 'pending'; }).map(function (x) { return x.decisionId; })
+        };
+      }
+      return { outcome: 'verified', seriesValuesByRuleId: series.outcome === 'verified' ? series.valuesByRuleId : null, ruleValuesByRuleId: ruleValuesByRuleId };
+    }
+
+    // =========================================================================
     // FAILURE RECOMMENDATIONS -- decision reads and the decision write.
     // =========================================================================
     // Decision times are written with the server's own time (the database
@@ -2910,6 +2977,7 @@
       fsPlanRunCheckTrainingMaxEstablishStatus: fsPlanRunCheckTrainingMaxEstablishStatus,
       fsPlanRunListUnresolvedTrainingMaxStates: fsPlanRunListUnresolvedTrainingMaxStates,
       fsPlanRunReadSeriesForOccurrence: fsPlanRunReadSeriesForOccurrence,
+      fsPlanRunReadReferencesForOccurrence: fsPlanRunReadReferencesForOccurrence,
       fsPlanRunListFailureDecisions: fsPlanRunListFailureDecisions,
       fsPlanRunReadFailureDecisionContext: fsPlanRunReadFailureDecisionContext,
       fsPlanRunDecideFailure: fsPlanRunDecideFailure,
