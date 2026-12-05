@@ -15541,7 +15541,6 @@ function planCanonicalEditorRender() {
   } else {
     saveBarBtn = '<button type="button" class="pl-save" data-testid="save-btn" ' + busyAttr + ' onclick="planUiSave()">Save Template</button>';
   }
-  var reopenLockedAttr = (st.busy || st._pendingSaveAttempt || st.recoveryChecking) ? 'disabled' : '';
   var programName = (es && es.name && es.name.trim()) ? es.name.trim() : 'Untitled Program';
 
   // ---- Field builders (every input writes through the existing setter) ----
