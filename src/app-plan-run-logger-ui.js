@@ -432,10 +432,11 @@ function planRunLoggerLaunch(run, occurrence, startingLoads) {
   // opened -- and resolves Working Load / Training Max prescriptions from them.
   // PRE-START STARTING LOADS: entries typed for another weight unit are
   // never reinterpreted -- the person is asked to check them again.
-  if (startingLoads && startingLoads.unit !== planRunLoggerAppWeightUnit()) {
-    showToast('Your weight unit changed after you entered starting loads, so they weren\u2019t used. Check them and start again. Nothing was changed.', 'error');
-    return false;
-  }
+  // START-TIME RECHECK (C1): a hand-off is checked against the current
+  // context before anything opens, and again after the asynchronous reads
+  // below. On any mismatch the workout is NOT opened and the typed entries
+  // are kept (never silently dropped, never used with other values).
+  if (startingLoads && planRunLoggerStartingLoadsFor(startingLoads, occurrence) === 'stale') return planRunLoggerRefuseStaleHandoff(startingLoads, occurrence);
   // STARTING-LOAD RESOLUTION: a Session with ANY enabled Rule -- series-
   // linked or standalone -- reads its committed references (series values
   // and standalone Rule values) every time it opens; a Session with none
@@ -461,8 +462,12 @@ function planRunLoggerLaunch(run, occurrence, startingLoads) {
     planRunLoggerSeriesLaunchPending = null;
     // Re-check what the synchronous guards above checked: the world may have
     // changed while the read was in flight.
-    if (planRunLoggerCurrentUid() !== ownerAtStart || currentWorkout) return false;
+    if (planRunLoggerCurrentUid() !== ownerAtStart) return startingLoads ? { refused: 'staleHandoff', reason: 'account' } : false;
+    if (currentWorkout) return false;
     if (typeof planRunEndBlocksNewWorkoutForRun === 'function' && planRunEndBlocksNewWorkoutForRun(run.planRunId)) return false;
+    // START-TIME RECHECK (C1): the weight unit, account generation, Run or
+    // Session may have changed while the read was in flight.
+    if (startingLoads && planRunLoggerStartingLoadsFor(startingLoads, occurrence) === 'stale') return planRunLoggerRefuseStaleHandoff(startingLoads, occurrence);
     if (!result || (result.outcome !== 'verified' && result.outcome !== 'noReferences')) {
       showToast('This Session\u2019s starting values can\u2019t be confirmed right now, so it wasn\u2019t opened. Nothing was changed.', 'error');
       return false;
@@ -628,16 +633,37 @@ function planRunLoggerStartingLoadTargets(resolved) {
 }
 // A starting-load hand-off from the Session preview is used only for the
 // SAME owner, Run, Session and weight unit it was entered for.
+// Returns null when there is no hand-off, 'stale' when there is one that no
+// longer matches (another owner, account generation, Run, Session or weight
+// unit), else the entries by assignment. 'stale' is never treated as "no
+// entries": the caller refuses to open (C1).
 function planRunLoggerStartingLoadsFor(startingLoads, occurrence) {
-  if (!startingLoads || typeof startingLoads !== 'object') return null;
-  if (startingLoads.ownerUid !== planRunLoggerCurrentUid() || startingLoads.planRunId !== occurrence.planRunId || startingLoads.occurrenceId !== occurrence.occurrenceId) return null;
-  if (startingLoads.unit !== planRunLoggerAppWeightUnit()) return null;
+  if (!startingLoads) return null;
+  if (typeof startingLoads !== 'object') return 'stale';
+  if (startingLoads.ownerUid !== planRunLoggerCurrentUid() || startingLoads.planRunId !== occurrence.planRunId || startingLoads.occurrenceId !== occurrence.occurrenceId) return 'stale';
+  if (typeof planRunUiAccountGen !== 'undefined' && startingLoads.accountGen !== undefined && startingLoads.accountGen !== planRunUiAccountGen) return 'stale';
+  if (startingLoads.unit !== planRunLoggerAppWeightUnit()) return 'stale';
   return startingLoads.byAssignmentId || null;
+}
+// C1 refusal: nothing opens, nothing is written, the entries stay (the
+// Session preview redraws them; a weight-unit change is explained there by
+// the existing unit notice). Same account only -- another account never
+// sees a message about the previous account's entries.
+function planRunLoggerRefuseStaleHandoff(startingLoads, occurrence) {
+  var sameOwner = !!(startingLoads && typeof startingLoads === 'object' && startingLoads.ownerUid === planRunLoggerCurrentUid());
+  var reason = !sameOwner ? 'account' : (startingLoads.unit !== planRunLoggerAppWeightUnit() ? 'unit' : 'context');
+  if (sameOwner) {
+    showToast(reason === 'unit'
+      ? 'Your weight unit changed while this workout was starting, so it wasn\u2019t opened and your starting loads weren\u2019t used. Check them and tap Start Workout again. Nothing was changed.'
+      : 'This workout changed while it was starting, so it wasn\u2019t opened and your starting loads weren\u2019t used. Check them and tap Start Workout again. Nothing was changed.', 'error');
+  }
+  return { refused: 'staleHandoff', reason: reason };
 }
 
 function planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads) {
   var seriesValuesByRuleId = refs ? refs.seriesValuesByRuleId : null;
   var startingByAssignment = planRunLoggerStartingLoadsFor(startingLoads, occurrence);
+  if (startingByAssignment === 'stale') return planRunLoggerRefuseStaleHandoff(startingLoads, occurrence);
   var seriesResolution = {};
   var unitMismatch = false;
   // RECOMMENDED REPLACEMENTS (in-memory, per open Session; saved only in the
@@ -1211,6 +1237,9 @@ function planRunLoggerRestoreFromDraft(finishAttempt) {
 // more license to alter than it did before.
 function planRunLoggerFinishResetForAuthChange() {
   var discardingRun = !!(currentWorkout && currentWorkout.canonicalRun);
+  // C2: a Session start still reading its values is cancelled by an account
+  // change (its late result opens nothing) and no longer holds an update.
+  planRunLoggerSeriesLaunchPending = null;
   planRunLoggerFinishState = null;
   planRunLoggerFinishCurrentOperationId = null;
   if (discardingRun) {

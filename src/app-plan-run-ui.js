@@ -213,9 +213,44 @@ function planRunUiHandlePreviewClick(event) {
       var handoff = planRunUiCollectStartingLoads(last.run, last.occurrence);
       if (handoff === false) { planRunUiRenderSessionPreviewContent(last.run, last.occurrence, last.refs); return; }
       var launched = planRunLoggerLaunch(last.run, last.occurrence, handoff);
-      Promise.resolve(launched).then(function (ok) { if (ok === true && planRunUiStartingLoadEntries && handoff && planRunUiStartingLoadEntries.key === handoff.key) planRunUiStartingLoadEntries = null; });
+      Promise.resolve(launched).then(function (ok) {
+        // Entries are cleared ONLY after a launch that actually used them.
+        if (ok === true && planRunUiStartingLoadEntries && handoff && planRunUiStartingLoadEntries.key === handoff.key) { planRunUiStartingLoadEntries = null; return; }
+        // START-TIME RECHECK (C1): refused because the context changed while
+        // starting -- nothing opened; the entries stay and the preview is
+        // redrawn (a weight-unit change is explained by the unit notice).
+        if (ok && ok.refused === 'staleHandoff' && planRunUiLastPreviewRunOccurrence === last && typeof document !== 'undefined') {
+          var pg = document.getElementById('page-run-session-preview');
+          if (pg && pg.classList.contains('active')) planRunUiRenderSessionPreviewContent(last.run, last.occurrence, last.refs);
+        }
+      });
     }
   }
+  if (action === 'clear-starting-loads') { planRunUiClearStartingLoads(); return; }
+}
+// Clear: empties every starting-load field on the shown preview (which also
+// releases the update hold, C2). Nothing is saved or changed elsewhere.
+function planRunUiClearStartingLoads() {
+  var last = planRunUiLastPreviewRunOccurrence;
+  if (!last) return;
+  var e = planRunUiStartingLoadEntriesFor(last.run, last.occurrence);
+  e.values = {}; e.errors = {}; e.unitChanged = false;
+  planRunUiRenderSessionPreviewContent(last.run, last.occurrence, last.refs);
+}
+function planRunUiStartingLoadsHaveValues(e) {
+  return !!(e && e.values && Object.keys(e.values).some(function (k) { return String(e.values[k] == null ? '' : e.values[k]).trim() !== ''; }));
+}
+// UPDATER PROTECTION (C2): typed starting loads are held against an app
+// update reload while the Session preview they belong to is on screen.
+// Released by Clear (or emptying every field), a launch that used them,
+// leaving the preview, or an account change (planRunUiResetState).
+function planRunUiStartingLoadsHeld() {
+  if (typeof document === 'undefined') return false;
+  var pg = document.getElementById('page-run-session-preview');
+  if (!pg || !pg.classList.contains('active')) return false;
+  var last = planRunUiLastPreviewRunOccurrence, e = planRunUiStartingLoadEntries;
+  if (!last || !e || e.key !== planRunUiStartingLoadKey(last.run, last.occurrence)) return false;
+  return planRunUiStartingLoadsHaveValues(e);
 }
 function planRunUiWirePreviewEvents(el) {
   if (!el || el.__planRunUiWired) return;
@@ -255,6 +290,8 @@ function planRunUiHandlePreviewInput(event) {
     var note = document.querySelector('[data-testid="planrun-starting-load-unit-changed"]');
     if (note) note.remove();
   }
+  var clr = document.querySelector('[data-testid="planrun-starting-load-clear"]');
+  if (clr) clr.hidden = !planRunUiStartingLoadsHaveValues(entries);
   if (entries.errors[aid]) {
     delete entries.errors[aid];
     var err = el.parentNode && el.parentNode.parentNode ? el.parentNode.parentNode.querySelector('[data-testid="planrun-starting-load-error"]') : null;
@@ -281,7 +318,7 @@ function planRunUiCollectStartingLoads(run, occurrence) {
   });
   if (bad) return false;
   if (!any) return null;
-  return { key: entries.key, ownerUid: planRunUiCurrentUid(), planRunId: run.planRunId, occurrenceId: occurrence.occurrenceId,
+  return { key: entries.key, ownerUid: planRunUiCurrentUid(), accountGen: planRunUiAccountGen, planRunId: run.planRunId, occurrenceId: occurrence.occurrenceId,
     unit: entries.unit, byAssignmentId: byAssignmentId };
 }
 function planRunUiOrdinal(n) { return n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : n + 'th'; }
@@ -1409,6 +1446,7 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
     if (sle.unitChanged) html += '<div class="rsp-note rsp-start-load-error" data-testid="planrun-starting-load-unit-changed">Your weight unit changed to ' + escapeHtml(sle.unit) + ', so the starting loads you typed were cleared. Enter them again in ' + escapeHtml(sle.unit) + ', or leave them empty.</div>';
   }
   html += '<div class="rsp-list" data-testid="planrun-preview-list">';
+  var anyStartingLoadField = false;
   (occurrence.assignments || []).forEach(function (a, aIndex) {
     var effectiveExerciseId = planRunUiPreviewEffectiveExerciseId(a, seriesValuesByRuleId);
     var exName = (typeof planCanonicalGetExerciseName === 'function') ? planCanonicalGetExerciseName(effectiveExerciseId) : effectiveExerciseId;
@@ -1433,6 +1471,7 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
       var sameBefore = 0, sameTotal = 0;
       (occurrence.assignments || []).forEach(function (b2, bi) { var e2 = planRunUiPreviewEffectiveExerciseId(b2, seriesValuesByRuleId); if (e2 === effectiveExerciseId) { sameTotal++; if (bi < aIndex) sameBefore++; } });
       html += planRunUiStartingLoadFieldHtml(a, exName, sameTotal > 1 ? planRunUiOrdinal(sameBefore + 1) : '', rsv.startingLoadTargets, planRunUiStartingLoadEntriesFor(run, occurrence), unitLabel);
+      anyStartingLoadField = true;
     }
     (frSets || []).forEach(function (s, si) {
       var summary = (typeof planFormatSetSummary === 'function') ? planFormatSetSummary(s.prescribed, false, wlEligible) : '';
@@ -1445,6 +1484,10 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
     html += '</div>';
   });
   html += '</div>';
+  if (anyStartingLoadField) {
+    var clrHidden = !planRunUiStartingLoadsHaveValues(planRunUiStartingLoadEntriesFor(run, occurrence));
+    html += '<div class="rsp-start-load-clear-row"><button type="button" class="rsp-start-load-clear" data-testid="planrun-starting-load-clear" data-planrun-action="clear-starting-loads"' + (clrHidden ? ' hidden' : '') + '>Clear starting loads</button></div>';
+  }
 
   container.innerHTML = html;
 }

@@ -95,6 +95,14 @@
           (planRunStartState.submitting || planRunStartState.phase === 'uncertain' ||
            (planRunStartState.phase === 'changedOnAnotherDevice' && planRunStartState.changedChoice) ||
            (planRunStartState.phase === 'confirmingValues' && document.getElementById('page-run-start') && document.getElementById('page-run-start').classList.contains('active')))) return 'start';
+      // A Session starting (its starting values being read), or optional
+      // starting loads typed on the Session preview that is on screen (C2).
+      if (typeof planRunLoggerSeriesLaunchPending !== 'undefined' && planRunLoggerSeriesLaunchPending) return 'starting';
+      if (typeof planRunUiStartingLoadsHeld === 'function' && planRunUiStartingLoadsHeld()) return 'startingLoads';
+      // A Working Load / Training Max choice or edit whose save is not
+      // resolved yet, for any account on this device (C2). The check exists
+      // only in builds that can make such saves; in others it is absent.
+      if (typeof planRunAttemptsHoldUpdate === 'function' && planRunAttemptsHoldUpdate()) return 'referenceSave';
       // Ending a Program, or setting a Training Max: in flight or unconfirmed.
       if (typeof planRunEndStateByRunId !== 'undefined' && anyPhase(planRunEndStateByRunId, ['pending', 'uncertain', 'uncertainDismissed'])) return 'saving';
       if (typeof planRunTmAttemptByKey !== 'undefined' && anyPhase(planRunTmAttemptByKey, ['pending', 'uncertain'])) return 'saving';
@@ -114,6 +122,9 @@
     planSaving: 'It will install once your program has finished saving.',
     saving: 'It will install once this save is confirmed.',
     start: 'It will install after you start or cancel this program.',
+    starting: 'It will install once this workout has opened.',
+    startingLoads: 'It will install after you start this workout, clear your starting loads or leave this screen.',
+    referenceSave: 'It will install once your Working Load or Training Max save is confirmed. Check it in Settings \u2192 Pending saves.',
     dialog: 'It will install after you close this window.',
     syncing: 'It will install once your changes have finished syncing.',
     unknown: 'Finish what you’re doing, then tap Update now.'
