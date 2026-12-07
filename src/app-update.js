@@ -97,7 +97,7 @@
            (planRunStartState.phase === 'confirmingValues' && document.getElementById('page-run-start') && document.getElementById('page-run-start').classList.contains('active')))) return 'start';
       // A Session starting (its starting values being read), or optional
       // starting loads typed on the Session preview that is on screen (C2).
-      if (typeof planRunLoggerSeriesLaunchPending !== 'undefined' && planRunLoggerSeriesLaunchPending) return 'starting';
+      if (typeof planRunLoggerLaunchPendingHeld === 'function' ? planRunLoggerLaunchPendingHeld() : (typeof planRunLoggerSeriesLaunchPending !== 'undefined' && planRunLoggerSeriesLaunchPending)) return 'starting';
       if (typeof planRunUiStartingLoadsHeld === 'function' && planRunUiStartingLoadsHeld()) return 'startingLoads';
       // A Working Load / Training Max choice or edit whose save is not
       // resolved yet, for any account on this device (C2). The check exists

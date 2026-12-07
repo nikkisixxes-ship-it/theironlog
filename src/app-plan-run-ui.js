@@ -200,7 +200,7 @@ function planRunUiHandlePreviewClick(event) {
   var btn = event.target.closest ? event.target.closest('[data-planrun-action]') : null;
   if (!btn) return;
   var action = btn.getAttribute('data-planrun-action');
-  if (action === 'back') { if (typeof planRunTmDropGate === 'function') planRunTmDropGate(); showPage('page-home'); return; }
+  if (action === 'back') { if (typeof planRunLoggerCancelPendingLaunch === 'function') planRunLoggerCancelPendingLaunch(); if (typeof planRunTmDropGate === 'function') planRunTmDropGate(); showPage('page-home'); return; }
   if (action === 'failure-decisions') { if (planRunUiLastPreviewRunOccurrence && typeof planRunFailureUiOpenForRun === 'function') planRunFailureUiOpenForRun(planRunUiLastPreviewRunOccurrence.run.planRunId); return; }
   if (action === 'open-logger') {
     // Hands the SAME already-verified run/occurrence this screen already
@@ -212,7 +212,7 @@ function planRunUiHandlePreviewClick(event) {
       var last = planRunUiLastPreviewRunOccurrence;
       var handoff = planRunUiCollectStartingLoads(last.run, last.occurrence);
       if (handoff === false) { planRunUiRenderSessionPreviewContent(last.run, last.occurrence, last.refs); return; }
-      var launched = planRunLoggerLaunch(last.run, last.occurrence, handoff);
+      var launched = planRunLoggerLaunch(last.run, last.occurrence, handoff, planRunUiLaunchContext(last));
       Promise.resolve(launched).then(function (ok) {
         // Entries are cleared ONLY after a launch that actually used them.
         if (ok === true && planRunUiStartingLoadEntries && handoff && planRunUiStartingLoadEntries.key === handoff.key) { planRunUiStartingLoadEntries = null; return; }
@@ -228,13 +228,28 @@ function planRunUiHandlePreviewClick(event) {
   }
   if (action === 'clear-starting-loads') { planRunUiClearStartingLoads(); return; }
 }
+// START CONTEXT (correction round): which preview a Start was tapped on. It
+// is current only while that same preview (same opening, account, account
+// generation, Run and Session) is still the page on screen.
+function planRunUiLaunchContext(last) {
+  return { previewEpoch: planRunUiPreviewEpoch, ownerUid: planRunUiCurrentUid(), accountGen: planRunUiAccountGen,
+    planRunId: last.run.planRunId, occurrenceId: last.occurrence.occurrenceId, last: last };
+}
+function planRunUiLaunchContextCurrent(ctx) {
+  if (!ctx || typeof document === 'undefined') return false;
+  var pg = document.getElementById('page-run-session-preview');
+  if (!pg || !pg.classList.contains('active')) return false;
+  if (ctx.previewEpoch !== planRunUiPreviewEpoch || ctx.ownerUid !== planRunUiCurrentUid() || ctx.accountGen !== planRunUiAccountGen) return false;
+  var last = planRunUiLastPreviewRunOccurrence;
+  return !!(last && last === ctx.last && last.run.planRunId === ctx.planRunId && last.occurrence.occurrenceId === ctx.occurrenceId);
+}
 // Clear: empties every starting-load field on the shown preview (which also
 // releases the update hold, C2). Nothing is saved or changed elsewhere.
 function planRunUiClearStartingLoads() {
   var last = planRunUiLastPreviewRunOccurrence;
   if (!last) return;
   var e = planRunUiStartingLoadEntriesFor(last.run, last.occurrence);
-  e.values = {}; e.errors = {}; e.unitChanged = false;
+  e.values = {}; e.units = {}; e.errors = {};
   planRunUiRenderSessionPreviewContent(last.run, last.occurrence, last.refs);
 }
 function planRunUiStartingLoadsHaveValues(e) {
@@ -264,18 +279,25 @@ function planRunUiStartingLoadKey(run, occurrence) {
 }
 function planRunUiAppUnit() { return (typeof planRunLoggerAppWeightUnit === 'function') ? planRunLoggerAppWeightUnit() : ''; }
 // The entries for THIS preview's context. A different owner/account
-// generation/Run/Session starts empty. If the weight unit changed since the
-// entries were typed, they are cleared (a number typed in one unit is never
-// reused in another) and `unitChanged` is set so the screen can say so.
+// generation/Run/Session starts empty. Each typed number keeps the unit it
+// was typed in (`units`). UNIT CHANGE (correction round): if the weight unit
+// changes, the numbers are KEPT exactly as typed, with their original unit,
+// as a stale draft -- never reinterpreted in the new unit and never cleared
+// automatically. A stale number can't be used: the person retypes it in the
+// current unit, clears it, or switches the unit back.
 function planRunUiStartingLoadEntriesFor(run, occurrence) {
-  var key = planRunUiStartingLoadKey(run, occurrence), unit = planRunUiAppUnit();
+  var key = planRunUiStartingLoadKey(run, occurrence);
   var e = planRunUiStartingLoadEntries;
-  if (!e || e.key !== key) e = planRunUiStartingLoadEntries = { key: key, unit: unit, values: {}, errors: {}, unitChanged: false };
-  if (e.unit !== unit) {
-    var hadValues = Object.keys(e.values).some(function (k) { return String(e.values[k] == null ? '' : e.values[k]).trim() !== ''; });
-    e.unit = unit; e.values = {}; e.errors = {}; e.unitChanged = hadValues; e.unitNoticeShown = false;
-  }
+  if (!e || e.key !== key) e = planRunUiStartingLoadEntries = { key: key, values: {}, units: {}, errors: {} };
   return e;
+}
+function planRunUiStartingLoadIsStale(e, aid) {
+  var raw = String(e.values[aid] == null ? '' : e.values[aid]).trim();
+  return raw !== '' && e.units[aid] !== planRunUiAppUnit();
+}
+function planRunUiStartingLoadStaleIds(e) { return Object.keys(e.values).filter(function (aid) { return planRunUiStartingLoadIsStale(e, aid); }); }
+function planRunUiStartingLoadStaleText(e, aid) {
+  return 'Typed in ' + e.units[aid] + ' before your weight unit changed to ' + planRunUiAppUnit() + ', so it can\u2019t be used. Retype it in ' + planRunUiAppUnit() + ', or clear it.';
 }
 function planRunUiHandlePreviewInput(event) {
   var el = event.target;
@@ -285,28 +307,30 @@ function planRunUiHandlePreviewInput(event) {
   var entries = planRunUiStartingLoadEntriesFor(last.run, last.occurrence);
   var aid = el.getAttribute('data-planrun-assignment-id');
   entries.values[aid] = el.value;
-  if (entries.unitChanged) {
-    entries.unitChanged = false; entries.unitNoticeShown = false;
-    var note = document.querySelector('[data-testid="planrun-starting-load-unit-changed"]');
-    if (note) note.remove();
+  entries.units[aid] = planRunUiAppUnit();       // a number typed now is in the current unit
+  var field = el.closest ? el.closest('[data-testid="planrun-starting-load"]') : null;
+  if (field) {
+    var st = field.querySelector('[data-testid="planrun-starting-load-stale"]'); if (st) st.remove();
+    var lab = field.querySelector('[data-testid="planrun-starting-load-label"]'); if (lab && lab.getAttribute('data-current-label')) lab.textContent = lab.getAttribute('data-current-label');
   }
+  if (!planRunUiStartingLoadStaleIds(entries).length) { var note = document.querySelector('[data-testid="planrun-starting-load-unit-changed"]'); if (note) note.remove(); }
   var clr = document.querySelector('[data-testid="planrun-starting-load-clear"]');
   if (clr) clr.hidden = !planRunUiStartingLoadsHaveValues(entries);
   if (entries.errors[aid]) {
     delete entries.errors[aid];
-    var err = el.parentNode && el.parentNode.parentNode ? el.parentNode.parentNode.querySelector('[data-testid="planrun-starting-load-error"]') : null;
+    var err = field ? field.querySelector('[data-testid="planrun-starting-load-error"]') : null;
     if (err) err.remove();
   }
 }
 // Validates and packages the typed starting loads for the logger. Empty
 // fields are simply left out (weights stay empty). Returns false when a
-// typed value is not a usable weight (the fields are redrawn with a
-// message), else the hand-off (or null when nothing was typed).
+// typed value is not a usable weight, or was typed in another unit (the
+// fields are redrawn with a message), else the hand-off (or null when
+// nothing was typed).
 function planRunUiCollectStartingLoads(run, occurrence) {
   var entries = planRunUiStartingLoadEntriesFor(run, occurrence);
-  // Entries typed in another unit were cleared: if the screen has not said so
-  // yet, stop here so it can (one redraw); after that, Start works as usual.
-  if (entries.unitChanged && !entries.unitNoticeShown) return false;
+  if (planRunUiStartingLoadStaleIds(entries).length) return false;
+  var unit = planRunUiAppUnit();
   var byAssignmentId = {}, any = false, bad = false;
   entries.errors = {};
   Object.keys(entries.values).forEach(function (aid) {
@@ -319,7 +343,7 @@ function planRunUiCollectStartingLoads(run, occurrence) {
   if (bad) return false;
   if (!any) return null;
   return { key: entries.key, ownerUid: planRunUiCurrentUid(), accountGen: planRunUiAccountGen, planRunId: run.planRunId, occurrenceId: occurrence.occurrenceId,
-    unit: entries.unit, byAssignmentId: byAssignmentId };
+    unit: unit, byAssignmentId: byAssignmentId };
 }
 function planRunUiOrdinal(n) { return n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : n + 'th'; }
 // One optional field for an assignment whose sets would otherwise open with
@@ -337,11 +361,14 @@ function planRunUiStartingLoadFieldHtml(a, exName, position, targets, entries, u
   if (nB && targets.workingLoadState === 'set') help += ' Sets that use your Working Load are already filled from it.';
   var val = entries.values[a.planAssignmentId] == null ? '' : entries.values[a.planAssignmentId];
   var label = 'Starting load (' + unitLabel + ') \u2014 ' + exName + (position ? ' (' + position + ')' : '');
+  var stale = planRunUiStartingLoadIsStale(entries, a.planAssignmentId);
+  var shownLabel = stale ? 'Starting load (typed in ' + entries.units[a.planAssignmentId] + ') \u2014 ' + exName + (position ? ' (' + position + ')' : '') : label;
   return '<div class="rsp-start-load" data-testid="planrun-starting-load" data-assignment-id="' + escapeHtml(a.planAssignmentId) + '">' +
-    '<label class="rsp-start-load-label"><span data-testid="planrun-starting-load-label">' + escapeHtml(label) + '</span>' +
+    '<label class="rsp-start-load-label"><span data-testid="planrun-starting-load-label" data-current-label="' + escapeHtml(label) + '">' + escapeHtml(shownLabel) + '</span>' +
     '<input type="number" inputmode="decimal" step="any" min="0" data-testid="planrun-starting-load-input" data-planrun-starting-load data-planrun-assignment-id="' + escapeHtml(a.planAssignmentId) + '" value="' + escapeHtml(String(val)) + '" placeholder="Leave empty"></label>' +
     '<div class="rsp-start-load-help" data-testid="planrun-starting-load-help">' + escapeHtml(help) + '</div>' +
     (entries.errors[a.planAssignmentId] ? '<div class="rsp-start-load-error" data-testid="planrun-starting-load-error">Enter a weight above 0, or leave it empty.</div>' : '') +
+    (stale ? '<div class="rsp-start-load-error" data-testid="planrun-starting-load-stale">' + escapeHtml(planRunUiStartingLoadStaleText(entries, a.planAssignmentId)) + '</div>' : '') +
     '</div>';
 }
 
@@ -1250,6 +1277,9 @@ function planRunUiStartSession(planRunId, occurrenceId, trainingMaxChecked) {
   if (!run || !ownerUid) return;
   if (trainingMaxChecked !== true && planRunUiTrainingMaxGate(planRunId, occurrenceId, function () { planRunUiStartSession(planRunId, occurrenceId, true); })) return;
   var epoch = ++planRunUiPreviewEpoch;
+  // START CONTEXT: opening a preview replaces any earlier one; a Start still
+  // reading its values for the earlier preview is cancelled.
+  if (typeof planRunLoggerCancelPendingLaunch === 'function') planRunLoggerCancelPendingLaunch();
   var expectedUid = ownerUid;
   var container = document.getElementById('page-run-session-preview');
   planRunUiWirePreviewEvents(container);
@@ -1292,6 +1322,9 @@ function planRunUiOpenSessionPreview(planRunId, occurrenceId) {
   if (!planRunUiCapabilityEnabled()) return;
   var ownerUid = planRunUiCurrentUid();
   var epoch = ++planRunUiPreviewEpoch;
+  // START CONTEXT: opening a preview replaces any earlier one; a Start still
+  // reading its values for the earlier preview is cancelled.
+  if (typeof planRunLoggerCancelPendingLaunch === 'function') planRunLoggerCancelPendingLaunch();
   var expectedUid = ownerUid;
   var container = document.getElementById('page-run-session-preview');
   planRunUiWirePreviewEvents(container);
@@ -1442,8 +1475,7 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
   }
   if (canOpenLogger && planRunUiStartingLoadEntries && planRunUiStartingLoadEntries.key === planRunUiStartingLoadKey(run, occurrence)) {
     var sle = planRunUiStartingLoadEntriesFor(run, occurrence);
-    if (sle.unitChanged) sle.unitNoticeShown = true;
-    if (sle.unitChanged) html += '<div class="rsp-note rsp-start-load-error" data-testid="planrun-starting-load-unit-changed">Your weight unit changed to ' + escapeHtml(sle.unit) + ', so the starting loads you typed were cleared. Enter them again in ' + escapeHtml(sle.unit) + ', or leave them empty.</div>';
+    if (planRunUiStartingLoadStaleIds(sle).length) html += '<div class="rsp-note rsp-start-load-error" data-testid="planrun-starting-load-unit-changed">Your weight unit is now ' + escapeHtml(planRunUiAppUnit()) + '. Some starting loads below were typed in another unit, so they can\u2019t be used and the workout won\u2019t start with them. They are kept as you typed them: retype them in ' + escapeHtml(planRunUiAppUnit()) + ', clear them, or switch your unit back.</div>';
   }
   html += '<div class="rsp-list" data-testid="planrun-preview-list">';
   var anyStartingLoadField = false;

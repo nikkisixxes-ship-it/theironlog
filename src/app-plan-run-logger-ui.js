@@ -402,7 +402,27 @@ function planRunLoggerBlocksEndForRun(planRunId) {
 // opening `#page-log` is entirely synchronous, local state -- no write of
 // any kind happens at launch; the first real write this whole path can
 // possibly cause is the person's own later, explicit Finish.
-function planRunLoggerLaunch(run, occurrence, startingLoads) {
+// START CONTEXT (correction round): `launchCtx` is the Session preview the
+// person tapped Start on (app-plan-run-ui.js planRunUiLaunchContext). A Start
+// that is still reading its values is cancelled when that preview is left or
+// replaced (Back, another preview, another page, an account change), and
+// IMMEDIATELY BEFORE the logger opens the context is checked again: if the
+// person is no longer on that same preview, nothing opens and nothing is
+// written. Typed starting loads stay where they were.
+function planRunLoggerLaunchContextOk(launchCtx) {
+  if (!launchCtx) return true;
+  return typeof planRunUiLaunchContextCurrent !== 'function' || planRunUiLaunchContextCurrent(launchCtx) === true;
+}
+function planRunLoggerCancelPendingLaunch() { planRunLoggerSeriesLaunchPending = null; }
+// C2: a pending Start holds app updates only while its own preview is still
+// the one on screen.
+function planRunLoggerLaunchPendingHeld() {
+  var t = planRunLoggerSeriesLaunchPending;
+  if (!t) return false;
+  if (!planRunLoggerLaunchContextOk(t.ctx)) { planRunLoggerSeriesLaunchPending = null; return false; }
+  return true;
+}
+function planRunLoggerLaunch(run, occurrence, startingLoads, launchCtx) {
   if (!planRunLoggerCapabilityEnabled()) return false;
   if (!run || !occurrence || !Array.isArray(occurrence.assignments) || occurrence.assignments.length === 0) return false;
   // LIFECYCLE-SAFETY CORRECTION, issue 3 -- opening a Run Session must never
@@ -442,6 +462,7 @@ function planRunLoggerLaunch(run, occurrence, startingLoads) {
   // and standalone Rule values) every time it opens; a Session with none
   // opens exactly as before (synchronously, nothing read).
   var seriesLinked = planRunLoggerOccurrenceSeriesLinks(occurrence);
+  if (!planRunLoggerLaunchContextOk(launchCtx)) return { refused: 'contextLeft' };
   if (!planRunLoggerOccurrenceHasEnabledRule(occurrence)) return planRunLoggerOpenOccurrence(run, occurrence, null, startingLoads);
   if (seriesLinked.length && (typeof planProgressionSeriesFeatureEnabled !== 'function' || !planProgressionSeriesFeatureEnabled())) {
     showToast('This Session uses a Progression series, which needs the newer version of the app. Nothing was changed.', 'error');
@@ -449,7 +470,7 @@ function planRunLoggerLaunch(run, occurrence, startingLoads) {
   }
   if (planRunLoggerSeriesLaunchPending) return false; // one open at a time
   var ownerAtStart = planRunLoggerCurrentUid();
-  var token = {};
+  var token = { ctx: launchCtx || null };
   planRunLoggerSeriesLaunchPending = token;
   var readPromise;
   try {
@@ -460,6 +481,8 @@ function planRunLoggerLaunch(run, occurrence, startingLoads) {
   return readPromise.then(function (result) {
     if (planRunLoggerSeriesLaunchPending !== token) return false;
     planRunLoggerSeriesLaunchPending = null;
+    // START CONTEXT: left or replaced while reading -> nothing opens.
+    if (!planRunLoggerLaunchContextOk(launchCtx)) return { refused: 'contextLeft' };
     // Re-check what the synchronous guards above checked: the world may have
     // changed while the read was in flight.
     if (planRunLoggerCurrentUid() !== ownerAtStart) return startingLoads ? { refused: 'staleHandoff', reason: 'account' } : false;
@@ -485,6 +508,8 @@ function planRunLoggerLaunch(run, occurrence, startingLoads) {
       if (typeof planRunFailureUiOpenForRun === 'function') planRunFailureUiOpenForRun(run.planRunId);
       return false;
     }
+    // START CONTEXT: checked again immediately before opening.
+    if (!planRunLoggerLaunchContextOk(launchCtx)) return { refused: 'contextLeft' };
     return planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads);
   }, function () {
     if (planRunLoggerSeriesLaunchPending !== token) return false;
@@ -654,7 +679,7 @@ function planRunLoggerRefuseStaleHandoff(startingLoads, occurrence) {
   var reason = !sameOwner ? 'account' : (startingLoads.unit !== planRunLoggerAppWeightUnit() ? 'unit' : 'context');
   if (sameOwner) {
     showToast(reason === 'unit'
-      ? 'Your weight unit changed while this workout was starting, so it wasn\u2019t opened and your starting loads weren\u2019t used. Check them and tap Start Workout again. Nothing was changed.'
+      ? 'Your weight unit changed while this workout was starting, so it wasn\u2019t opened. Your starting loads are kept as you typed them; check them before you start again. Nothing was changed.'
       : 'This workout changed while it was starting, so it wasn\u2019t opened and your starting loads weren\u2019t used. Check them and tap Start Workout again. Nothing was changed.', 'error');
   }
   return { refused: 'staleHandoff', reason: reason };
