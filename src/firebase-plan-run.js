@@ -1227,6 +1227,26 @@
               }
               var sUnresolved = !sReview && sDoc.currentValue.amount === null;
               var sDecision = null, sEstAmount = null, sEstUnit = null;
+              // FIRST-WORKOUT EVALUATION (spec 3.3 section 2): in an Approval Run an
+              // unset Working Load is EVALUATED like any other; the basis (section 2.1)
+              // becomes the value only when it is unambiguous. A Run replacement keeps
+              // its existing behaviour.
+              var sApprovalUnset = sUnresolved && frEnabled && ruleEntry.successRequiresApproval === true
+                && sDoc.valueKind === 'workingLoad' && !Object.prototype.hasOwnProperty.call(replByRuleId, rid);
+              var sBasis = null;
+              if (sApprovalUnset) {
+                // The governing (effective) prescription -- the one the evaluator uses.
+                var uGov = M('planRunGoverningRuleAndAssignment')(effectiveOccurrenceDoc, assignment.planAssignmentId, rid) || { ruleEntry: ruleEntry, assignment: assignment };
+                sBasis = M('planRunWorkingLoadBasis')(uGov.ruleEntry, uGov.assignment, pkg.workout, { evaluatedExerciseId: r.activeByRuleId[rid],
+                  tracking: M('planRunExerciseTrackingOf')(deps.exerciseTracking, r.activeByRuleId[rid] || assignment.exerciseId) }).basis;
+                var uTriple = M('planRunBuildProgressionTriple')(ruleEntry, assignment, effectiveOccurrenceDoc, pkg.workout, pkg.workoutId, r.activeByRuleId[rid], true);
+                var uValidation = M('planValidateProgressionEvaluationInput')(uTriple.rule, uTriple.evidence, uTriple.basis);
+                if (!uValidation.ok) { sReview = 'notEvaluable'; }
+                else {
+                  var uEval = M('planEvaluateCanonicalProgression')(uTriple.rule, sBasis || { kind: 'workingLoad', amount: 0, unit: M('planRunWorkoutRecordedUnit')(pkg.workout) || 'lb' }, uTriple.evidence, uTriple.basis);
+                  if (uEval.decision === 'notEvaluable') sReview = 'notEvaluable'; else sDecision = uEval;
+                }
+              }
               if (!sReview && !sUnresolved) {
                 var sTriple = M('planRunBuildProgressionTriple')(ruleEntry, assignment, effectiveOccurrenceDoc, pkg.workout, pkg.workoutId, r.activeByRuleId[rid], true);
                 var sValidation = M('planValidateProgressionEvaluationInput')(sTriple.rule, sTriple.evidence, sTriple.basis);
@@ -1253,20 +1273,28 @@
                 lastProcessedOccurrenceId: pkg.occurrenceId, lastProcessedWorkoutId: pkg.workoutId,
                 lastOperationId: pkg.operationId, lastEvaluatedAt: now
               };
+              // The established basis (first-workout evaluation), whatever the outcome.
+              var sBasisPatch = function () {
+                if (!sApprovalUnset || !sBasis) return;
+                sPatch.currentValue = sBasis; sPatch.isCurrentValueUnresolved = false; sPatch.initializationSource = 'establishedFromLoggedPerformance';
+              };
               if (sReview) {
                 sPatch.status = 'needsManualReview'; sPatch.needsManualReviewReason = sReview;
+                sBasisPatch();
                 stagedRecordWrites.push({ path: sRecPath, data: { ownerUid: pkg.ownerUid, planRunId: pkg.planRunId, planRuleId: rid, workoutId: pkg.workoutId, outcome: 'reviewed', decision: null, reviewReason: sReview, recordedAt: now } });
                 reviewedIds.push(rid);
-              } else if (!sUnresolved && sDecision.decision === 'notAttempted') {
+              } else if ((!sUnresolved || sApprovalUnset) && sDecision.decision === 'notAttempted') {
+                sBasisPatch();
                 // Neutral: value AND review status unchanged.
                 stagedRecordWrites.push({ path: sRecPath, data: { ownerUid: pkg.ownerUid, planRunId: pkg.planRunId, planRuleId: rid, workoutId: pkg.workoutId, outcome: 'notAttempted', decision: null, reviewReason: null, recordedAt: now } });
                 notAttemptedIds.push(rid);
-              } else if (!sUnresolved) {
+              } else if (!sUnresolved || sApprovalUnset) {
                 // SUCCESS APPROVAL: a pass in a Run that asks for approval
                 // records the evaluation but leaves the approved value as
                 // it is; the increase becomes a pending proposal below.
                 var sNeedsApproval = frEnabled && ruleEntry.successRequiresApproval === true && sDecision.decision === 'passed';
-                if (!sNeedsApproval) sPatch.currentValue = sDecision.nextValue;
+                if (sApprovalUnset) sBasisPatch();
+                else if (!sNeedsApproval) sPatch.currentValue = sDecision.nextValue;
                 sPatch.status = 'active'; sPatch.needsManualReviewReason = null;
                 stagedRecordWrites.push({ path: sRecPath, data: { ownerUid: pkg.ownerUid, planRunId: pkg.planRunId, planRuleId: rid, workoutId: pkg.workoutId, outcome: 'applied', decision: sDecision.decision, reviewReason: null, recordedAt: now } });
                 appliedIds.push(rid);
@@ -1335,9 +1363,12 @@
               // exercise, its fresh starting value stands and no proposal
               // or recommendation is attached to the old exercise's result.
               var frKind = null;
-              if (frEnabled && !sReview && !sUnresolved && sDecision && !Object.prototype.hasOwnProperty.call(replByRuleId, rid)) {
+              // The value a new decision is based on: the approved value or -- for a
+              // first-workout evaluation -- the basis just established.
+              var sDecisionBase = sApprovalUnset ? sBasis : sDoc.currentValue;
+              if (frEnabled && !sReview && (!sUnresolved || (sApprovalUnset && sBasis)) && sDecision && !Object.prototype.hasOwnProperty.call(replByRuleId, rid)) {
                 if (sDecision.decision === 'failed' && Object.prototype.hasOwnProperty.call(ruleEntry, 'failureRecommendation')) frKind = 'failure';
-                else if (sDecision.decision === 'passed' && ruleEntry.successRequiresApproval === true && sDecision.nextValue.amount !== sDoc.currentValue.amount) frKind = 'success';
+                else if (sDecision.decision === 'passed' && ruleEntry.successRequiresApproval === true && sDecision.nextValue.amount !== sDecisionBase.amount) frKind = 'success';
               }
               if (frKind && !sDoc.memberPrescriptions) frKind = null;
               if (frKind) {
@@ -1349,7 +1380,7 @@
                   occurrenceIndex: sDoc.memberOccurrenceIds.indexOf(pkg.occurrenceId),
                   planRuleId: rid, planAssignmentId: assignment.planAssignmentId,
                   sourceOccurrenceId: frEff.sourceOccurrenceId, orderedSets: frEff.orderedSets, evaluation: frEff.evaluation,
-                  value: sDoc.currentValue,
+                  value: sDecisionBase,
                   adjustmentsInEffect: (sDoc.temporaryAdjustments || []).concat(sDoc.loadAdjustments || []),
                   recommendation: frKind === 'failure' ? frEff.evaluation.failureRecommendation : null,
                   // The increase the governing (possibly retried) prescription
@@ -1398,6 +1429,57 @@
             var evaluatedDecision = null;
             var isUnresolved = !reviewReason && stateData.currentValue.amount === null;
             var establishedAmount = null, establishedUnit = null;
+            // FIRST-WORKOUT EVALUATION (spec 3.3 section 2): in an Approval Run an
+            // unset Working Load is evaluated; the unambiguous basis is established,
+            // the evaluation recorded, and any configured recommendation offered as a
+            // PENDING decision against that basis. Ambiguous or missing basis: the
+            // value stays unset (R1 Branch U) and the evaluation is still recorded.
+            var approvalUnset = isUnresolved && frEnabled && ruleEntry.successRequiresApproval === true && stateData.currentValue.kind === 'workingLoad';
+            if (approvalUnset) {
+              var aBasis = M('planRunWorkingLoadBasis')(ruleEntry, assignment, pkg.workout,
+                { tracking: M('planRunExerciseTrackingOf')(deps.exerciseTracking, assignment.exerciseId) }).basis;
+              var aTriple = M('planRunBuildProgressionTriple')(ruleEntry, assignment, effectiveOccurrenceDoc, pkg.workout, pkg.workoutId);
+              var aValidation = M('planValidateProgressionEvaluationInput')(aTriple.rule, aTriple.evidence, aTriple.basis);
+              var aDecision = null, aReview = null;
+              if (!aValidation.ok) aReview = 'notEvaluable';
+              else {
+                aDecision = M('planEvaluateCanonicalProgression')(aTriple.rule, aBasis || { kind: 'workingLoad', amount: 0, unit: M('planRunWorkoutRecordedUnit')(pkg.workout) || 'lb' }, aTriple.evidence, aTriple.basis);
+                if (aDecision.decision === 'notEvaluable') { aReview = 'notEvaluable'; aDecision = null; }
+              }
+              var aStatePath = colPath(pkg.ownerUid, 'progressionState', M('planRunBuildRuleStateId')(pkg.planRunId, rid));
+              var aRecPath = colPath(pkg.ownerUid, 'applications', M('planRunBuildApplicationId')(pkg.planRunId, rid, pkg.workoutId));
+              var aData = { status: aReview ? 'needsManualReview' : 'active', needsManualReviewReason: aReview, lastProcessedWorkoutId: pkg.workoutId, lastEvaluatedAt: now, updatedAt: now };
+              if (aBasis) { aData.currentValue = aBasis; aData.isCurrentValueUnresolved = false; aData.initializationSource = 'establishedFromLoggedPerformance'; }
+              var aOutcome = aReview ? 'reviewed' : (aDecision.decision === 'notAttempted' ? 'notAttempted' : 'applied');
+              if (aOutcome === 'applied' && aBasis && stateData.prescription) {
+                var aKind = null;
+                if (aDecision.decision === 'failed' && Object.prototype.hasOwnProperty.call(ruleEntry, 'failureRecommendation')) aKind = 'failure';
+                else if (aDecision.decision === 'passed' && aDecision.nextValue.amount !== aBasis.amount) aKind = 'success';
+                if (aKind) {
+                  var aPrior = Array.isArray(stateData.progressionDecisions) ? stateData.progressionDecisions : [];
+                  var aEntry = M('planRunFailureBuildPendingEntry')({
+                    kind: aKind, sequence: aPrior.length + 1, occurrenceId: pkg.occurrenceId, workoutId: pkg.workoutId, finishOperationId: pkg.operationId,
+                    occurrenceIndex: null, planRuleId: rid, planAssignmentId: assignment.planAssignmentId,
+                    sourceOccurrenceId: pkg.occurrenceId, orderedSets: stateData.prescription.orderedSets, evaluation: stateData.prescription.evaluation,
+                    value: aBasis, adjustmentsInEffect: [],
+                    recommendation: aKind === 'failure' ? ruleEntry.failureRecommendation : null,
+                    increase: aKind === 'success' ? M('planRunFailureEvaluationIncrease')(stateData.prescription.evaluation, 'workingLoad') : null,
+                    proposedValue: aKind === 'success' ? aDecision.nextValue : null,
+                    remainingOccurrenceIds: [], now: now
+                  });
+                  var aTimes = Object.assign({}, stateData.decisionTimes || {});
+                  aTimes[aEntry.decisionId] = { recordedAt: now, decidedAt: null };
+                  aData.progressionDecisions = aPrior.concat([aEntry]); aData.decisionTimes = aTimes;
+                  aData.__serverMarks = [{ id: aEntry.decisionId, field: 'recordedAt' }];
+                  frNewDecisions.push({ stateKind: 'rule', key: rid, planRuleId: rid, decisionId: aEntry.decisionId, kind: aKind });
+                }
+              }
+              stagedStateWrites.push({ path: aStatePath, ruleId: rid, data: aData });
+              stagedRecordWrites.push({ path: aRecPath, data: { ownerUid: pkg.ownerUid, planRunId: pkg.planRunId, planRuleId: rid, workoutId: pkg.workoutId, outcome: aOutcome,
+                decision: aOutcome === 'applied' ? aDecision.decision : null, reviewReason: aReview, recordedAt: now } });
+              (aOutcome === 'reviewed' ? reviewedIds : aOutcome === 'notAttempted' ? notAttemptedIds : appliedIds).push(rid);
+              continue;
+            }
             if (!reviewReason && !isUnresolved) {
               var triple = M('planRunBuildProgressionTriple')(ruleEntry, assignment, effectiveOccurrenceDoc, pkg.workout, pkg.workoutId);
               var validation = M('planValidateProgressionEvaluationInput')(triple.rule, triple.evidence, triple.basis);
@@ -2954,7 +3036,329 @@
       };
     }
 
+    // =========================================================================
+    // FIRST-WORKOUT EVALUATION: WORKING LOAD CHOICE, REFERENCE EDITS, ATTEMPT
+    // STATUS AND FENCES (spec revision 3.3 sections 3.2, 4.1-4.4, 5.2, 9.4;
+    // protocol proof revision 3, verified). No interface uses these yet.
+    //
+    // Outcomes:
+    //   committed          this send wrote the receipt (and its changes)
+    //   alreadyCommitted   a receipt for this attempt was already there
+    //   notEligible / conflict
+    //                      this send wrote a FENCE (same commit) -- the attempt
+    //                      can never commit; the caller confirms it by Check Status
+    //   alreadyFenced      a fence for this attempt was already there
+    //   integrityConflict  any other document at the operation id
+    //   invalidInput       nothing was sent
+    // A thrown error (refusal, timeout, lost acknowledgement) proves NOTHING:
+    // the caller records the attempt as Unconfirmed (spec 9.4, I9).
+    // =========================================================================
+    function headPath(ownerUid, stateKind, stateId) { return 'users/' + ownerUid + '/planProgramRunReferenceHeads/' + M('planRunHeadId')(stateKind, stateId); }
+    function refStatePath(ownerUid, stateKind, stateId) { return colPath(ownerUid, stateKind === 'rule' ? 'progressionState' : 'seriesState', stateId); }
+    // A Timestamp for a value the Rules compare with a stored Timestamp.
+    function exactTimestamp(parts) { return deps.makeTimestamp ? deps.makeTimestamp(parts.seconds, parts.nanoseconds) : { seconds: parts.seconds, nanoseconds: parts.nanoseconds }; }
+    function serverTs() { return deps.serverTimestamp ? deps.serverTimestamp() : deps.timestamp(); }
+    function attemptOf(type, pkg) { return { ownerUid: pkg.ownerUid, operationId: pkg.operationId, type: type, hash: packageHash(pkg), pkg: pkg }; }
+    function existingOutcome(doc, attempt) {
+      var c = M('planRunClassifyAttemptEvidence')(doc, attempt);
+      if (c.outcome === 'committed') return { outcome: 'alreadyCommitted', reason: c.reason };
+      if (c.outcome === 'notCommitted') return { outcome: 'alreadyFenced', reason: c.reason };
+      return { outcome: 'integrityConflict', reason: c.reason };
+    }
+    function writeFence(tx, attempt, reason) {
+      var T = M('PLAN_RUN_NEW_OPERATION_TYPES');
+      void T;
+      tx.set(colPath(attempt.ownerUid, 'operations', attempt.operationId),
+        M('planRunBuildFence')(attempt.ownerUid, attempt.operationId, attempt.hash, attempt.pkg.planRunId, attempt.type, reason, serverTs()));
+    }
+    function plainSnap(snap) { return snap.exists ? M('planRunPlainData')(snap.data) : null; }
+
+    // Read a reference for the TM / WL controls (spec 5.2): the state, its head
+    // and the expectedBefore an edit package carries.
+    async function fsPlanRunReadReferenceForEdit(input) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(input) || !M('planRunIsId')(input.ownerUid) || !M('planRunIsId')(input.stateId) || (input.stateKind !== 'rule' && input.stateKind !== 'series')) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (input.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      try {
+        return await deps.transaction(async function (tx) {
+          var s = plainSnap(await tx.get(refStatePath(input.ownerUid, input.stateKind, input.stateId)));
+          var h = plainSnap(await tx.get(headPath(input.ownerUid, input.stateKind, input.stateId)));
+          if (!s) return { outcome: 'notFound' };
+          return { outcome: 'ok', state: s, head: h, expectedBefore: M('planRunExpectedBefore')(input.stateKind, s, h) };
+        });
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+
+    // Choose your Working Load (spec 3.2).
+    async function fsPlanRunChooseWorkingLoad(pkg) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(pkg)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (pkg.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      var v = M('planRunValidateChooseWorkingLoadPackage')(pkg);
+      if (!v.ok) return { outcome: 'invalidInput', reason: v.reason };
+      var attempt = attemptOf(M('PLAN_RUN_NEW_OPERATION_TYPES').choice, pkg);
+      try {
+        return await deps.transaction(async function (tx) {
+          var opSnap = await tx.get(colPath(pkg.ownerUid, 'operations', pkg.operationId));
+          if (opSnap.exists) return existingOutcome(opSnap.data, attempt);
+          var run = plainSnap(await tx.get(colPath(pkg.ownerUid, 'runs', pkg.planRunId)));
+          var sPath = refStatePath(pkg.ownerUid, pkg.stateKind, pkg.stateId);
+          var s = plainSnap(await tx.get(sPath));
+          var hPath = headPath(pkg.ownerUid, pkg.stateKind, pkg.stateId);
+          var h = plainSnap(await tx.get(hPath));
+          var ruleId = s ? (pkg.stateKind === 'rule' ? s.planRuleId : (s.memberRuleIds || {})[s.lastProcessedOccurrenceId]) : null;
+          var record = s && M('planRunIsId')(ruleId) ? plainSnap(await tx.get(colPath(pkg.ownerUid, 'applications', M('planRunBuildApplicationId')(pkg.planRunId, ruleId, pkg.workoutId)))) : null;
+          var workout = plainSnap(await tx.get(workoutPath(pkg.ownerUid, pkg.workoutId)));
+          var occ = workout && M('planRunIsId')(workout.planOccurrenceId) ? plainSnap(await tx.get(colPath(pkg.ownerUid, 'occurrences', workout.planOccurrenceId))) : null;
+          var gov = null;
+          if (occ && s) {
+            var effOcc = pkg.stateKind === 'series' ? M('planRunFailureEffectiveOccurrence')(occ, (function () { var o = {}; o[s.seriesId] = s; return o; })()) : occ;
+            var asg = (occ.assignments || []).filter(function (a) { return (a.rules || []).some(function (rl) { return rl.planRuleId === ruleId; }); })[0];
+            gov = asg ? M('planRunGoverningRuleAndAssignment')(effOcc, asg.planAssignmentId, ruleId) : null;
+          }
+          var evaluatedExerciseId = s ? (pkg.stateKind === 'series' ? M('planRunSeriesActiveExerciseForOccurrence')(s, s.lastProcessedOccurrenceId) : (gov && gov.assignment ? gov.assignment.exerciseId : s.exerciseId)) : null;
+          var elig = M('planRunChoiceEligibility')({ run: run, state: s, stateKind: pkg.stateKind, head: h, record: record, workout: workout,
+            ruleEntry: gov && gov.ruleEntry, assignment: gov && gov.assignment, pkg: pkg,
+            tracking: M('planRunExerciseTrackingOf')(deps.exerciseTracking, evaluatedExerciseId) });
+          if (!elig.ok) {
+            // The app's own transaction fences the attempt in the same commit,
+            // so the rejection becomes definitive once a server read confirms it.
+            writeFence(tx, attempt, 'notEligible');
+            return { outcome: 'notEligible', reason: elig.reason };
+          }
+          var now = deps.timestamp();
+          var patch = { currentValue: pkg.chosen, isCurrentValueUnresolved: false, initializationSource: 'establishedFromLoggedPerformance', updatedAt: serverTs() };
+          // At most one pending decision (spec 3.2), from W's recorded evaluation,
+          // based on the chosen value.
+          var kind = null;
+          if (record.outcome === 'applied' && record.decision === 'failed' && Object.prototype.hasOwnProperty.call(gov.ruleEntry, 'failureRecommendation')) kind = 'failure';
+          var isSeries = pkg.stateKind === 'series';
+          var eff = isSeries ? M('planRunFailureEffectivePrescription')(s, occ, s.seriesId) : { sourceOccurrenceId: occ.occurrenceId, orderedSets: (s.prescription || {}).orderedSets, evaluation: (s.prescription || {}).evaluation };
+          var inc = eff.evaluation ? M('planRunFailureEvaluationIncrease')(eff.evaluation, 'workingLoad') : 0;
+          if (record.outcome === 'applied' && record.decision === 'passed' && inc) kind = 'success';
+          if (kind && (!eff.evaluation || !eff.orderedSets)) kind = null;
+          var newDecision = null;
+          if (kind) {
+            var prior = Array.isArray(s.progressionDecisions) ? s.progressionDecisions : [];
+            var entry = M('planRunFailureBuildPendingEntry')({
+              kind: kind, sequence: prior.length + 1,
+              occurrenceId: isSeries ? s.lastProcessedOccurrenceId : occ.occurrenceId,
+              workoutId: pkg.workoutId,
+              finishOperationId: isSeries ? s.lastOperationId : pkg.finishOperationId,
+              occurrenceIndex: isSeries ? s.memberOccurrenceIds.indexOf(s.lastProcessedOccurrenceId) : null,
+              planRuleId: ruleId, planAssignmentId: gov.assignment.planAssignmentId,
+              sourceOccurrenceId: eff.sourceOccurrenceId, orderedSets: eff.orderedSets, evaluation: eff.evaluation,
+              value: pkg.chosen,
+              adjustmentsInEffect: (s.temporaryAdjustments || []).concat(s.loadAdjustments || []),
+              recommendation: kind === 'failure' ? eff.evaluation.failureRecommendation : null,
+              increase: kind === 'success' ? inc : null,
+              proposedValue: kind === 'success' ? { kind: 'workingLoad', amount: Math.round((pkg.chosen.amount + inc) * 1e6) / 1e6, unit: pkg.chosen.unit } : null,
+              remainingOccurrenceIds: isSeries ? M('planRunFailureLaterMembers')(s, s.lastProcessedOccurrenceId) : [],
+              now: now
+            });
+            var times = Object.assign({}, s.decisionTimes || {});
+            times[entry.decisionId] = { recordedAt: serverTs(), decidedAt: null };
+            patch.progressionDecisions = prior.concat([entry]);
+            patch.decisionTimes = times;
+            newDecision = { stateKind: pkg.stateKind, decisionId: entry.decisionId, kind: kind };
+          }
+          var count = (h ? h.changeCount : 0) + 1;
+          var refs = M('planRunChoiceResultRefs')(pkg, count);
+          tx.update(sPath, patch);
+          tx.set(colPath(pkg.ownerUid, 'operations', pkg.operationId), M('planRunBuildNewOperationReceipt')(pkg.ownerUid, pkg.operationId, attempt.type, attempt.hash, refs, serverTs()));
+          tx.set(hPath, M('planRunBuildHead')(pkg.ownerUid, pkg.planRunId, pkg.stateKind, pkg.stateId, count, pkg.operationId, attempt.type, serverTs()));
+          return newDecision ? { outcome: 'committed', resultRefs: refs, progressionDecision: newDecision } : { outcome: 'committed', resultRefs: refs };
+        });
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+
+    // Set / edit the Training Max or Working Load (spec 5.2).
+    async function fsPlanRunEditReference(pkg) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(pkg)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (pkg.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      var v = M('planRunValidateReferenceEditPackage')(pkg);
+      if (!v.ok) return { outcome: 'invalidInput', reason: v.reason };
+      var attempt = attemptOf(M('PLAN_RUN_NEW_OPERATION_TYPES').edit, pkg);
+      try {
+        return await deps.transaction(async function (tx) {
+          var opSnap = await tx.get(colPath(pkg.ownerUid, 'operations', pkg.operationId));
+          if (opSnap.exists) return existingOutcome(opSnap.data, attempt);
+          var run = plainSnap(await tx.get(colPath(pkg.ownerUid, 'runs', pkg.planRunId)));
+          var sPath = refStatePath(pkg.ownerUid, pkg.stateKind, pkg.stateId);
+          var s = plainSnap(await tx.get(sPath));
+          var hPath = headPath(pkg.ownerUid, pkg.stateKind, pkg.stateId);
+          var h = plainSnap(await tx.get(hPath));
+          if (!run || run.status !== 'active' || !s || s.status !== 'active' || s.successRequiresApproval !== true
+            || s.planRunId !== pkg.planRunId || M('planRunReferenceIdOf')(pkg.stateKind, s) !== pkg.ruleOrSeriesId) {
+            writeFence(tx, attempt, 'notEligible');
+            return { outcome: 'notEligible', reason: !run || run.status !== 'active' ? 'runNotActive' : 'notEligible' };
+          }
+          if (!M('planRunExpectedBeforeMatches')(pkg.stateKind, s, h, pkg.expectedBefore)) {
+            writeFence(tx, attempt, 'conflict');
+            return { outcome: 'conflict', reason: 'changedSinceOpened', current: s.currentValue };
+          }
+          var count = (h ? h.changeCount : 0) + 1;
+          var refs = M('planRunEditResultRefs')(pkg, count);
+          refs.expectedUpdatedAt = exactTimestamp(refs.expectedUpdatedAt);
+          tx.update(sPath, { currentValue: pkg.newValue, isCurrentValueUnresolved: false,
+            initializationSource: s.isCurrentValueUnresolved === true ? 'manual' : s.initializationSource, updatedAt: serverTs() });
+          tx.set(colPath(pkg.ownerUid, 'operations', pkg.operationId), M('planRunBuildNewOperationReceipt')(pkg.ownerUid, pkg.operationId, attempt.type, attempt.hash, refs, serverTs()));
+          tx.set(hPath, M('planRunBuildHead')(pkg.ownerUid, pkg.planRunId, pkg.stateKind, pkg.stateId, count, pkg.operationId, attempt.type, serverTs()));
+          return { outcome: 'committed', resultRefs: M('planRunEditResultRefs')(pkg, count) };
+        });
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+
+    function attemptInputOk(input) {
+      var T = M('PLAN_RUN_NEW_OPERATION_TYPES');
+      return M('planRunIsPlainObject')(input) && M('planRunIsPlainObject')(input.pkg)
+        && [T.choice, T.edit, T.finish].indexOf(input.type) !== -1
+        && M('planRunIsId')(input.pkg.ownerUid) && M('planRunIsId')(input.pkg.operationId) && M('planRunIsId')(input.pkg.planRunId);
+    }
+
+    // Check Status for any attempt (spec 9.4): a server read of the operation
+    // id, classified by exact evidence validation against the attempt's own
+    // prepared package. A Finish receipt is then reconciled in full by the
+    // existing fsPlanRunCheckFinishStatus. Returns
+    //   { outcome: 'committed' | 'notCommitted' | 'integrityConflict' | 'unconfirmed', reason }.
+    async function fsPlanRunCheckAttemptStatus(input) {
+      disabledGate();
+      if (!attemptInputOk(input)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      var pkg = input.pkg;
+      if (pkg.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      var attempt = attemptOf(input.type, pkg);
+      var doc;
+      try {
+        // A transaction's reads go to the server (never the local cache).
+        doc = await deps.transaction(async function (tx) { var sn = await tx.get(colPath(pkg.ownerUid, 'operations', pkg.operationId)); return sn.exists ? sn.data : null; });
+      } catch (err) { return { outcome: 'unconfirmed', reason: 'unreadable', error: (err && err.code) || String(err) }; }
+      if (doc === null) return { outcome: 'unconfirmed', reason: 'noReceiptYet' };
+      var c = M('planRunClassifyAttemptEvidence')(doc, attempt);
+      if (c.outcome !== 'committed' || input.type !== M('PLAN_RUN_NEW_OPERATION_TYPES').finish) return c;
+      var fin;
+      try { fin = await fsPlanRunCheckFinishStatus(pkg); } catch (err) { return { outcome: 'unconfirmed', reason: 'unreadable', error: (err && err.code) || String(err) }; }
+      // The receipt's package hash was already matched exactly above
+      // (planRunClassifyAttemptEvidence); the existing status reconciliation
+      // re-reads the Finish by identity (it does not re-hash) and must agree.
+      var sortedRefs = function (r) { var o = M('planRunPlainData')(r || {}); Object.keys(o).forEach(function (k) { if (Array.isArray(o[k])) o[k] = o[k].slice().sort(); }); return M('planRunCanonicalJson')(o); };
+      if (fin.outcome === 'alreadyCommitted' && sortedRefs(fin.resultRefs) === sortedRefs(doc.resultRefs)) return { outcome: 'committed', reason: 'receiptReconciled' };
+      return { outcome: 'integrityConflict', reason: 'finishReceiptNotReconciled', detail: fin.outcome + (fin.reason ? ':' + fin.reason : '') };
+    }
+
+    // Stop this save (spec 9.4): fence the operation id so the attempt can
+    // never commit. Idempotent: an existing document is classified instead.
+    async function fsPlanRunFenceAttempt(input) {
+      disabledGate();
+      if (!attemptInputOk(input) || M('PLAN_RUN_FENCE_REASONS').indexOf(input.reason) === -1) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      var pkg = input.pkg;
+      if (pkg.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      var attempt = attemptOf(input.type, pkg);
+      try {
+        return await deps.transaction(async function (tx) {
+          var opSnap = await tx.get(colPath(pkg.ownerUid, 'operations', pkg.operationId));
+          if (opSnap.exists) return existingOutcome(opSnap.data, attempt);
+          writeFence(tx, attempt, input.reason);
+          return { outcome: 'fenced', reason: input.reason };
+        });
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+    function fsPlanRunAttemptPackageHash(pkg) { return packageHash(pkg); }
+
+    // RELEASE B -- which Working Loads of a Run can be chosen after a workout
+    // (spec 3.1), for the screens. Display only: the choice itself re-checks
+    // everything in its own transaction (fsPlanRunChooseWorkingLoad).
+    // input: { ownerUid, planRunId, occurrenceIds } (the Run's known Sessions)
+    // Returns { outcome: 'verified', choices: [{ stateKind, stateId, ruleOrSeriesId,
+    //   exerciseId, seriesName, workoutId, occurrenceId, finishOperationId (series:
+    //   the state's lastOperationId; standalone: W's single committed Finish
+    //   receipt, or null), choices: [{kind, amount, unit}] }] }.
+    async function fsPlanRunListWorkingLoadChoices(input) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(input) || !M('planRunIsId')(input.ownerUid) || !M('planRunIsId')(input.planRunId) || !Array.isArray(input.occurrenceIds)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (input.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      var ownerUid = input.ownerUid, planRunId = input.planRunId;
+      try {
+        var runRaw = await deps.getDoc(colPath(ownerUid, 'runs', planRunId));
+        if (!runRaw.exists || !M('planRunDocValid')(runRaw.data) || runRaw.data.ownerUid !== ownerUid) return { outcome: 'runUnavailable' };
+        var run = runRaw.data;
+        var occIds = input.occurrenceIds.concat(run.remainingOccurrenceIds).filter(function (o, i, arr) { return M('planRunIsId')(o) && arr.indexOf(o) === i; });
+        var targets = {}, occCache = {};
+        for (var i = 0; i < occIds.length; i++) {
+          var oRaw = await deps.getDoc(colPath(ownerUid, 'occurrences', occIds[i]));
+          if (!oRaw.exists || !M('planRunOccurrenceDocValid')(oRaw.data) || !M('planRunOccurrenceIdentityOk')(oRaw.data, ownerUid, planRunId, occIds[i])) continue;
+          occCache[occIds[i]] = oRaw.data;
+          oRaw.data.assignments.forEach(function (a) {
+            a.rules.forEach(function (rl) {
+              if (!rl.enabled || rl.successRequiresApproval !== true || rl.adjustmentType !== 'addLoad') return;
+              var sid = M('planRunRuleEntrySeriesId')(rl);
+              var t = sid !== null ? { stateKind: 'series', key: sid, ruleOrSeriesId: sid } : { stateKind: 'rule', key: rl.planRuleId, ruleOrSeriesId: rl.planRuleId };
+              targets[t.stateKind + ':' + t.key] = t;
+            });
+          });
+        }
+        var out = [];
+        var keys = Object.keys(targets);
+        for (var k = 0; k < keys.length; k++) {
+          var t = targets[keys[k]];
+          var sPath = frStatePath(ownerUid, planRunId, t.stateKind, t.key);
+          var sRaw = await deps.getDoc(sPath);
+          if (!sRaw.exists || !frStateValid(t.stateKind, sRaw.data, ownerUid, planRunId, t.key)) continue;
+          var s = M('planRunPlainData')(sRaw.data);
+          if (s.isCurrentValueUnresolved !== true || s.successRequiresApproval !== true || !s.currentValue || s.currentValue.kind !== 'workingLoad' || !M('planRunIsId')(s.lastProcessedWorkoutId)) continue;
+          var stateId = sPath.split('/').pop();
+          var W = s.lastProcessedWorkoutId;
+          var hRaw = await deps.getDoc(headPath(ownerUid, t.stateKind, stateId));
+          var wRaw = await deps.getDoc(workoutPath(ownerUid, W));
+          var workout = wRaw.exists ? M('planRunPlainData')(wRaw.data) : null;
+          var occId = workout && M('planRunIsId')(workout.planOccurrenceId) ? workout.planOccurrenceId : null;
+          var occ = occId ? occCache[occId] : null;
+          if (occId && !occ) { var o2 = await deps.getDoc(colPath(ownerUid, 'occurrences', occId)); occ = o2.exists ? o2.data : null; }
+          var ruleId = t.stateKind === 'rule' ? s.planRuleId : (s.memberRuleIds || {})[s.lastProcessedOccurrenceId];
+          var recRaw = M('planRunIsId')(ruleId) ? await deps.getDoc(colPath(ownerUid, 'applications', M('planRunBuildApplicationId')(planRunId, ruleId, W))) : { exists: false };
+          var gov = null;
+          if (occ) {
+            var effOcc = t.stateKind === 'series' ? M('planRunFailureEffectiveOccurrence')(occ, (function () { var o = {}; o[s.seriesId] = s; return o; })()) : occ;
+            var asg = (occ.assignments || []).filter(function (a) { return (a.rules || []).some(function (rl) { return rl.planRuleId === ruleId; }); })[0];
+            gov = asg ? M('planRunGoverningRuleAndAssignment')(effOcc, asg.planAssignmentId, ruleId) : null;
+          }
+          var evaluatedExerciseId = t.stateKind === 'series' ? M('planRunSeriesActiveExerciseForOccurrence')(s, s.lastProcessedOccurrenceId) : (gov && gov.assignment ? gov.assignment.exerciseId : s.exerciseId);
+          // CORRECTION ROUND: a standalone Rule's choice names W's Finish. Its id
+          // comes from the committed Finish receipt for W on the server (the
+          // only one for W, matching this owner, Run and Session) -- so any
+          // device can offer it, not only the one that finished the workout.
+          var finishOpId = t.stateKind === 'series' && M('planRunIsId')(s.lastOperationId) ? s.lastOperationId : null;
+          if (t.stateKind === 'rule' && typeof deps.queryFinishReceiptsForWorkout === 'function') {
+            var recs = (await deps.queryFinishReceiptsForWorkout(ownerUid, W)).filter(function (d) {
+              var x = d.data || {};
+              return x.outcome === 'committed' && d.id === x.operationId && M('planRunOperationIdentityOk')(x, ownerUid, d.id, 'runFinish') &&
+                M('planRunIsPlainObject')(x.resultRefs) && x.resultRefs.workoutId === W && x.resultRefs.planRunId === planRunId && x.resultRefs.occurrenceId === occId;
+            });
+            if (recs.length === 1) finishOpId = recs[0].id;
+          }
+          var offer = M('planRunChoiceOffer')({ run: run, state: s, stateKind: t.stateKind, head: hRaw.exists ? M('planRunPlainData')(hRaw.data) : null,
+            record: recRaw.exists ? M('planRunPlainData')(recRaw.data) : null, workout: workout, ruleEntry: gov && gov.ruleEntry, assignment: gov && gov.assignment,
+            tracking: M('planRunExerciseTrackingOf')(deps.exerciseTracking, evaluatedExerciseId),
+            pkg: { planRunId: planRunId, ruleOrSeriesId: t.ruleOrSeriesId, workoutId: W, expectedHeadChangeCount: 0 } });
+          if (!offer.ok) continue;
+          out.push({ stateKind: t.stateKind, stateId: stateId, ruleOrSeriesId: t.ruleOrSeriesId, exerciseId: evaluatedExerciseId, seriesName: t.stateKind === 'series' ? s.seriesName : null,
+            workoutId: W, occurrenceId: occId, finishOperationId: finishOpId,
+            evaluation: recRaw.exists ? { outcome: recRaw.data.outcome, decision: recRaw.data.decision || null } : null, choices: offer.choices });
+        }
+        return { outcome: 'verified', choices: out };
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+
     return Object.freeze({
+      // FIRST-WORKOUT EVALUATION (spec revision 3.3): choice, edits, attempt
+      // status and fences. No interface uses these yet.
+      fsPlanRunReadReferenceForEdit: fsPlanRunReadReferenceForEdit,
+      fsPlanRunChooseWorkingLoad: fsPlanRunChooseWorkingLoad,
+      fsPlanRunEditReference: fsPlanRunEditReference,
+      fsPlanRunCheckAttemptStatus: fsPlanRunCheckAttemptStatus,
+      fsPlanRunFenceAttempt: fsPlanRunFenceAttempt,
+      fsPlanRunAttemptPackageHash: fsPlanRunAttemptPackageHash,
+      fsPlanRunListWorkingLoadChoices: fsPlanRunListWorkingLoadChoices,
       fsPlanRunPreflightStart: fsPlanRunPreflightStart, fsPlanRunStart: fsPlanRunStart, fsPlanRunCheckStartStatus: fsPlanRunCheckStartStatus,
       fsPlanRunPreflightFinish: fsPlanRunPreflightFinish, fsPlanRunFinish: fsPlanRunFinish, fsPlanRunCheckFinishStatus: fsPlanRunCheckFinishStatus,
       fsPlanRunPreflightEnd: fsPlanRunPreflightEnd, fsPlanRunEnd: fsPlanRunEnd, fsPlanRunCheckEndStatus: fsPlanRunCheckEndStatus,
@@ -3000,6 +3404,17 @@
     return {
       currentUid: function () { return (typeof auth !== 'undefined' && auth.currentUser && auth.currentUser.uid) || null; },
       timestamp: function () { return root.firebase.firestore.Timestamp.now(); },
+      // FIRST-WORKOUT EVALUATION: an exact Timestamp (expectedUpdatedAt).
+      makeTimestamp: function (seconds, nanoseconds) { return new root.firebase.firestore.Timestamp(seconds, nanoseconds); },
+      // FIRST-WORKOUT EVALUATION (spec 2.1 item 4): the evaluated exercise's
+      // tracking, from the same exercise library the logger uses to decide
+      // whether the weight column is added weight (getExercise). A library
+      // entry with no tracking field is Weight + Reps (statsLoadKind).
+      // Unknown exercise -> null (no basis is inferred).
+      exerciseTracking: function (exerciseId) {
+        var ex = typeof root.getExercise === 'function' ? root.getExercise(exerciseId) : null;
+        return ex ? (ex.tracking || 'weight_reps') : null;
+      },
       // PROGRESSION SERIES FOUNDATION: used only for series-state writes and
       // the receipt of a Finish that updates a series (see fsPlanRunStart/
       // fsPlanRunFinish), so the amended Rules can bind them to one request.
@@ -3120,6 +3535,14 @@
           lastCursor = M('planRunEncodeUnresolvedTrainingMaxCursor')({ ownerUid: ownerUid, createdAtTimestamp: last.data.createdAt, documentId: last.id });
         }
         return { docs: pageDocs, hasMore: hasMore, lastCursor: lastCursor };
+      },
+      // CORRECTION ROUND (Release B): the committed Finish receipt(s) that name
+      // a workout -- existing server evidence, read-only (one equality query on
+      // the receipt's own resultRefs.workoutId; at most 5 documents).
+      queryFinishReceiptsForWorkout: async function (ownerUid, workoutId) {
+        var col = db.collection('users').doc(ownerUid).collection(M('PLAN_RUN_COLLECTIONS').operations);
+        var snap = await col.where('resultRefs.workoutId', '==', workoutId).limit(5).get();
+        return snap.docs.map(function (d) { return { id: d.id, data: d.data() }; });
       },
       encodeUnresolvedTrainingMaxCursor: function (fields) { return M('planRunEncodeUnresolvedTrainingMaxCursor')(fields); },
       decodeUnresolvedTrainingMaxCursor: function (cursor, ownerUid) { return M('planRunDecodeUnresolvedTrainingMaxCursor')(cursor, ownerUid); }

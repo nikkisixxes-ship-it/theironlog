@@ -360,6 +360,13 @@ function planRunFailurePlanResponse(ctx, response) {
   var target = planRunFailureTarget(action);
   var value = state.currentValue;
   if (value.amount === null) return { ok: false, reason: 'valueUnresolved', message: 'This series doesn’t have an approved value yet, so there is nothing to reduce. Choose another response.' };
+  // R4 (spec revision 3.3 section 4): a reduction is planned against the value
+  // the miss was evaluated with. If the approved value has changed since then
+  // (an edit, or a choice), the item is outdated and the Rules refuse it too.
+  var vae = entry.valueAtEvaluation;
+  if (!vae || vae.kind !== value.kind || vae.amount !== value.amount || vae.unit !== value.unit) {
+    return { ok: false, reason: 'outdated', message: 'Your approved ' + (value.kind === 'trainingMax' ? 'Training Max' : 'Working Load') + ' has changed since this recommendation was made (' + (vae && vae.amount !== null ? planRunFailureFormatValue(vae) : 'not set') + ' → ' + planRunFailureFormatValue(value) + '), so it is out of date. Choose another response.' };
+  }
   if (target === 'trainingMax' && state.valueKind !== 'trainingMax') return { ok: false, reason: 'noTrainingMax', message: 'This series progresses a Working Load, so there is no Training Max to reduce. Choose another response.' };
   var pct = /Percent$/.test(action);
   var amt = response.amount;

@@ -190,6 +190,7 @@ function planRunUiHandleHomeSectionClick(event) {
   // VISUAL-ALIGNMENT CORRECTION: the card's ••• opens the shared dropdown.
   else if (action === 'open-menu') { planRunUiOpenRunMenu(btn, btn.getAttribute('data-planrun-run-id')); }
   else if (action === 'failure-decisions') { if (typeof planRunFailureUiOpenForRun === 'function') planRunFailureUiOpenForRun(btn.getAttribute('data-planrun-run-id')); }
+  else if (action === 'wl-choice') { if (typeof planRunChoiceUiOpenForRun === 'function') planRunChoiceUiOpenForRun(btn.getAttribute('data-planrun-run-id')); }
 }
 function planRunUiWireHomeSectionEvents(el) {
   if (!el || el.__planRunUiWired) return;
@@ -592,6 +593,8 @@ function planRunUiResetState() {
   planRunUiLastPreviewRunOccurrence = null;
   planRunUiStartingLoadEntries = null;
   planRunUiAccountGen++;
+  if (typeof planRunChoiceUiResetForAuthChange === 'function') planRunChoiceUiResetForAuthChange();
+  if (typeof planRunPendingSaves !== 'undefined') { planRunPendingSaves.epoch++; planRunPendingSaves.items = []; planRunPendingSaves.loaded = false; planRunPendingSaves.message = null; }
   planRunUiMenuRunId = null;
   var previewEl = (typeof document !== 'undefined') ? document.getElementById('page-run-session-preview') : null;
   if (previewEl) previewEl.innerHTML = '';
@@ -991,6 +994,18 @@ function planRunUiRenderRunCard(run, dotsHtml) {
       var frBtnText = frKindsPending.length > 1 ? 'Decisions needed' : (frKindsPending[0] === 'success' ? 'Approve progression increase' : 'Decision needed after a miss');
       extra += '<button type="button" class="btn fr-card-btn" data-testid="planrun-decision-needed" data-planrun-action="failure-decisions" data-planrun-run-id="' + runIdAttr + '">' + frBtnText + '</button>';
     }
+  }
+
+  // RELEASE B: a Working Load still waiting to be chosen (optional).
+  if (typeof planRunChoiceUiEnsureCount === 'function') {
+    planRunChoiceUiEnsureCount(run.planRunId, planRunUiListEpoch);
+    if (planRunChoiceUiPendingCount(run.planRunId) > 0) {
+      extra += '<button type="button" class="btn fr-card-btn" data-testid="planrun-wl-choice-btn" data-planrun-action="wl-choice" data-planrun-run-id="' + runIdAttr + '">Choose your Working Load</button>';
+    }
+  }
+  // RELEASE B -- LEGACY RUNS (spec 6): started before progression approvals.
+  if (detail && detail.occurrence && planRunUiIsLegacyOccurrence(detail.occurrence)) {
+    extra += '<div data-testid="planrun-legacy-note" style="font-size:13px;color:var(--text2)">Started before progression approvals. To use current progression rules, End this Program and start it again from PLAN.</div>';
   }
 
   var cardAttrs = 'data-testid="planrun-carousel-card" data-carousel-key="' + escapeHtml('run:' + run.planRunId) + '" data-planrun-run-id="' + runIdAttr + '"';
@@ -1522,4 +1537,461 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
   }
 
   container.innerHTML = html;
+}
+
+// =============================================================================
+// RELEASE B -- "Choose your Working Load" (spec 3.1-3.3), Settings "Pending
+// saves" (spec 9.4 / 9.6) and the legacy Run note (spec 6).
+//
+// The choice is OPTIONAL: it appears after a first workout whose sets used
+// different weights (Strict / Volume), and later from the Program's TRAIN
+// card while it is still available. "Leave unset" writes nothing; skipping
+// never blocks training (the next workout simply sets it, as before). Each
+// choice is ONE separate request (never combined with a Finish), sent
+// through the attempt layer: stored first, then sent; a refusal, timeout or
+// missing receipt is "Unconfirmed", never "Not saved".
+// =============================================================================
+var planRunChoiceUi = { phase: 'idle', planRunId: null, items: [], index: 0, attempt: null, message: null, epoch: 0, afterDecisions: false, finishOpByWorkout: {}, countByRun: {}, countEpochByRun: {} };
+function planRunChoiceUiContainer() { return document.getElementById('page-run-wl-choice'); }
+function planRunChoiceUiKnownOccurrenceIds(planRunId) {
+  return (typeof planRunFailureUiKnownOccurrenceIds === 'function') ? planRunFailureUiKnownOccurrenceIds(planRunId) : [];
+}
+function planRunChoiceUiAvailable() {
+  return typeof fsPlanRunPersistence !== 'undefined' && !!fsPlanRunPersistence.fsPlanRunListWorkingLoadChoices && typeof planRunAttemptsApi === 'function';
+}
+// The standalone Rule's choice needs W's Finish operation id. CORRECTION
+// ROUND: the listing now recovers it from W's committed Finish receipt on the
+// server, so every device can offer it; this Finish or the device's attempt
+// store are used only as a fallback (an entry with none is not offered).
+function planRunChoiceUiFillFinishOps(items) {
+  var api = planRunAttemptsApi(); var uidNow = planRunUiCurrentUid();
+  var need = items.filter(function (it) { return !it.finishOperationId && !planRunChoiceUi.finishOpByWorkout[it.workoutId]; });
+  if (!need.length || !api) return Promise.resolve(items);
+  return api.storeFor(uidNow).then(function (st) { return st.all(); }).then(function (all) {
+    all.forEach(function (r) { if (r.type === 'runFinish' && r.phase === 'committed' && r.pkg && r.pkg.workoutId) planRunChoiceUi.finishOpByWorkout[r.pkg.workoutId] = r.operationId; });
+    return items;
+  }, function () { return items; });
+}
+function planRunChoiceUiList(planRunId, extraOccurrenceIds) {
+  var uidNow = planRunUiCurrentUid();
+  var occ = planRunChoiceUiKnownOccurrenceIds(planRunId).concat(extraOccurrenceIds || []);
+  return Promise.resolve(fsPlanRunPersistence.fsPlanRunListWorkingLoadChoices({ ownerUid: uidNow, planRunId: planRunId, occurrenceIds: occ })).then(function (r) {
+    if (!r || r.outcome !== 'verified') return null;
+    return planRunChoiceUiFillFinishOps(r.choices).then(function (items) {
+      return items.map(function (it) { return Object.assign({}, it, { finishOperationId: it.finishOperationId || planRunChoiceUi.finishOpByWorkout[it.workoutId] || null }); })
+        .filter(function (it) { return !!it.finishOperationId; });
+    });
+  });
+}
+// Called by the logger right after a Finish is confirmed (screen visible).
+// Returns true when the choice screen was opened.
+function planRunChoiceUiAfterFinish(pkg, result) {
+  if (!planRunChoiceUiAvailable()) return Promise.resolve(false);
+  planRunChoiceUi.finishOpByWorkout[pkg.workoutId] = pkg.operationId;
+  var hasDecisions = !!(result && Array.isArray(result.progressionDecisions) && result.progressionDecisions.length);
+  return planRunChoiceUiList(pkg.planRunId, [pkg.occurrenceId]).then(function (items) {
+    items = (items || []).filter(function (it) { return it.workoutId === pkg.workoutId; });
+    if (!items.length) return false;
+    planRunChoiceUi.returnPage = null;
+    planRunChoiceUiOpen(pkg.planRunId, items, hasDecisions);
+    return true;
+  }, function () { return false; });
+}
+function planRunChoiceUiOpenForRun(planRunId) {
+  if (!planRunChoiceUiAvailable()) return;
+  planRunChoiceUi.returnPage = null;
+  var epoch = ++planRunChoiceUi.epoch;
+  planRunChoiceUi.phase = 'loading'; planRunChoiceUi.planRunId = planRunId; planRunChoiceUi.items = []; planRunChoiceUi.message = null;
+  planRunChoiceUiWire(); showPage('page-run-wl-choice'); planRunChoiceUiRender();
+  planRunChoiceUiList(planRunId, []).then(function (items) {
+    if (epoch !== planRunChoiceUi.epoch) return;
+    if (!items) { planRunChoiceUi.phase = 'error'; planRunChoiceUiRender(); return; }
+    planRunChoiceUi.items = items; planRunChoiceUi.index = 0; planRunChoiceUi.phase = items.length ? 'choose' : 'none'; planRunChoiceUiRender();
+  }, function () { if (epoch === planRunChoiceUi.epoch) { planRunChoiceUi.phase = 'error'; planRunChoiceUiRender(); } });
+}
+function planRunChoiceUiOpen(planRunId, items, afterDecisions) {
+  ++planRunChoiceUi.epoch;
+  Object.assign(planRunChoiceUi, { phase: 'choose', planRunId: planRunId, items: items, index: 0, attempt: null, message: null, afterDecisions: !!afterDecisions });
+  planRunChoiceUiWire(); showPage('page-run-wl-choice'); planRunChoiceUiRender();
+}
+function planRunChoiceUiWire() {
+  var el = planRunChoiceUiContainer();
+  if (!el || el.__wlcWired) return;
+  el.addEventListener('click', planRunChoiceUiHandleClick);
+  el.__wlcWired = true;
+}
+function planRunChoiceUiHandleClick(event) {
+  var btn = event.target.closest ? event.target.closest('[data-wlc-action]') : null;
+  if (!btn || btn.disabled) return;
+  var a = btn.getAttribute('data-wlc-action');
+  if (a === 'choose') planRunChoiceUiChoose(Number(btn.getAttribute('data-wlc-index')));
+  else if (a === 'skip' || a === 'next') planRunChoiceUiNext();
+  else if (a === 'check') planRunChoiceUiAttemptAction('checkStatus');
+  else if (a === 'retry') planRunChoiceUiAttemptAction('retry');
+  else if (a === 'stop') planRunChoiceUiAttemptAction('stop');
+  else if (a === 'decide') { if (typeof planRunFailureUiOpenForRun === 'function') planRunFailureUiOpenForRun(planRunChoiceUi.planRunId); }
+  else if (a === 'back') { planRunChoiceUi.phase = 'idle'; planRunChoiceUiReturn(); }
+}
+function planRunChoiceUiNext() {
+  var st = planRunChoiceUi;
+  st.attempt = null; st.message = null;
+  if (st.index + 1 < st.items.length) { st.index++; st.phase = 'choose'; planRunChoiceUiRender(); return; }
+  st.phase = 'idle';
+  if (st.afterDecisions && typeof planRunFailureUiOpenForRun === 'function') { planRunChoiceUi.returnPage = null; planRunFailureUiOpenForRun(st.planRunId); return; }
+  planRunChoiceUiReturn();
+}
+function planRunChoiceUiChoose(i) {
+  var st = planRunChoiceUi, it = st.items[st.index];
+  if (!it || st.phase !== 'choose' || !it.choices[i]) return;
+  var api = planRunAttemptsApi();
+  if (!api) { st.phase = 'blocked'; planRunChoiceUiRender(); return; }
+  var epoch = st.epoch;
+  st.phase = 'saving'; st.chosen = it.choices[i]; planRunChoiceUiRender();
+  api.prepareChoice({ planRunId: st.planRunId, stateKind: it.stateKind, stateId: it.stateId, ruleOrSeriesId: it.ruleOrSeriesId, workoutId: it.workoutId,
+    finishOperationId: it.finishOperationId, chosen: it.choices[i] }).then(function (a) {
+    if (typeof planRunAttemptsRefreshHold === 'function') planRunAttemptsRefreshHold();
+    return api.send(a);
+  }, function (err) {
+    if (err && err.code === 'unresolvedAttemptExists' && err.attempt) return err.attempt;   // an earlier choice for this Working Load is still unresolved: show it
+    return { phase: 'blocked', reason: 'storeUnavailable' };
+  }).then(function (r) { if (epoch === planRunChoiceUi.epoch) planRunChoiceUiShowOutcome(r); });
+}
+function planRunChoiceUiAttemptAction(kind) {
+  var st = planRunChoiceUi, api = planRunAttemptsApi();
+  if (!st.attempt || !api) return;
+  var epoch = st.epoch, a = st.attempt;
+  st.phase = 'saving'; planRunChoiceUiRender();
+  Promise.resolve(kind === 'checkStatus' ? api.checkStatus(a) : kind === 'stop' ? api.stop(a) : api.retry(a)).then(function (r) {
+    if (epoch === planRunChoiceUi.epoch) planRunChoiceUiShowOutcome(r && r.phase === 'blocked' ? Object.assign({}, a, { phase: a.phase, storeBlocked: true }) : r, kind);
+  }, function () { if (epoch === planRunChoiceUi.epoch) planRunChoiceUiShowOutcome(Object.assign({}, a, { storeBlocked: true }), kind); });
+}
+function planRunChoiceUiShowOutcome(r, kind) {
+  var st = planRunChoiceUi;
+  if (typeof planRunAttemptsRefreshHold === 'function') planRunAttemptsRefreshHold();
+  if (!r || (r.phase === 'blocked' && !r.pkg)) { st.phase = 'blocked'; planRunChoiceUiRender(); return; }
+  st.attempt = r.pkg ? r : st.attempt;
+  st.lastAction = kind || 'send';
+  if (r.phase === 'committed') {
+    st.phase = 'saved';
+    st.newDecision = !!r.progressionDecision;
+    if (st.newDecision) st.afterDecisions = true;
+    if (typeof planRunFailureUi !== 'undefined' && planRunFailureUi.countEpochByRun) delete planRunFailureUi.countEpochByRun[st.planRunId];
+    delete planRunChoiceUi.countEpochByRun[st.planRunId];
+  } else if (r.phase === 'notCommitted') st.phase = 'notSaved';
+  else if (r.phase === 'integrityConflict') st.phase = 'needsReview';
+  else st.phase = 'unconfirmed';
+  st.storeBlocked = !!r.storeBlocked || !!r.storeError;
+  planRunChoiceUiRender();
+}
+function planRunChoiceUiNotSavedText(reason) {
+  if (reason === 'userStopped') return 'you stopped this save.';
+  if (reason === 'conflict' || reason === 'changedSinceOpened') return 'it changed elsewhere.';
+  return 'it is no longer available (for example, the Working Load was set or a later workout used it).';
+}
+function planRunChoiceUiRender() {
+  var el = planRunChoiceUiContainer();
+  if (!el) return;
+  var st = planRunChoiceUi, esc = escapeHtml;
+  var h = '<div class="page-title-zone"><div class="page-title-zone-title" data-testid="wlc-title">Choose your Working Load</div></div><div class="fr-wrap" data-testid="wlc-screen" data-phase="' + esc(st.phase) + '">';
+  var actions = function (inner) { return '<div class="fr-actions">' + inner + '</div>'; };
+  var backBtn = '<button type="button" class="btn fr-secondary" data-testid="wlc-back" data-wlc-action="back">' + (st.returnPage === 'page-history' ? 'Back to HISTORY' : 'Back to TRAIN') + '</button>';
+  if (st.phase === 'loading') { el.innerHTML = h + '<p class="fr-muted">Loading…</p></div>'; return; }
+  if (st.phase === 'error') { el.innerHTML = h + '<p class="fr-problem" role="alert">This can’t be shown safely right now. Nothing was changed.</p>' + actions(backBtn) + '</div>'; return; }
+  if (st.phase === 'none') { el.innerHTML = h + '<p data-testid="wlc-none">No Working Load is waiting to be chosen for this Program.</p>' + actions(backBtn) + '</div>'; return; }
+  if (st.phase === 'blocked') { el.innerHTML = h + '<p class="fr-problem" role="alert" data-testid="wlc-blocked">This choice can’t be saved safely on this device right now, so nothing was sent.</p>' + actions('<button type="button" class="btn fr-secondary" data-testid="wlc-skip" data-wlc-action="skip">Leave unset</button>') + '</div>'; return; }
+  var it = st.items[st.index];
+  if (!it) { el.innerHTML = h + actions(backBtn) + '</div>'; return; }
+  var exName = (typeof planCanonicalGetExerciseName === 'function') ? planCanonicalGetExerciseName(it.exerciseId) : it.exerciseId;
+  var weights = it.choices.map(function (c) { return planRunFailureFormatValue(c); });
+  h += '<div class="fr-card"><div class="fr-ex" data-testid="wlc-exercise">' + esc(exName) + '</div>' + (it.seriesName ? '<div class="fr-sub">' + esc(it.seriesName) + '</div>' : '') +
+    '<p class="fr-muted" data-testid="wlc-why">Your sets used different weights (' + esc(weights.join(', ')) + '), so your Working Load wasn’t set. Choose the weight to use as your Working Load, or leave it unset — your next workout will set it from your logged weight.</p>' +
+    (it.stateKind === 'rule' ? '<p class="fr-muted" data-testid="wlc-standalone-note">This exercise’s progression belongs to this one Session, so the chosen value is only recorded; no later Session uses it.</p>' : '') +
+    '</div>';
+  if (st.phase === 'choose') {
+    h += actions(it.choices.map(function (c, i) {
+      return '<button type="button" class="btn fr-primary" data-testid="wlc-choice" data-wlc-action="choose" data-wlc-index="' + i + '">' + esc(planRunFailureFormatValue(c)) + '</button>';
+    }).join('') + '<button type="button" class="btn fr-secondary" data-testid="wlc-skip" data-wlc-action="skip">Leave unset</button>');
+  } else if (st.phase === 'saving') {
+    h += '<p class="fr-muted" data-testid="wlc-saving" role="status">Saving…</p>';
+  } else if (st.phase === 'saved') {
+    h += '<p class="fr-ok" data-testid="wlc-saved" role="status">Saved. Your Working Load is ' + esc(planRunFailureFormatValue(st.attempt.pkg.chosen)) + '.</p>';
+    if (st.newDecision) h += '<p class="fr-muted" data-testid="wlc-decision-note">A progression decision based on this Working Load is waiting.</p>';
+    h += actions(st.newDecision ? '<button type="button" class="btn fr-primary" data-testid="wlc-decide" data-wlc-action="decide">Review decision</button>' : '<button type="button" class="btn fr-primary" data-testid="wlc-next" data-wlc-action="next">Continue</button>');
+  } else if (st.phase === 'notSaved') {
+    h += '<p class="fr-problem" data-testid="wlc-not-saved" role="alert">Not saved — ' + esc(planRunChoiceUiNotSavedText(st.attempt && st.attempt.reason)) + '</p>' +
+      actions('<button type="button" class="btn fr-secondary" data-testid="wlc-next" data-wlc-action="next">Continue</button>');
+  } else if (st.phase === 'needsReview') {
+    h += '<p class="fr-problem" data-testid="wlc-needs-review" role="alert">Couldn’t be confirmed — needs review. Something unexpected is stored for this save, so it is kept as it is. It is listed in Settings → Pending saves.</p>' +
+      actions('<button type="button" class="btn fr-secondary" data-testid="wlc-next" data-wlc-action="next">Continue</button>');
+  } else if (st.phase === 'unconfirmed') {
+    h += '<p class="fr-problem" data-testid="wlc-unconfirmed" role="alert">Unconfirmed — we couldn’t confirm whether your choice (' + esc(planRunFailureFormatValue(st.attempt.pkg.chosen)) + ') was saved. Nothing is shown as saved until we know.' +
+      (st.lastAction === 'stop' ? ' Stop wasn’t confirmed yet — you can try again.' : '') + (st.storeBlocked ? ' This device couldn’t update its save record.' : '') + '</p>' +
+      '<p class="fr-muted" data-testid="wlc-stop-help">Stop this save: if the earlier save already reached the server, it stays saved. Otherwise it is cancelled for good.</p>' +
+      actions('<button type="button" class="btn fr-primary" data-testid="wlc-check" data-wlc-action="check">Check Status</button>' +
+        '<button type="button" class="btn fr-secondary" data-testid="wlc-retry" data-wlc-action="retry">Retry</button>' +
+        '<button type="button" class="btn fr-secondary" data-testid="wlc-stop" data-wlc-action="stop">Stop this save</button>' +
+        '<button type="button" class="btn fr-secondary" data-testid="wlc-later" data-wlc-action="back">Decide later (kept in Settings → Pending saves)</button>');
+  }
+  el.innerHTML = h + '</div>';
+}
+// TRAIN card: a Working Load still waiting to be chosen (looked up at most
+// once per Run per TRAIN refresh, like the decision count).
+function planRunChoiceUiEnsureCount(planRunId, epoch) {
+  if (!planRunChoiceUiAvailable() || !planRunId || planRunChoiceUi.countEpochByRun[planRunId] === epoch) return;
+  planRunChoiceUi.countEpochByRun[planRunId] = epoch;
+  var uidNow = planRunUiCurrentUid();
+  if (!uidNow) return;
+  planRunChoiceUiList(planRunId, []).then(function (items) {
+    if (!items || planRunUiCurrentUid() !== uidNow) return;
+    if ((planRunChoiceUi.countByRun[planRunId] || 0) !== items.length) {
+      planRunChoiceUi.countByRun[planRunId] = items.length;
+      if (typeof planRunUiRenderSection === 'function') planRunUiRenderSection();
+    }
+  }, function () {});
+}
+function planRunChoiceUiPendingCount(planRunId) { return planRunChoiceUi.countByRun[planRunId] || 0; }
+// CORRECTION ROUND (finding 4) -- the completed workout's WL control. Inside
+// the workout's HISTORY "Program details", while that workout's initial
+// Working Load choice is still eligible, a "WL: Not set" control is shown for
+// each such Working Load. Pressing it re-checks eligibility on the server and
+// opens the same optional "Choose your Working Load" screen; the choice's own
+// transaction checks it again when saving. Returning goes back to the same
+// workout in HISTORY. This changes the ENTRY POINT only: no reference editing
+// (Release C) and no workout editing. Editing a recorded weight never changes
+// a Working Load.
+// HISTORY WL request currently in flight (at most one). See planRunChoiceUiHistoryLive.
+var planRunChoiceUiHistoryReq = null, planRunChoiceUiHistorySeq = 0;
+// The two places a completed workout's card shows "WL: Not set": HISTORY and
+// TRAIN's Recent Workouts. Each request remembers which one it came from.
+var PLAN_RUN_WL_ORIGINS = {
+  history: { page: 'page-history', cardPrefix: 'hist-expanded-' },
+  recent:  { page: 'page-home',    cardPrefix: 'recent-expanded-' }
+};
+function planRunChoiceUiOriginOf(containerEl) {
+  var id = (containerEl && containerEl.id) || '';
+  if (id.indexOf(PLAN_RUN_WL_ORIGINS.recent.cardPrefix) === 0) return PLAN_RUN_WL_ORIGINS.recent;
+  if (id.indexOf(PLAN_RUN_WL_ORIGINS.history.cardPrefix) === 0) return PLAN_RUN_WL_ORIGINS.history;
+  return null;
+}
+function planRunChoiceUiHistoryBegin(wid, btn, origin) {
+  planRunChoiceUiHistoryReq = { seq: ++planRunChoiceUiHistorySeq, wid: wid, btn: btn, origin: origin, ownerUid: planRunUiCurrentUid(), accountGen: planRunUiAccountGen, epoch: planRunChoiceUi.epoch };
+  return planRunChoiceUiHistoryReq;
+}
+// Checked immediately before a result may change any screen or state.
+function planRunChoiceUiHistoryLive(req) {
+  if (!req || planRunChoiceUiHistoryReq !== req) return false;
+  if (req.ownerUid == null || req.ownerUid !== planRunUiCurrentUid() || req.accountGen !== planRunUiAccountGen || req.epoch !== planRunChoiceUi.epoch) return false;
+  if (typeof currentWorkout !== 'undefined' && currentWorkout) return false;   // another workout is open
+  if (!req.origin) return false;
+  var pg = document.getElementById(req.origin.page);
+  if (!pg || !pg.classList.contains('active')) return false;                 // left the page it came from
+  if (!req.btn || !req.btn.isConnected) return false;                          // card re-rendered / another opened
+  var card = document.getElementById(req.origin.cardPrefix + req.wid);
+  if (!card || card.style.display === 'none' || !card.contains(req.btn)) return false;
+  return true;
+}
+function planRunChoiceUiHistoryFill(wid, containerEl) {
+  if (!planRunChoiceUiAvailable() || !containerEl) return;
+  var origin = planRunChoiceUiOriginOf(containerEl);
+  if (!origin) return;
+  var w = ((typeof appDb !== 'undefined' && appDb.workouts) || []).filter(function (x) { return x.id === wid; })[0];
+  var box = containerEl.querySelector('[data-hist-prog]');
+  if (!w || !w.planRunId || !w.planOccurrenceId || !box) return;
+  var uidNow = planRunUiCurrentUid(), tries = 0;
+  // The Program details body is filled asynchronously; add the control once it is.
+  (function waitLoaded() {
+    if (!box.isConnected || planRunUiCurrentUid() !== uidNow) return;
+    if (box.getAttribute('data-loaded') !== '1' && tries++ < 100) { setTimeout(waitLoaded, 150); return; }
+    planRunChoiceUiList(w.planRunId, [w.planOccurrenceId]).then(function (items) {
+      items = (items || []).filter(function (it) { return it.workoutId === wid; });
+      var body = box.querySelector('[data-hist-prog-body]') || box;
+      if (!items.length || !box.isConnected || planRunUiCurrentUid() !== uidNow || box.querySelector('[data-testid="history-wl"]')) return;
+      var wrap = document.createElement('div');
+      wrap.setAttribute('data-testid', 'history-wl'); wrap.className = 'hist-wl';
+      wrap.innerHTML = items.map(function (it, i) {
+        var exName = (typeof planCanonicalGetExerciseName === 'function') ? planCanonicalGetExerciseName(it.exerciseId) : it.exerciseId;
+        return '<div class="hist-wl-row" data-testid="history-wl-row"><span class="hist-wl-ex">' + escapeHtml(exName) + (it.seriesName ? ' (' + escapeHtml(it.seriesName) + ')' : '') + '</span>' +
+          '<button type="button" class="hist-wl-btn" data-testid="history-wl-choice-btn" data-wl-index="' + i + '" aria-label="Working Load for ' + escapeHtml(exName) + ': not set. Choose it from this workout">WL: Not set</button></div>';
+      }).join('') + '<div class="fr-muted hist-wl-help">Your sets used different weights, so the Working Load wasn’t set. Optional: tap WL to choose it from the weights you logged.</div>';
+      wrap.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        var btn = ev.target.closest ? ev.target.closest('[data-testid="history-wl-choice-btn"]') : null;
+        if (!btn || btn.disabled) return;
+        var it0 = items[Number(btn.getAttribute('data-wl-index'))];
+        btn.disabled = true;
+        // Re-check eligibility now (the server's current state), then open.
+        // The request is bound to its owner, account generation, choice epoch
+        // and this exact button; a newer request, an account change, leaving
+        // the page it came from (HISTORY or TRAIN) or opening another workout
+        // makes it stale, and a stale result (success or failure) changes nothing.
+        var req = planRunChoiceUiHistoryBegin(wid, btn, origin);
+        planRunChoiceUiList(w.planRunId, [w.planOccurrenceId]).then(function (fresh) {
+          if (!planRunChoiceUiHistoryLive(req)) return;
+          planRunChoiceUiHistoryReq = null;
+          var still = (fresh || []).filter(function (x) { return x.workoutId === wid && x.stateId === it0.stateId; });
+          if (!still.length) {
+            btn.closest('.hist-wl-row').innerHTML = '<span class="fr-muted" data-testid="history-wl-gone">This Working Load can no longer be chosen from this workout (it was set, or a later workout used it).</span>';
+            return;
+          }
+          planRunChoiceUi.returnPage = origin.page; planRunChoiceUi.returnWorkoutId = wid;
+          planRunChoiceUiOpen(w.planRunId, still, false);
+        }, function () { if (!planRunChoiceUiHistoryLive(req)) return; planRunChoiceUiHistoryReq = null; btn.disabled = false; });
+      });
+      body.appendChild(wrap);
+    }, function () {});
+  })();
+}
+function planRunChoiceUiReturn() {
+  var to = planRunChoiceUi.returnPage, wid = planRunChoiceUi.returnWorkoutId;
+  planRunChoiceUi.returnPage = null; planRunChoiceUi.returnWorkoutId = null;
+  var fromRecent = to === 'page-home' && !!wid;
+  if (fromRecent) showPage('page-home');
+  else if (to !== 'page-history' || typeof showHistoryPage !== 'function') { showPage('page-home'); return; }
+  else showHistoryPage();
+  // Back to the SAME workout on the page it came from: its card opened,
+  // Program details open, scrolled into view. (TRAIN shows only recent
+  // workouts; if it is no longer listed, TRAIN is simply shown.)
+  var prefix = fromRecent ? 'recent-expanded-' : 'hist-expanded-', page = fromRecent ? 'page-home' : 'page-history';
+  var tries = 0;
+  (function reopen() {
+    if (!document.querySelector('#' + page + '.active')) return;   // the user moved on
+    var card = document.getElementById(prefix + wid);
+    if (!card) {
+      if (tries++ < 40) { if (!fromRecent && tries % 5 === 0 && typeof showMoreHistory === 'function') showMoreHistory(); setTimeout(reopen, 150); }
+      return;
+    }
+    if (card.style.display === 'none') {
+      if (fromRecent && typeof toggleRecentCard === 'function') toggleRecentCard(wid);
+      else if (!fromRecent && typeof toggleHistoryCard === 'function') toggleHistoryCard(wid);
+    }
+    var tog = card.querySelector('[data-testid="hist-prog-toggle"]');
+    if (tog && tog.getAttribute('aria-expanded') !== 'true' && typeof histProgToggle === 'function') histProgToggle(tog);
+    var host = card.closest('.recent-card') || card;
+    if (host.scrollIntoView) host.scrollIntoView({ block: 'start' });
+  })();
+}
+function planRunChoiceUiResetForAuthChange() {
+  planRunChoiceUi.epoch++;
+  planRunChoiceUiHistoryReq = null;
+  Object.assign(planRunChoiceUi, { phase: 'idle', planRunId: null, items: [], index: 0, attempt: null, message: null, afterDecisions: false, finishOpByWorkout: {}, countByRun: {}, countEpochByRun: {} });
+  var el = planRunChoiceUiContainer(); if (el) el.innerHTML = '';
+}
+
+// ---- LEGACY RUNS (spec 6): a Run started before progression approvals ----
+function planRunUiIsLegacyOccurrence(occ) {
+  var legacy = false;
+  ((occ && occ.assignments) || []).forEach(function (a) { (a.rules || []).forEach(function (rl) { if (rl.enabled && rl.successRequiresApproval !== true) legacy = true; }); });
+  return legacy;
+}
+
+// ---- SETTINGS -> PENDING SAVES (spec 9.4, 9.6) ----------------------------
+// Lists this account's unresolved saves on this device with Check Status,
+// Retry and Stop this save; counts other accounts' unresolved saves; and
+// says whether this device is ready for an app rollback.
+var planRunPendingSaves = { busy: false, message: null, items: [], loaded: false, epoch: 0 };
+function planRunPendingSavesRender() {
+  var el = document.getElementById('settings-pending-saves');
+  if (!el) return;
+  var api = (typeof planRunAttemptsApi === 'function') ? planRunAttemptsApi() : null;
+  var uidNow = planRunUiCurrentUid();
+  var readiness = (typeof planRunAttemptsLastReadiness === 'function') ? planRunAttemptsLastReadiness() : null;
+  var st = planRunPendingSaves, esc = escapeHtml;
+  var label = function (t) { return t === 'runFinish' ? 'Workout save' : t === 'runProgressionChooseWorkingLoad' ? 'Working Load choice' : 'Working Load / Training Max change'; };
+  var phaseText = function (p) { return p === 'integrityConflict' ? 'Couldn’t be confirmed — needs review' : (p === 'prepared' || p === 'sending') ? 'Sending or unconfirmed' : 'Unconfirmed'; };
+  var h = '<label>Pending saves</label>';
+  if (!api || !uidNow) { el.innerHTML = h + '<div class="settings-pending-muted" data-testid="pending-saves-unavailable">Pending saves can’t be checked on this device.</div>'; return; }
+  if (!st.items.length) h += '<div class="settings-pending-muted" data-testid="pending-saves-empty">' + (st.loaded ? 'No unresolved saves for this account.' : 'Checking…') + '</div>';
+  st.items.forEach(function (a, i) {
+    var what = a.type === 'runProgressionChooseWorkingLoad' && a.pkg && a.pkg.chosen ? ' (' + planRunFailureFormatValue(a.pkg.chosen) + ')' : '';
+    h += '<div class="settings-pending-item" data-testid="pending-save" data-operation-id="' + esc(a.operationId) + '" data-phase="' + esc(a.phase) + '">' +
+      '<div>' + esc(label(a.type) + what) + ' — <span data-testid="pending-save-phase">' + esc(phaseText(a.phase)) + '</span></div>';
+    // CORRECTION ROUND: a workout save is recoverable here even when no
+    // workout or draft is open -- Check Status reads the server evidence for
+    // its retained package, Retry re-sends that same package (same id), and
+    // Stop fences it. Only while that very workout is open on this screen
+    // are its controls left to the workout itself.
+    var finishOpen = a.type === 'runFinish' && typeof currentWorkout !== 'undefined' && currentWorkout && a.pkg && currentWorkout.id === a.pkg.workoutId;
+    if (a.type === 'runFinish' && a.pkg && a.pkg.workout) h += '<div class="settings-pending-muted">' + esc((a.pkg.workout.name || 'Workout') + (a.pkg.workout.date ? ' · ' + new Date(a.pkg.workout.date).toLocaleDateString() : '')) + '</div>';
+    if (finishOpen) h += '<div class="settings-pending-muted" data-testid="pending-save-finish-open">This workout is open: use the buttons under Finish.</div>';
+    else if (a.phase !== 'integrityConflict') h += '<div class="settings-pending-actions">' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-testid="pending-save-check" data-ps-action="check" data-ps-index="' + i + '"' + (st.busy ? ' disabled' : '') + '>Check Status</button>' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-testid="pending-save-retry" data-ps-action="retry" data-ps-index="' + i + '"' + (st.busy ? ' disabled' : '') + '>Retry</button>' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-testid="pending-save-stop" data-ps-action="stop" data-ps-index="' + i + '"' + (st.busy ? ' disabled' : '') + '>Stop this save</button></div>';
+    h += '</div>';
+  });
+  if (st.items.some(function (a) { return a.phase !== 'integrityConflict'; })) h += '<div class="settings-pending-muted">Stop this save: if the earlier save already reached the server, it stays saved. Otherwise it is cancelled for good' + (st.items.some(function (a) { return a.type === 'runFinish'; }) ? ' (for a workout save, that workout is then not saved; if it is still open or waiting to be resumed, you can save it again from there)' : '') + '.</div>';
+  if (st.message) h += '<div class="settings-pending-muted" data-testid="pending-saves-message">' + esc(st.message) + '</div>';
+  // Spec 9.6 draft gate: a workout whose save was stopped and that is still
+  // open or kept to be resumed must be saved again or cancelled first.
+  var blocking = (readiness && readiness.blocking) || [];
+  var drafts = blocking.filter(function (b) { return b.phase === 'fencedDraft'; });
+  var myDrafts = drafts.filter(function (b) { return b.owner === uidNow; });
+  myDrafts.forEach(function (b) {
+    var nm = esc(b.name || 'Workout');
+    var cwOpen = typeof currentWorkout !== 'undefined' && currentWorkout && !currentWorkout._isEdit && currentWorkout.id === b.workoutId;
+    h += '<div class="settings-pending-item" data-testid="pending-save-stopped-workout" data-workout-id="' + esc(b.workoutId) + '">';
+    if (cwOpen) h += '<div>' + nm + ' — its save was stopped and it hasn’t been saved yet.</div><div class="settings-pending-muted">To get ready: go to the workout and tap Save workout again, or cancel the workout.</div>' +
+      '<div class="settings-pending-actions"><button type="button" class="btn btn-secondary btn-sm" data-testid="pending-save-go-workout" data-ps-action="goWorkout">Go to workout</button></div>';
+    else if (b.unreadable) h += '<div>' + nm + ' — its save was stopped. The kept workout on this device can’t be checked right now.</div><div class="settings-pending-muted">Open the kept workout (resume it, then Finish it, or discard it).</div>' +
+      '<div class="settings-pending-actions"><button type="button" class="btn btn-secondary btn-sm" data-testid="pending-save-show-draft" data-ps-action="showDraft">Show kept workout</button></div>';
+    else h += '<div>' + nm + ' — its save was stopped and the workout is waiting to be resumed.</div><div class="settings-pending-muted">To get ready: resume it and save it again, or discard it.</div>' +
+      '<div class="settings-pending-actions"><button type="button" class="btn btn-secondary btn-sm" data-testid="pending-save-show-draft" data-ps-action="showDraft">Show kept workout</button></div>';
+    h += '</div>';
+  });
+  var others = blocking.filter(function (b) { return b.owner !== uidNow; }).length;
+  if (others) h += '<div class="settings-pending-muted" data-testid="pending-saves-other-accounts">Other accounts on this device have ' + others + ' unresolved save' + (others === 1 ? '' : 's') + ' or stopped workout' + (others === 1 ? '' : 's') + '. Sign in as that account to resolve ' + (others === 1 ? 'it' : 'them') + '.</div>';
+  var ready = !!(readiness && readiness.ready);
+  var why = [];
+  if (!ready) {
+    if (readiness && readiness.error) why.push('save records can’t be checked');
+    if (blocking.some(function (b) { return b.phase !== 'fencedDraft'; })) why.push('unresolved saves remain');
+    if (drafts.some(function (b) { return !b.unreadable; })) why.push('a workout with a stopped save must be saved again or cancelled');
+    if (drafts.some(function (b) { return b.unreadable; })) why.push('a kept workout can’t be checked right now');
+  }
+  h += '<div class="settings-pending-muted" data-testid="pending-saves-rollback" data-ready="' + (ready ? 'yes' : 'no') + '">' + (ready ? 'This device is ready to roll back to an older app version.' : 'This device is not ready to roll back to an older app version' + (why.length ? ' (' + why.join('; ') + ')' : '') + '.') + '</div>';
+  el.innerHTML = h;
+  if (!el.__psWired) { el.addEventListener('click', planRunPendingSavesClick); el.__psWired = true; }
+}
+function planRunPendingSavesLoad() {
+  var api = (typeof planRunAttemptsApi === 'function') ? planRunAttemptsApi() : null;
+  var uidNow = planRunUiCurrentUid();
+  var epoch = ++planRunPendingSaves.epoch;
+  planRunPendingSaves.loaded = false; planRunPendingSaves.items = []; planRunPendingSaves.message = null;
+  planRunPendingSavesRender();
+  if (!api || !uidNow) return;
+  Promise.all([api.unresolved(), planRunAttemptsRefreshHold(true)]).then(function (r) {
+    if (epoch !== planRunPendingSaves.epoch || planRunUiCurrentUid() !== uidNow) return;
+    planRunPendingSaves.items = r[0]; planRunPendingSaves.loaded = true; planRunPendingSavesRender();
+  }, function () {
+    if (epoch !== planRunPendingSaves.epoch) return;
+    planRunPendingSaves.loaded = true; planRunPendingSaves.message = 'Save records can’t be read on this device.'; planRunPendingSavesRender();
+  });
+}
+function planRunPendingSavesClick(event) {
+  var btn = event.target.closest ? event.target.closest('[data-ps-action]') : null;
+  if (!btn || btn.disabled) return;
+  var act = btn.getAttribute('data-ps-action');
+  if (act === 'goWorkout') {
+    if (typeof currentWorkout !== 'undefined' && currentWorkout && !currentWorkout._isEdit) { closeModal('modal-settings'); showPage('page-log'); }
+    return;
+  }
+  if (act === 'showDraft') {
+    var u = planRunUiCurrentUid();
+    if (typeof currentWorkout !== 'undefined' && currentWorkout) { showToast('Finish or cancel the open workout first.', 'error'); return; }
+    closeModal('modal-settings');
+    if (u && typeof awDraftOfferRecovery === 'function') awDraftOfferRecovery(u);
+    return;
+  }
+  var a = planRunPendingSaves.items[Number(btn.getAttribute('data-ps-index'))], api = planRunAttemptsApi();
+  if (!a || !api || planRunPendingSaves.busy) return;
+  var kind = btn.getAttribute('data-ps-action');
+  planRunPendingSaves.busy = true; planRunPendingSavesRender();
+  Promise.resolve(kind === 'check' ? api.checkStatus(a) : kind === 'stop' ? api.stop(a) : api.retry(a)).then(function (r) {
+    planRunPendingSaves.busy = false;
+    var p = r && r.phase;
+    planRunPendingSaves.lastMessage = p === 'committed' ? 'Saved.' : p === 'notCommitted' ? 'Not saved — ' + planRunChoiceUiNotSavedText(r.reason) : p === 'integrityConflict' ? 'Couldn’t be confirmed — needs review.' : 'Still unconfirmed.';
+    if (p === 'committed') { delete planRunChoiceUi.countEpochByRun[a.pkg.planRunId]; if (typeof planRunFailureUi !== 'undefined') delete planRunFailureUi.countEpochByRun[a.pkg.planRunId]; }
+    var msg = planRunPendingSaves.lastMessage;
+    planRunPendingSavesLoad(); planRunPendingSaves.message = msg; planRunPendingSavesRender();
+  }, function () { planRunPendingSaves.busy = false; planRunPendingSaves.message = 'Still unconfirmed.'; planRunPendingSavesRender(); });
 }

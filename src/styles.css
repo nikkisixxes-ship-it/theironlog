@@ -2519,3 +2519,26 @@ body > .app-update-banner { position: fixed; left: 8px; right: 8px; bottom: calc
 .rsp-start-load-clear[hidden] { display: none; }
 .rsp-start-load-clear:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
 .rsp-load { color: var(--text2); }
+
+/* RELEASE B: "Choose your Working Load" (same look as the decision screen) and Settings -> Pending saves */
+#page-run-wl-choice .fr-wrap { padding: 4px 16px 32px; }
+#page-run-wl-choice .fr-card { padding: 12px 0; border-bottom: 1px solid var(--border); }
+#page-run-wl-choice .fr-ex { font-size: 19px; font-weight: 600; color: var(--text); }
+#page-run-wl-choice .fr-sub, #page-run-wl-choice .fr-muted { color: var(--text2); font-size: 15px; }
+#page-run-wl-choice .fr-problem { color: #ffb3ab; font-weight: 600; }
+#page-run-wl-choice .fr-ok { color: #9fd8a0; font-weight: 600; }
+#page-run-wl-choice .fr-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; }
+#page-run-wl-choice .fr-actions .btn { min-height: 48px; justify-content: center; font-size: 16px; border-radius: 2px; background: #121212; color: var(--text2); border: 1px solid #5C5C5C; }
+#page-run-wl-choice .fr-actions .fr-primary { border-color: #FF6A00; }
+#page-run-wl-choice .fr-actions .btn[disabled] { opacity: .45; }
+#page-run-wl-choice .fr-actions .btn:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+.settings-pending-muted { font-size: 13px; color: var(--text3); margin-top: 6px; line-height: 1.5; }
+.settings-pending-item { padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 14px; color: var(--text2); }
+.settings-pending-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.settings-pending-actions .btn { min-height: 44px; }
+.hist-wl { padding: 8px 0 4px; display: flex; flex-direction: column; gap: 6px; }
+.hist-wl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hist-wl-ex { color: var(--text); font-size: 14px; }
+.hist-wl-btn { min-height: 44px; padding: 8px 12px; background: #121212; color: var(--text2); border: 1px solid #5C5C5C; border-radius: 2px; font-size: 14px; cursor: pointer; }
+.hist-wl-btn:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+.hist-wl-help { color: var(--text2); font-size: 13px; }

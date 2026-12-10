@@ -3799,6 +3799,282 @@ function planRunCheckStagedTransactionBytes(writes) {
 // established convention and in case this file is ever loaded as a plain
 // classic <script>, where these become ordinary globals instead).
 // -----------------------------------------------------------------------------
+// =============================================================================
+// FIRST-WORKOUT EVALUATION, WORKING LOAD CHOICE AND REFERENCE EDITS
+// (specification revision 3.3, sections 2, 3, 5.2, 9.4). Pure functions.
+// =============================================================================
+
+// The workout's recorded weight unit, or null when it has none.
+function planRunWorkoutRecordedUnit(workout) {
+  return workout && (workout.unit === 'lb' || workout.unit === 'kg') ? workout.unit : null;
+}
+function planRunIsApprovalRuleEntry(ruleEntry) { return !!ruleEntry && ruleEntry.successRequiresApproval === true; }
+function planRunPrescribedHasWrittenWeight(p) { return !!p && p.weight !== null && p.weight !== undefined && p.weight !== ''; }
+function planRunUsableWeight(w) { return typeof w === 'number' && Number.isFinite(w) && w > 0; }
+
+// Section 2.1. The basis an UNSET Working Load is established from at Finish,
+// in an Approval Run. Never evaluates; never substitutes another set.
+//   ruleEntry, assignment: the governing (effective) rule entry and assignment
+//   workout: the finished workout document
+//   opts.evaluatedExerciseId: a series' active exercise (after a replacement)
+//   opts.tracking: the evaluated exercise's tracking ('weight_reps',
+//     'bodyweight_reps', ...), from the exercise library at Finish (spec 2.1
+//     item 4). 'bodyweight_reps' -> no basis, whatever the prescription.
+//     null (the exercise can't be found) -> no basis ('trackingUnknown'):
+//     never infer a reference without knowing what the weight column means.
+//     undefined (not supplied) is treated like null.
+//   opts.bodyweightTracked: true -> same as tracking 'bodyweight_reps' (kept)
+// Returns { basis: {kind,amount,unit}, source } or { basis: null, reason[, choices] }.
+function planRunWorkingLoadBasis(ruleEntry, assignment, workout, opts) {
+  var o = opts || {};
+  var unit = planRunWorkoutRecordedUnit(workout);
+  if (!unit) return { basis: null, reason: 'noRecordedUnit' };
+  if (o.bodyweightTracked === true || o.tracking === 'bodyweight_reps') return { basis: null, reason: 'bodyweightTracked' };
+  if (typeof o.tracking !== 'string' || !o.tracking) return { basis: null, reason: 'trackingUnknown' };
+  var replaced = typeof o.evaluatedExerciseId === 'string' && o.evaluatedExerciseId !== assignment.exerciseId;
+  var exId = replaced ? o.evaluatedExerciseId : assignment.exerciseId;
+  // The assignment's own evidence row(s) -- the same selection as planRunBuildProgressionTriple.
+  var performed = {};
+  ((workout && workout.exercises) || []).forEach(function (ex) {
+    if (ex.planAssignmentId !== assignment.planAssignmentId || ex.exerciseId !== exId) return;
+    var evidenceRow = replaced ? ex.origin === 'runReplacement' : planRunWorkoutExerciseIsPrescribedOrigin(ex);
+    if (!evidenceRow) return;
+    (ex.sets || []).forEach(function (st) {
+      if (!planRunWorkoutSetIsSupplemental(st) && typeof st.planSetId === 'string' && !Object.prototype.hasOwnProperty.call(performed, st.planSetId)) performed[st.planSetId] = st;
+    });
+  });
+  var sets = assignment.orderedSets || [];
+  var value = function (amount) { return { kind: 'workingLoad', amount: amount, unit: unit }; };
+  if (ruleEntry.evaluationType === 'gateway') {
+    var g = sets[ruleEntry.gatewaySetIndex];
+    if (!g) return { basis: null, reason: 'gatewayNotUsable' };
+    if (g.prescribed && g.prescribed.loadType === 'bodyweight') return { basis: null, reason: 'bodyweightLoad' };
+    var gs = performed[g.planSetId];
+    if (gs && gs.completed === true && planRunUsableWeight(gs.weight)) return { basis: value(gs.weight), source: 'gatewaySet', planSetId: g.planSetId };
+    return { basis: null, reason: 'gatewayNotUsable' };
+  }
+  var wl = [], blank = [];
+  sets.forEach(function (x) {
+    var p = x.prescribed || {};
+    if (!p.loadType) blank.push(x);
+    else if (p.loadType === 'fixed' && !planRunPrescribedHasWrittenWeight(p)) wl.push(x);
+  });
+  var weights = (wl.length ? wl : blank).map(function (x) { return performed[x.planSetId]; })
+    .filter(function (st) { return st && st.completed === true && planRunUsableWeight(st.weight); })
+    .map(function (st) { return st.weight; });
+  if (!weights.length) return { basis: null, reason: 'noEligibleLoad' };
+  var distinct = weights.filter(function (w, i) { return weights.indexOf(w) === i; }).sort(function (a, b) { return a - b; });
+  if (distinct.length === 1) return { basis: value(distinct[0]), source: 'uniformSets' };
+  return { basis: null, reason: 'ambiguous', choices: distinct.map(value) };
+}
+
+// The evaluated exercise's tracking, from a lookup the caller supplies
+// (production: the app's exercise library, getExercise). A library entry with
+// no tracking field is Weight + Reps, as everywhere else in the app
+// (statsLoadKind). Unknown exercise -> null.
+function planRunExerciseTrackingOf(lookup, exerciseId) {
+  if (typeof lookup !== 'function' || typeof exerciseId !== 'string') return null;
+  var t;
+  try { t = lookup(exerciseId); } catch (e) { return null; }
+  if (t === undefined || t === null) return null;
+  return typeof t === 'string' && t ? t : null;
+}
+
+// The governing assignment and rule entry for a Rule in an (effective)
+// occurrence document -- the same objects the Finish evaluates with.
+function planRunGoverningRuleAndAssignment(occurrenceDoc, planAssignmentId, planRuleId) {
+  var as = (occurrenceDoc && occurrenceDoc.assignments) || [];
+  for (var i = 0; i < as.length; i++) {
+    if (as[i].planAssignmentId !== planAssignmentId) continue;
+    var rs = as[i].rules || [];
+    for (var j = 0; j < rs.length; j++) if (rs[j].planRuleId === planRuleId) return { assignment: as[i], ruleEntry: rs[j] };
+  }
+  return null;
+}
+
+// ---- Packages (immutable once prepared) -----------------------------------
+var PLAN_RUN_CHOOSE_WL_KEYS = Object.freeze(['operationId', 'ownerUid', 'planRunId', 'stateKind', 'stateId', 'ruleOrSeriesId', 'workoutId', 'finishOperationId', 'chosen', 'expectedHeadChangeCount']);
+var PLAN_RUN_REFERENCE_EDIT_KEYS = Object.freeze(['operationId', 'ownerUid', 'planRunId', 'stateKind', 'stateId', 'ruleOrSeriesId', 'newValue', 'expectedBefore']);
+var PLAN_RUN_EXPECTED_BEFORE_KEYS = Object.freeze(['currentValue', 'isCurrentValueUnresolved', 'initializationSource', 'status', 'updatedAt', 'decisionsDigest', 'adjustmentsDigest', 'lastProcessedWorkoutId', 'headChangeCount']);
+var PLAN_RUN_NEW_OPERATION_TYPES = Object.freeze({ choice: 'runProgressionChooseWorkingLoad', edit: 'runProgressionReferenceEdit', fence: 'runAttemptFenced', finish: 'runFinish' });
+var PLAN_RUN_FENCE_REASONS = Object.freeze(['userStopped', 'notEligible', 'conflict']);
+
+function planRunReferenceValueOk(v, kind) {
+  return planRunExactKeys(v, ['amount', 'kind', 'unit']) && v.kind === kind && planRunUsableWeight(v.amount) && v.amount <= 100000 && (v.unit === 'lb' || v.unit === 'kg');
+}
+function planRunValidateChooseWorkingLoadPackage(pkg) {
+  if (!planRunExactKeys(pkg, PLAN_RUN_CHOOSE_WL_KEYS)) return { ok: false, reason: 'malformedPackageShape' };
+  if (['operationId', 'ownerUid', 'planRunId', 'stateId', 'ruleOrSeriesId', 'workoutId', 'finishOperationId'].some(function (k) { return !planRunIsId(pkg[k]); })) return { ok: false, reason: 'malformedPackageShape' };
+  if (pkg.stateKind !== 'rule' && pkg.stateKind !== 'series') return { ok: false, reason: 'malformedPackageShape' };
+  if (!planRunReferenceValueOk(pkg.chosen, 'workingLoad')) return { ok: false, reason: 'malformedValue' };
+  if (pkg.expectedHeadChangeCount !== 0) return { ok: false, reason: 'malformedPackageShape' };
+  return { ok: true };
+}
+function planRunValidateReferenceEditPackage(pkg) {
+  if (!planRunExactKeys(pkg, PLAN_RUN_REFERENCE_EDIT_KEYS)) return { ok: false, reason: 'malformedPackageShape' };
+  if (['operationId', 'ownerUid', 'planRunId', 'stateId', 'ruleOrSeriesId'].some(function (k) { return !planRunIsId(pkg[k]); })) return { ok: false, reason: 'malformedPackageShape' };
+  if (pkg.stateKind !== 'rule' && pkg.stateKind !== 'series') return { ok: false, reason: 'malformedPackageShape' };
+  var e = pkg.expectedBefore;
+  if (!planRunExactKeys(e, PLAN_RUN_EXPECTED_BEFORE_KEYS.concat(pkg.stateKind === 'series' ? ['lastOperationId'] : []))) return { ok: false, reason: 'malformedExpectedBefore' };
+  if (!planRunIsPlainObject(e.currentValue) || (e.currentValue.kind !== 'workingLoad' && e.currentValue.kind !== 'trainingMax')) return { ok: false, reason: 'malformedExpectedBefore' };
+  if (!planRunReferenceValueOk(pkg.newValue, e.currentValue.kind)) return { ok: false, reason: 'malformedValue' };
+  if (!Number.isInteger(e.headChangeCount) || e.headChangeCount < 0) return { ok: false, reason: 'malformedExpectedBefore' };
+  if (!planRunIsPlainObject(e.updatedAt) || !Number.isInteger(e.updatedAt.seconds) || !Number.isInteger(e.updatedAt.nanoseconds)) return { ok: false, reason: 'malformedExpectedBefore' };
+  if (planRunCanonicalJson(pkg.newValue) === planRunCanonicalJson(e.currentValue)) return { ok: false, reason: 'unchanged' };
+  return { ok: true };
+}
+
+// ---- Expected-before (section 5.2) ----------------------------------------
+function planRunCanonicalJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(planRunCanonicalJson).join(',') + ']';
+  if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map(function (k) { return JSON.stringify(k) + ':' + planRunCanonicalJson(v[k]); }).join(',') + '}';
+  return JSON.stringify(v === undefined ? null : v);
+}
+// Plain data copy: Firestore Timestamps (anything with toMillis) become
+// {seconds, nanoseconds}; everything else is copied as is.
+function planRunPlainData(v) {
+  if (Array.isArray(v)) return v.map(planRunPlainData);
+  if (v && typeof v === 'object') {
+    if (typeof v.toMillis === 'function' && typeof v.seconds === 'number') return { seconds: v.seconds, nanoseconds: v.nanoseconds };
+    var o = {}; Object.keys(v).forEach(function (k) { o[k] = planRunPlainData(v[k]); }); return o;
+  }
+  return v;
+}
+// SHA-256 (hex) of the canonical JSON, with the app's own hash function.
+function planRunDigest(v) {
+  var deps = planRunResolveHashDeps();
+  var c = planRunCanonicalJson(planRunPlainData(v));
+  return deps && deps.sha256Hex ? deps.sha256Hex(c) : c;
+}
+// Full-precision timestamp as {seconds, nanoseconds} (Firestore Timestamp or a plain copy).
+function planRunTimestampParts(ts) {
+  if (!ts || typeof ts !== 'object') return null;
+  if (typeof ts.seconds === 'number' && typeof ts.nanoseconds === 'number') return { seconds: ts.seconds, nanoseconds: ts.nanoseconds };
+  return null;
+}
+function planRunExpectedBefore(stateKind, state, head) {
+  var decisions = (state.progressionDecisions || []).map(function (d) { return [d.decisionId, d.status]; });
+  var adjustments = { temporary: state.temporaryAdjustments || [], load: state.loadAdjustments || [] };
+  var e = {
+    currentValue: { kind: state.currentValue.kind, amount: state.currentValue.amount, unit: state.currentValue.unit },
+    isCurrentValueUnresolved: state.isCurrentValueUnresolved === true,
+    initializationSource: state.initializationSource,
+    status: state.status,
+    updatedAt: planRunTimestampParts(state.updatedAt),
+    decisionsDigest: planRunDigest(decisions),
+    adjustmentsDigest: planRunDigest(adjustments),
+    lastProcessedWorkoutId: state.lastProcessedWorkoutId === undefined ? null : state.lastProcessedWorkoutId,
+    headChangeCount: head ? head.changeCount : 0
+  };
+  if (stateKind === 'series') e.lastOperationId = state.lastOperationId === undefined ? null : state.lastOperationId;
+  return e;
+}
+function planRunExpectedBeforeMatches(stateKind, state, head, expected) {
+  return planRunCanonicalJson(planRunExpectedBefore(stateKind, state, head)) === planRunCanonicalJson(expected);
+}
+function planRunReferenceIdOf(stateKind, state) { return stateKind === 'rule' ? state.planRuleId : state.seriesId; }
+function planRunHeadId(stateKind, stateId) { return stateKind + '_' + stateId; }
+
+// ---- Choice eligibility (section 3.1), recomputing the basis from W -----
+// ctx: { run, state, stateKind, head, record, workout, ruleEntry, assignment, pkg }
+function planRunChoiceEligibility(ctx) {
+  var s = ctx.state, p = ctx.pkg;
+  if (!ctx.run || (ctx.run.status !== 'active' && ctx.run.status !== 'complete')) return { ok: false, reason: 'runEnded' };
+  if (!s || s.successRequiresApproval !== true || s.currentValue.kind !== 'workingLoad' || planRunReferenceIdOf(ctx.stateKind, s) !== p.ruleOrSeriesId || s.planRunId !== p.planRunId) return { ok: false, reason: 'notEligible' };
+  if (s.isCurrentValueUnresolved !== true) return { ok: false, reason: 'referenceAlreadySet' };
+  if (s.lastProcessedWorkoutId !== p.workoutId) return { ok: false, reason: 'laterWorkoutUsedReference' };
+  if ((ctx.head ? ctx.head.changeCount : 0) !== p.expectedHeadChangeCount) return { ok: false, reason: 'headChanged' };
+  if (!ctx.record || ['applied', 'notAttempted', 'reviewed'].indexOf(ctx.record.outcome) === -1) return { ok: false, reason: 'noApplicationRecord' };
+  if (!ctx.workout || !ctx.ruleEntry || !ctx.assignment) return { ok: false, reason: 'workoutMissing' };
+  var b = planRunWorkingLoadBasis(ctx.ruleEntry, ctx.assignment, ctx.workout, { evaluatedExerciseId: ctx.stateKind === 'series' ? planRunSeriesActiveExerciseForOccurrence(s, s.lastProcessedOccurrenceId) : undefined, tracking: ctx.tracking });
+  if (b.reason !== 'ambiguous') return { ok: false, reason: 'notAmbiguous' };
+  var chosen = planRunCanonicalJson(p.chosen);
+  if (!b.choices.some(function (c) { return planRunCanonicalJson(c) === chosen; })) return { ok: false, reason: 'notAChoice' };
+  return { ok: true, choices: b.choices };
+}
+
+// RELEASE B: whether a choice is offered, and its weights (spec 3.1), for the
+// screens -- the same checks as planRunChoiceEligibility, before anything is
+// chosen. ctx as planRunChoiceEligibility; ctx.pkg has no `chosen`.
+function planRunChoiceOffer(ctx) {
+  var probe = Object.assign({}, ctx, { pkg: Object.assign({}, ctx.pkg, { chosen: null }) });
+  var e = planRunChoiceEligibility(probe);
+  if (e.ok || e.reason !== 'notAChoice') return { ok: false, reason: e.ok ? 'unexpected' : e.reason };
+  var s = ctx.state;
+  var b = planRunWorkingLoadBasis(ctx.ruleEntry, ctx.assignment, ctx.workout, { evaluatedExerciseId: ctx.stateKind === 'series' ? planRunSeriesActiveExerciseForOccurrence(s, s.lastProcessedOccurrenceId) : undefined, tracking: ctx.tracking });
+  return { ok: true, choices: b.choices };
+}
+
+// ---- Documents (receipts, heads, fences) ---------------------------------
+// `serverTs` is whatever the persistence layer uses for the request time.
+function planRunBuildNewOperationReceipt(ownerUid, operationId, operationType, hash, resultRefs, serverTs) {
+  return { ownerUid: ownerUid, operationId: operationId, operationType: operationType, preparedPackageHash: hash, outcome: 'committed', resultRefs: resultRefs, createdAt: serverTs };
+}
+function planRunBuildFence(ownerUid, operationId, hash, planRunId, fencedOperationType, reason, serverTs) {
+  return { ownerUid: ownerUid, operationId: operationId, operationType: PLAN_RUN_NEW_OPERATION_TYPES.fence, preparedPackageHash: hash, outcome: 'fenced',
+    resultRefs: { planRunId: planRunId, fencedOperationType: fencedOperationType, fenceReason: reason }, createdAt: serverTs };
+}
+function planRunBuildHead(ownerUid, planRunId, stateKind, stateId, changeCount, operationId, operationType, serverTs) {
+  return { ownerUid: ownerUid, planRunId: planRunId, stateKind: stateKind, stateId: stateId, changeCount: changeCount, lastOperationId: operationId, lastOperationType: operationType, updatedAt: serverTs };
+}
+function planRunChoiceResultRefs(pkg, headChangeCount) {
+  return { planRunId: pkg.planRunId, stateKind: pkg.stateKind, stateId: pkg.stateId, ruleOrSeriesId: pkg.ruleOrSeriesId, previousValue: null, newValue: pkg.chosen, headChangeCount: headChangeCount, workoutId: pkg.workoutId };
+}
+function planRunEditResultRefs(pkg, headChangeCount) {
+  var e = pkg.expectedBefore;
+  return { planRunId: pkg.planRunId, stateKind: pkg.stateKind, stateId: pkg.stateId, ruleOrSeriesId: pkg.ruleOrSeriesId,
+    previousValue: e.isCurrentValueUnresolved ? null : e.currentValue, newValue: pkg.newValue, headChangeCount: headChangeCount, expectedUpdatedAt: e.updatedAt };
+}
+
+// ---- Exact evidence validation (section 9.4) -----------------------------
+// attempt = { ownerUid, operationId, type, hash, pkg }. For a Finish only the
+// receipt's identity and structure are checked here; the full reconciliation of
+// its groups is fsPlanRunCheckFinishStatus.
+// Returns null (no document) or { outcome: 'committed' | 'notCommitted' | 'integrityConflict', reason }.
+function planRunClassifyAttemptEvidence(doc, attempt) {
+  if (doc === null || doc === undefined) return null;
+  doc = planRunPlainData(doc);
+  var bad = function (reason) { return { outcome: 'integrityConflict', reason: reason }; };
+  var T = PLAN_RUN_NEW_OPERATION_TYPES;
+  if (!planRunExactKeys(doc, ['createdAt', 'operationId', 'operationType', 'outcome', 'ownerUid', 'preparedPackageHash', 'resultRefs'])) return bad('receiptShape');
+  if (doc.ownerUid !== attempt.ownerUid) return bad('owner');
+  if (doc.operationId !== attempt.operationId) return bad('operationId');
+  if (!planRunTimestampParts(doc.createdAt)) return bad('createdAt');
+  if (typeof doc.preparedPackageHash !== 'string' || doc.preparedPackageHash !== attempt.hash) return bad('packageHash');
+  var r = doc.resultRefs, p = attempt.pkg;
+  if (!planRunIsPlainObject(r)) return bad('resultRefs');
+  if (doc.operationType === T.fence) {
+    if (doc.outcome !== 'fenced') return bad('fenceOutcome');
+    if (!planRunExactKeys(r, ['fenceReason', 'fencedOperationType', 'planRunId'])) return bad('fenceRefsShape');
+    if (r.fencedOperationType !== attempt.type) return bad('fenceType');
+    if (PLAN_RUN_FENCE_REASONS.indexOf(r.fenceReason) === -1) return bad('fenceReason');
+    if (r.planRunId !== p.planRunId) return bad('fenceRun');
+    return { outcome: 'notCommitted', reason: r.fenceReason };
+  }
+  if (doc.operationType !== attempt.type) return bad('operationType');
+  if (doc.outcome !== 'committed') return bad('outcome');
+  if (attempt.type === T.finish) {
+    var lists = ['appliedRuleIds', 'needsManualReviewRuleIds', 'establishedRuleIds', 'stillUnresolvedRuleIds', 'notAttemptedRuleIds'];
+    var keys = ['workoutId', 'occurrenceId', 'planRunId'].concat(lists);
+    var hasRepl = Object.prototype.hasOwnProperty.call(r, 'replacedRuleIds');
+    if (!planRunExactKeys(r, hasRepl ? keys.concat(['replacedRuleIds']) : keys)) return bad('finishRefsShape');
+    if (r.workoutId !== p.workoutId || r.occurrenceId !== p.occurrenceId || r.planRunId !== p.planRunId) return bad('finishRefsIdentity');
+    var seen = {};
+    for (var i = 0; i < lists.length; i++) {
+      if (!Array.isArray(r[lists[i]]) || !r[lists[i]].every(planRunIsId)) return bad('finishRefs.' + lists[i]);
+      for (var j = 0; j < r[lists[i]].length; j++) { if (seen[r[lists[i]][j]]) return bad('finishRefsNotAPartition'); seen[r[lists[i]][j]] = true; }
+    }
+    return { outcome: 'committed', reason: 'receipt' };
+  }
+  var want = attempt.type === T.choice ? planRunChoiceResultRefs(p, p.expectedHeadChangeCount + 1)
+    : attempt.type === T.edit ? planRunEditResultRefs(p, p.expectedBefore.headChangeCount + 1) : null;
+  if (!want) return bad('unknownType');
+  if (!planRunExactKeys(r, Object.keys(want))) return bad('refsShape');
+  var ks = Object.keys(want);
+  for (var k = 0; k < ks.length; k++) if (planRunCanonicalJson(r[ks[k]]) !== planRunCanonicalJson(want[ks[k]])) return bad('refs.' + ks[k]);
+  return { outcome: 'committed', reason: 'receipt' };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     PLAN_RUN_COLLECTIONS: PLAN_RUN_COLLECTIONS,
@@ -3954,6 +4230,38 @@ if (typeof module !== 'undefined' && module.exports) {
     // harness (and any future caller) can reference the real origin
     // vocabulary/predicate instead of re-deriving or hardcoding it.
     PLAN_RUN_WORKOUT_EXERCISE_ORIGINS: PLAN_RUN_WORKOUT_EXERCISE_ORIGINS,
-    planRunWorkoutExerciseIsPrescribedOrigin: planRunWorkoutExerciseIsPrescribedOrigin
+    planRunWorkoutExerciseIsPrescribedOrigin: planRunWorkoutExerciseIsPrescribedOrigin,
+    // FIRST-WORKOUT EVALUATION, CHOICE AND REFERENCE EDITS (spec revision 3.3)
+    planRunWorkoutRecordedUnit: planRunWorkoutRecordedUnit,
+    planRunIsApprovalRuleEntry: planRunIsApprovalRuleEntry,
+    planRunPrescribedHasWrittenWeight: planRunPrescribedHasWrittenWeight,
+    planRunUsableWeight: planRunUsableWeight,
+    planRunWorkingLoadBasis: planRunWorkingLoadBasis,
+    PLAN_RUN_CHOOSE_WL_KEYS: PLAN_RUN_CHOOSE_WL_KEYS,
+    PLAN_RUN_REFERENCE_EDIT_KEYS: PLAN_RUN_REFERENCE_EDIT_KEYS,
+    PLAN_RUN_EXPECTED_BEFORE_KEYS: PLAN_RUN_EXPECTED_BEFORE_KEYS,
+    PLAN_RUN_NEW_OPERATION_TYPES: PLAN_RUN_NEW_OPERATION_TYPES,
+    PLAN_RUN_FENCE_REASONS: PLAN_RUN_FENCE_REASONS,
+    planRunReferenceValueOk: planRunReferenceValueOk,
+    planRunValidateChooseWorkingLoadPackage: planRunValidateChooseWorkingLoadPackage,
+    planRunValidateReferenceEditPackage: planRunValidateReferenceEditPackage,
+    planRunCanonicalJson: planRunCanonicalJson,
+    planRunTimestampParts: planRunTimestampParts,
+    planRunExpectedBefore: planRunExpectedBefore,
+    planRunExpectedBeforeMatches: planRunExpectedBeforeMatches,
+    planRunReferenceIdOf: planRunReferenceIdOf,
+    planRunHeadId: planRunHeadId,
+    planRunChoiceEligibility: planRunChoiceEligibility,
+    planRunChoiceOffer: planRunChoiceOffer,
+    planRunBuildNewOperationReceipt: planRunBuildNewOperationReceipt,
+    planRunBuildFence: planRunBuildFence,
+    planRunBuildHead: planRunBuildHead,
+    planRunChoiceResultRefs: planRunChoiceResultRefs,
+    planRunEditResultRefs: planRunEditResultRefs,
+    planRunClassifyAttemptEvidence: planRunClassifyAttemptEvidence,
+    planRunPlainData: planRunPlainData,
+    planRunDigest: planRunDigest,
+    planRunGoverningRuleAndAssignment: planRunGoverningRuleAndAssignment,
+    planRunExerciseTrackingOf: planRunExerciseTrackingOf
   };
 }

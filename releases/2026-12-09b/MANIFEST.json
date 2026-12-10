@@ -1,0 +1,32 @@
+{
+  "build": "2026-12-09b",
+  "files": {
+    "styles.css": "a1ce7f37af551a62c01661c8cc916174b979886085eb1670122402cb7957a75f",
+    "app-update.js": "dfdcd9c01fcaec88027528386b2ec8925fd7a66ba23fbdc693552edf06733a34",
+    "firebase.js": "e27d6be5c3ee6e2051337d57b3996da2bba2b1fc1a21e010586081711d6924a0",
+    "stats-exact.js": "1928af2212806053654f5cafc67cae7bb1f104327ed1a25095de521b8c393cb4",
+    "app-data.js": "c520d35e62a82dd7eb649eecfe708ebb5682c09030ac75cde3ec7fc06500fded",
+    "app-library.js": "f02941bcaf2bc71fc602e32dad85810e86b5d99a22cca2c5af7c0a8d6e2ab8ff",
+    "app-collections.js": "994c1a60d4151d9a0334d1c86dcc02cb3b97b5226f6e77ee7369453f103c0ca2",
+    "app-plan.js": "f2c5e36de33a47d5a0307542465ce5a9d9402e127170c37ada3e67659f0c2335",
+    "plan-save-worker.js": "833de7b6b58aa7a9933c78e8da258bccbbf2ad4c1d49b69539cb68260f40fdc8",
+    "firebase-plan-progression.js": "a1addd895158b13ad9a725c6696f553a93553d39a2ec03ac3dd3fd42356f43f7",
+    "plan-run-model.js": "bb85e15cbaa7cb0b5a7d530019cbb8f7db83901ee57677b643f38516bec852b7",
+    "plan-run-failure-model.js": "69e03b5b820d173f8630d1b1ab81c53b2145e3ae788f0013dc6271a4e07d0dce",
+    "firebase-plan-run.js": "f4acecf1ae464e38028f7933bd35ccb9e7f7d74c5e40f85ae519aa4ba390848d",
+    "app-plan-run-attempts.js": "5b4b076ac2643e3b33023b4b1193e7155ede1c1829fccb6b64017a513b908657",
+    "app-plan-run-ui.js": "3e01d11ff1cb6e7c8c290d4ca8fdd7b57a258c3c305c2ed95ec59f4938d6385f",
+    "app-plan-run-start-ui.js": "0b891c55d95a21e4fca4cf93cd576bf5c46ad75453e4cfbf721ee3aca45cb8ce",
+    "app-plan-run-training-max-ui.js": "546989202b22cc09cb578426d75ece4d83499a1e4c1bcdbd4835fc132734437e",
+    "app-plan-run-logger-ui.js": "4b43ec5d68fdeb353be340f81b48814c40fb4011cac5f321e7336ae7ea3266c2",
+    "app-plan-run-failure-ui.js": "cad5782bbef8041a7239ecb9f99a46b624a23844a43012c9c6fd31e4aa2ae53a",
+    "app-plan-run-end-ui.js": "4ffc23b2946f5efa83ef90b1eb02246934b8608401e409c7bfd12742c4b7148c",
+    "app-core.js": "6fbe14caa4347f28b70bddb8ca2dede7ddfe88a439607c9679d7ecf5eacf2e7e",
+    "load-solver.js": "c38982dbc3d3d4f1a51986ba470dd780a778f5850d60b5e9b0df8814bf91d358",
+    "app-equipment.js": "8ef524ac2c295eea58a9440373c2680973ef2960a8b81ab25e30211f7e4e06cd",
+    "app-exercise-loading.js": "1271bf9349a2518a50ea608d0f711ef5cab84f9c46a981679daaf68884f99fc0",
+    "app-load-calc.js": "2928dccff8adf18b1f247e3444c57b0486ba0be3d4ac5f654c7763fb26869ae2",
+    "app-recording.js": "692c63c9464dfdcc9fb208ecd3e0a884ee5c9cdd61e92559930256fe79f0207c",
+    "app-rest-timer.js": "b11b3f89274a65a3166dae378d55fc4e1e215a568eb852fc155ac12bba429863"
+  }
+}

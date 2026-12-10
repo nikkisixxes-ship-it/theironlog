@@ -114,6 +114,7 @@ function openSettingsModal() {
   document.getElementById('settings-e1rm-formula').value = appDb.e1rmFormula || 'epley';
   updateUnitToggle();
   openModal('modal-settings');
+  if (typeof planRunPendingSavesLoad === 'function') planRunPendingSavesLoad();   // RELEASE B: Settings -> Pending saves
 }
 
 function saveSettings() {
@@ -1869,9 +1870,11 @@ function awDraftKind(w) {
 function awDraftFinishAttempt() {
   if (!currentWorkout || !currentWorkout.canonicalRun || typeof planRunLoggerFinishState === 'undefined') return null;
   const st = planRunLoggerFinishState;
-  if (!st || !st.pkg || (st.phase !== 'pending' && st.phase !== 'uncertain')) return null;
+  // RELEASE B: an attempt that needs review is kept like an unconfirmed one
+  // (same draft shape; the attempt store holds its outcome).
+  if (!st || !st.pkg || (st.phase !== 'pending' && st.phase !== 'uncertain' && st.phase !== 'needsReview')) return null;
   if (st.pkg.workoutId !== currentWorkout.id) return null;
-  return { phase: st.phase, pkg: st.pkg };
+  return { phase: st.phase === 'needsReview' ? 'uncertain' : st.phase, pkg: st.pkg };
 }
 function awDraftBody() {
   const w = Object.assign({}, currentWorkout); delete w._isEdit;
@@ -4634,13 +4637,13 @@ function toggleHistoryCard(wid) {
   document.querySelectorAll('[id^="hist-expanded-"]').forEach(el => { el.style.display = 'none'; });
   document.querySelectorAll('[id^="hist-highlights-"]').forEach(el => { el.style.display = ''; });
   document.querySelectorAll('[id^="hist-collapsed-"] .recent-card-chevron').forEach(el => { el.style.transform = ''; });
-  if (!isOpen) { expanded.innerHTML = buildRecentExpandedHtml(wid); expanded.style.display = 'block'; if (highlights) highlights.style.display = 'none'; if (chevron) chevron.style.transform = 'rotate(180deg)'; if (typeof planRunFailureUiHistoryFill === 'function') planRunFailureUiHistoryFill(wid, expanded); }
+  if (!isOpen) { expanded.innerHTML = buildRecentExpandedHtml(wid); expanded.style.display = 'block'; if (highlights) highlights.style.display = 'none'; if (chevron) chevron.style.transform = 'rotate(180deg)'; if (typeof planRunFailureUiHistoryFill === 'function') planRunFailureUiHistoryFill(wid, expanded); if (typeof planRunChoiceUiHistoryFill === 'function') planRunChoiceUiHistoryFill(wid, expanded); }
 }
 function toggleRecentCard(wid) {
   const expanded = document.getElementById(`recent-expanded-${wid}`); const chevron = document.querySelector(`#recent-collapsed-${wid} .recent-card-chevron`);
   if (!expanded) return; const isOpen = expanded.style.display !== 'none';
   document.querySelectorAll('.recent-card-expanded').forEach(el => { el.style.display = 'none'; }); document.querySelectorAll('.recent-card-chevron').forEach(el => { el.style.transform = ''; });
-  if (!isOpen) { expanded.innerHTML = buildRecentExpandedHtml(wid); expanded.style.display = 'block'; if (chevron) chevron.style.transform = 'rotate(180deg)'; if (typeof planRunFailureUiHistoryFill === 'function') planRunFailureUiHistoryFill(wid, expanded); }
+  if (!isOpen) { expanded.innerHTML = buildRecentExpandedHtml(wid); expanded.style.display = 'block'; if (chevron) chevron.style.transform = 'rotate(180deg)'; if (typeof planRunFailureUiHistoryFill === 'function') planRunFailureUiHistoryFill(wid, expanded); if (typeof planRunChoiceUiHistoryFill === 'function') planRunChoiceUiHistoryFill(wid, expanded); }
 }
 // HISTORY "Program details": show/hide the whole section. Its own tap only
 // (the card around it also opens/closes on tap).

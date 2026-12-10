@@ -390,7 +390,7 @@ function planRunLoggerCurrentUid() {
 function planRunLoggerBlocksEndForRun(planRunId) {
   var hasOpenWorkout = !!(typeof currentWorkout !== 'undefined' && currentWorkout && currentWorkout.canonicalRun && currentWorkout.canonicalRun.planRunId === planRunId);
   var hasUnresolvedFinish = !!(typeof planRunLoggerFinishState !== 'undefined' && planRunLoggerFinishState && planRunLoggerFinishState.pkg && planRunLoggerFinishState.pkg.planRunId === planRunId &&
-    (planRunLoggerFinishState.phase === 'pending' || planRunLoggerFinishState.phase === 'uncertain' || planRunLoggerFinishState.phase === 'alreadyCommittedUnverified'));
+    (planRunLoggerFinishState.phase === 'pending' || planRunLoggerFinishState.phase === 'uncertain' || planRunLoggerFinishState.phase === 'alreadyCommittedUnverified' || planRunLoggerFinishState.phase === 'needsReview'));
   return hasOpenWorkout || hasUnresolvedFinish;
 }
 
@@ -871,6 +871,8 @@ function planRunLoggerFinishHandleClick(event) {
   if (action === 'retry') planRunLoggerFinishRetry();
   else if (action === 'check-status') planRunLoggerFinishCheckStatus();
   else if (action === 'abandon') planRunLoggerFinishAbandon();
+  else if (action === 'stop') planRunLoggerFinishStop();
+  else if (action === 'save-again') planRunLoggerFinishSaveAgain();
 }
 function planRunLoggerFinishWireEvents(el) {
   if (!el || el.__planRunLoggerFinishWired) return;
@@ -902,7 +904,8 @@ function finishCanonicalRunWorkout() {
   // outcome the person has Abandoned) does not block this -- once
   // planRunLoggerFinishState is null again, a fresh Finish is an ordinary,
   // new, honest attempt.
-  if (planRunLoggerFinishState && (planRunLoggerFinishState.phase === 'pending' || planRunLoggerFinishState.phase === 'uncertain')) return;
+  if (planRunLoggerFinishState && (planRunLoggerFinishState.phase === 'pending' || planRunLoggerFinishState.phase === 'uncertain' ||
+      planRunLoggerFinishState.phase === 'fenced' || planRunLoggerFinishState.phase === 'needsReview')) return;
   var ownerUid = planRunLoggerCurrentUid();
   if (!ownerUid) { planRunLoggerFinishSetState({ phase: 'error', reason: 'noAuthenticatedUser' }); return; }
   // SYNCHRONOUS PRE-SAVE RECOMPUTATION (Round 8, Finding 1 -- the
@@ -939,22 +942,117 @@ function finishCanonicalRunWorkout() {
   planRunLoggerFinishAttempt(pkg, ownerUid);
 }
 
-function planRunLoggerFinishAttempt(pkg, ownerUid) {
-  planRunLoggerFinishSetState({ phase: 'pending', pkg: pkg });
-  var p;
-  try {
-    p = fsPlanRunPersistence.fsPlanRunFinish(pkg);
-  } catch (err) {
-    planRunLoggerFinishEnterUncertain(pkg, ownerUid);
-    return;
-  }
-  Promise.resolve(p).then(function (result) {
-    planRunLoggerFinishApplyOutcome(pkg, ownerUid, result);
-  }, function () {
-    planRunLoggerFinishEnterUncertain(pkg, ownerUid);
+// RELEASE B -- SAVE ATTEMPTS (spec 9.4). Every Finish attempt is recorded in
+// the device's attempt store: its prepared package before the first send,
+// and 'sending' before EVERY send (first send and Retry). If that record
+// can't be stored, nothing is sent (fails closed) and the screen says so.
+// The draft keeps its finishAttempt exactly as before.
+function planRunLoggerFinishAttemptRecord(pkg) {
+  var api = (typeof planRunAttemptsApi === 'function') ? planRunAttemptsApi() : null;
+  if (!api) return Promise.reject(Object.assign(new Error('attempt store unavailable'), { code: 'unavailable' }));
+  // A package prepared before this build (e.g. restored from a draft) is
+  // recorded on first use, under its own operation id.
+  return api.get(pkg.ownerUid, pkg.operationId).then(function (rec) {
+    return rec || api.prepareFinish(pkg);
+  }).then(function (rec) {
+    if (rec.phase === 'committed' || rec.phase === 'notCommitted' || rec.phase === 'integrityConflict') return rec;
+    return api.recordPhase(rec, { phase: 'sending', lastSendAt: Date.now() });
   });
 }
+// Records an outcome; a store failure here changes nothing on screen (the
+// next Check Status records it again).
+function planRunLoggerFinishRecordOutcome(pkg, patch) {
+  var api = (typeof planRunAttemptsApi === 'function') ? planRunAttemptsApi() : null;
+  if (!api) return Promise.resolve(null);
+  return api.recordPhase({ ownerUid: pkg.ownerUid, operationId: pkg.operationId }, patch).catch(function () { return null; })
+    .then(function (r) { if (typeof planRunAttemptsRefreshHold === 'function') planRunAttemptsRefreshHold(); return r; });
+}
 
+function planRunLoggerFinishAttempt(pkg, ownerUid) {
+  planRunLoggerFinishSetState({ phase: 'pending', pkg: pkg });
+  planRunLoggerFinishAttemptRecord(pkg).then(function (rec) {
+    if (!planRunLoggerFinishResultStillCurrent(pkg)) return;
+    if (rec.phase === 'committed') { planRunLoggerFinishResolveCommitted(pkg); return; }
+    if (rec.phase === 'notCommitted') { planRunLoggerFinishSetState({ phase: 'fenced', pkg: pkg, reason: rec.reason || null }); return; }
+    if (rec.phase === 'integrityConflict') { planRunLoggerFinishSetState({ phase: 'needsReview', pkg: pkg }); return; }
+    var p;
+    try {
+      p = fsPlanRunPersistence.fsPlanRunFinish(pkg);
+    } catch (err) {
+      planRunLoggerFinishRecordOutcome(pkg, { phase: 'unconfirmed', reason: 'sendError' });
+      planRunLoggerFinishEnterUncertain(pkg, ownerUid);
+      return;
+    }
+    Promise.resolve(p).then(function (result) {
+      planRunLoggerFinishSettle(pkg, ownerUid, result);
+    }, function (err) {
+      planRunLoggerFinishRecordOutcome(pkg, { phase: 'unconfirmed', reason: 'sendError', lastError: (err && (err.sdkCode || err.code)) || String(err) });
+      planRunLoggerFinishEnterUncertain(pkg, ownerUid);
+    });
+  }, function (err) {
+    // Nothing was sent by this tap. An earlier send may have been made, so
+    // the attempt stays unconfirmed (never "not saved").
+    if (!planRunLoggerFinishResultStillCurrent(pkg)) return;
+    planRunLoggerFinishSetState({ phase: 'uncertain', pkg: pkg, lastCheck: (err && err.code === 'unresolvedAttemptExists') ? 'earlierSaveUnresolved' : 'saveRecordUnavailable' });
+  });
+}
+// CORRECTION ROUND -- the verified outcome model for every Finish result
+// (attempt layer `settle`): its own commit -> Saved; a fence at its id ->
+// Not saved; conflicting evidence -> needs review; ANY other result
+// (a refusal of this call, a local preflight failure, no receipt yet) ->
+// Unconfirmed, keeping the package and Retry / Check Status / Stop this
+// save. The refusal's own explanation is still shown. (Replaces the
+// earlier planRunLoggerFinishAttemptPatch, which wrongly treated refusals
+// and unverified "already committed" results as definitive.)
+function planRunLoggerFinishSettle(pkg, ownerUid, result) {
+  var api = (typeof planRunAttemptsApi === 'function') ? planRunAttemptsApi() : null;
+  var route = function (r) {
+    if (typeof planRunAttemptsRefreshHold === 'function') planRunAttemptsRefreshHold();
+    if (!planRunLoggerFinishResultStillCurrent(pkg)) return;
+    var phase = r && r.phase;
+    if (phase === 'committed') {
+      if (planRunLoggerFinishResultConfirmsLocalContent(result)) planRunLoggerFinishCommit(pkg, result);
+      else planRunLoggerFinishResolveCommitted(pkg);
+      return;
+    }
+    if (phase === 'notCommitted') { planRunLoggerFinishSetState({ phase: 'fenced', pkg: pkg, reason: r.reason || null }); return; }
+    if (phase === 'integrityConflict') { planRunLoggerFinishSetState({ phase: 'needsReview', pkg: pkg, reason: r.reason || null }); return; }
+    planRunLoggerFinishSetState({ phase: 'uncertain', pkg: pkg, refusal: planRunLoggerFinishRefusalOf(result), lastCheck: (r && r.storeError) ? 'saveRecordUnavailable' : null });
+  };
+  if (!api) {
+    route(planRunLoggerFinishResultConfirmsLocalContent(result) ? { phase: 'committed' } : { phase: 'unconfirmed' });
+    return;
+  }
+  api.settle({ ownerUid: pkg.ownerUid, operationId: pkg.operationId }, result).then(route, function () {
+    route(planRunLoggerFinishResultConfirmsLocalContent(result) ? { phase: 'committed' } : { phase: 'unconfirmed', storeError: true });
+  });
+}
+// The explanation for a refused Finish (shown with the recovery controls).
+function planRunLoggerFinishRefusalOf(result) {
+  var o = result && result.outcome;
+  if (o === 'notEligibleForCompletion') return { phase: 'notEligible' };
+  if (o === 'budgetExceeded') return { phase: 'budgetExceeded', reasons: result.reasons || [] };
+  if (o === 'integrityConflict') return { phase: 'conflict', reason: result.reason || null };
+  if (o === 'invalidInput') return { phase: 'error', reason: result.reason || null };
+  if (o === 'occurrenceSkipped' || o === 'competingOperationCorroborated') return { phase: 'competing' };
+  return null;
+}
+// Committed by evidence (Check Status / Stop found the receipt): the
+// existing Finish status read supplies what the commit screen needs.
+function planRunLoggerFinishResolveCommitted(pkg) {
+  Promise.resolve(fsPlanRunPersistence.fsPlanRunCheckFinishStatus({ operationId: pkg.operationId, ownerUid: pkg.ownerUid, planRunId: pkg.planRunId, occurrenceId: pkg.occurrenceId, workoutId: pkg.workoutId }))
+    .then(function (result) {
+      if (!planRunLoggerFinishResultStillCurrent(pkg)) return;
+      if (result && (result.outcome === 'committed' || result.outcome === 'alreadyCommitted')) planRunLoggerFinishCommit(pkg, result);
+      else planRunLoggerFinishSetState({ phase: 'uncertain', pkg: pkg, lastCheck: (result && result.outcome) || 'unknown' });
+    }, function () {
+      if (!planRunLoggerFinishResultStillCurrent(pkg)) return;
+      planRunLoggerFinishSetState({ phase: 'uncertain', pkg: pkg, lastCheck: 'unreadable' });
+    });
+}
+
+// RELEASE B (correction round): no longer reached -- every Finish result now
+// goes through planRunLoggerFinishSettle (the verified outcome model).
 function planRunLoggerFinishApplyOutcome(pkg, expectedUid, result) {
   // LIFECYCLE-SAFETY CORRECTION, issue 2 -- staleness is now checked here,
   // for every outcome branch, not left unconsulted. A result that is no
@@ -1108,9 +1206,19 @@ function planRunLoggerFinishCommit(pkg, result) {
     // FAILURE RECOMMENDATIONS: an evaluated miss with a program
     // recommendation goes straight to the decision (it can also be reached
     // later from the Program's card on TRAIN).
-    if (result && Array.isArray(result.progressionDecisions) && result.progressionDecisions.length && typeof planRunFailureUiOpenForRun === 'function') {
-      planRunFailureUiOpenForRun(pkg.planRunId);
-    }
+    // RELEASE B: a first workout whose sets used different weights offers
+    // the optional "Choose your Working Load" first (it then leads to any
+    // decision); otherwise the decision opens directly, as before.
+    var openDecisions = function () {
+      if (result && Array.isArray(result.progressionDecisions) && result.progressionDecisions.length && typeof planRunFailureUiOpenForRun === 'function') {
+        planRunFailureUiOpenForRun(pkg.planRunId);
+      }
+    };
+    if (typeof planRunChoiceUiAfterFinish === 'function') {
+      planRunChoiceUiAfterFinish(pkg, result).then(function (opened) {
+        if (!opened && typeof activePage === 'function' && activePage() === 'page-home') openDecisions();
+      }, function () { if (typeof activePage === 'function' && activePage() === 'page-home') openDecisions(); });
+    } else openDecisions();
   } else {
     // Not on #page-log right now -- no toast, no redirect (issue 2's
     // explicit requirement). #plan-run-finish-status and the Finish button
@@ -1157,52 +1265,65 @@ function planRunLoggerFinishCheckStatus() {
   if (!ownerUid || ownerUid !== st.pkg.ownerUid) return;
   var pkg = st.pkg;
   planRunLoggerFinishSetState(Object.assign({}, st, { checking: true }));
-  var p;
-  try {
-    p = fsPlanRunPersistence.fsPlanRunCheckFinishStatus({
-      operationId: pkg.operationId, ownerUid: pkg.ownerUid, planRunId: pkg.planRunId,
-      occurrenceId: pkg.occurrenceId, workoutId: pkg.workoutId
-    });
-  } catch (err) {
+  // RELEASE B: server reads only, classified by exact evidence against this
+  // attempt's own prepared package (a receipt -> Saved; a fence -> Not
+  // saved; anything else at the id -> needs review; nothing -> unconfirmed).
+  planRunLoggerFinishWithRecord(pkg, function (api, rec) { return api.checkStatus(rec); }, 'checkStatus');
+}
+// Runs an attempt-layer action (Check Status / Stop this save) for the
+// Finish attempt and shows its outcome.
+function planRunLoggerFinishWithRecord(pkg, action, label) {
+  var api = (typeof planRunAttemptsApi === 'function') ? planRunAttemptsApi() : null;
+  var fail = function (why) { if (!planRunLoggerFinishResultStillCurrent(pkg)) return; planRunLoggerFinishSetState({ phase: 'uncertain', pkg: pkg, checking: false, lastCheck: why }); };
+  if (!api) { fail('saveRecordUnavailable'); return; }
+  api.get(pkg.ownerUid, pkg.operationId).then(function (rec) { return rec || api.prepareFinish(pkg); }).then(function (rec) {
+    return action(api, rec);
+  }).then(function (r) {
+    if (typeof planRunAttemptsRefreshHold === 'function') planRunAttemptsRefreshHold();
     if (!planRunLoggerFinishResultStillCurrent(pkg)) return;
-    planRunLoggerFinishSetState(Object.assign({}, planRunLoggerFinishState, { checking: false }));
-    return;
-  }
-  Promise.resolve(p).then(function (result) {
-    if (!planRunLoggerFinishResultStillCurrent(pkg)) return;
-    // LIFECYCLE-SAFETY CORRECTION, ROUND 2, issue 5 -- deliberately NOT
-    // gated on packageHashVerified the way planRunLoggerFinishApplyOutcome
-    // now is (see that function and this file's own header). Check Status
-    // is read-only, identity-only input (never carries pkg.workout, so
-    // fsPlanRunCheckFinishStatus can never honestly set that flag true for
-    // ANY outcome -- gating on it here would treat every legitimate
-    // "confirm my own uncertain attempt" recovery as unverified, breaking
-    // the existing, accepted Check Status contract). This is safe as-is:
-    // `pkg` here is always `st.pkg`, the SAME package this exact uncertain
-    // attempt already submitted via a real fsPlanRunFinish call -- and the
-    // re-entry guard in finishCanonicalRunWorkout blocks any OTHER attempt
-    // for this workoutId for as long as this one stays 'uncertain', so
-    // nothing else can have raced it. The ambiguity this round's fix
-    // addresses is only ever introduced by Abandon (which ends this exact
-    // tracking first, before a DIFFERENT, possibly-edited attempt can ever
-    // be built) -- Check Status can therefore never observe it.
-    if (result && (result.outcome === 'committed' || result.outcome === 'alreadyCommitted')) {
-      planRunLoggerFinishCommit(pkg, result);
-      return;
-    }
-    if (result && result.outcome === 'confirmedAbsent') {
-      // The Finish never actually happened -- the SAME pending pkg is still
-      // safe to Retry (nothing was committed under it).
-      planRunLoggerFinishSetState({ phase: 'uncertain', pkg: pkg, checking: false, lastCheck: 'confirmedAbsent' });
-      return;
-    }
-    // occurrenceSkipped/competingOperationCorroborated/integrityConflict/
-    // anything else -- stay uncertain, report the check's own result
-    // honestly, still offering Retry/Check Status/Abandon.
-    planRunLoggerFinishSetState({ phase: 'uncertain', pkg: pkg, checking: false, lastCheck: (result && result.outcome) || 'unknown' });
+    if (!r || r.phase === 'blocked') { fail('saveRecordUnavailable'); return; }
+    if (r.phase === 'committed') { planRunLoggerFinishResolveCommitted(pkg); return; }
+    if (r.phase === 'notCommitted') { planRunLoggerFinishSetState({ phase: 'fenced', pkg: pkg, reason: r.reason || null }); return; }
+    if (r.phase === 'integrityConflict') { planRunLoggerFinishSetState({ phase: 'needsReview', pkg: pkg }); return; }
+    fail(label === 'stop' ? 'stopUnconfirmed' : (r.reason || 'noReceiptYet'));
+  }, function (err) { fail((err && err.code === 'unresolvedAttemptExists') ? 'earlierSaveUnresolved' : 'saveRecordUnavailable'); });
+}
+// Stop this save (spec 9.4): fences this operation id so it can never
+// commit. If the earlier save already reached the server it stays saved.
+function planRunLoggerFinishStop() {
+  var st = planRunLoggerFinishState;
+  if (!st || st.phase !== 'uncertain' || !st.pkg || st.checking) return;
+  var ownerUid = planRunLoggerCurrentUid();
+  if (!ownerUid || ownerUid !== st.pkg.ownerUid) return;
+  var pkg = st.pkg;
+  planRunLoggerFinishSetState(Object.assign({}, st, { checking: true }));
+  planRunLoggerFinishWithRecord(pkg, function (api, rec) { return api.stop(rec); }, 'stop');
+}
+// Save workout again (only after a definitive "Not saved"): a NEW Finish
+// attempt -- fresh operation id, same workout id, the workout as it is now --
+// stored as prepared before the draft's finishAttempt is replaced.
+function planRunLoggerFinishSaveAgain() {
+  var st = planRunLoggerFinishState;
+  if (!st || st.phase !== 'fenced' || !st.pkg || !currentWorkout || currentWorkout.id !== st.pkg.workoutId) return;
+  var ownerUid = planRunLoggerCurrentUid();
+  if (!ownerUid || ownerUid !== st.pkg.ownerUid) return;
+  var api = (typeof planRunAttemptsApi === 'function') ? planRunAttemptsApi() : null;
+  if (!api) return;
+  if (typeof recomputeAllSetPRFlags === 'function') recomputeAllSetPRFlags(currentWorkout);
+  var nowTs = (typeof firebase !== 'undefined' && firebase.firestore && firebase.firestore.Timestamp) ? firebase.firestore.Timestamp.now() : { seconds: Math.floor(Date.now() / 1000), nanoseconds: 0 };
+  var built = planRunLoggerBuildWorkoutDoc(currentWorkout, ownerUid, nowTs);
+  if (!built.ok) { planRunLoggerFinishSetState({ phase: 'error', reason: built.reason }); return; }
+  var old = st.pkg;
+  var fresh = { operationId: uid(), ownerUid: ownerUid, planRunId: old.planRunId, occurrenceId: old.occurrenceId, workoutId: old.workoutId, workout: built.workout };
+  var runReplacements = (typeof planRunPendingReplacementsForFinish === 'function') ? planRunPendingReplacementsForFinish() : [];
+  if (runReplacements.length) fresh.runReplacements = runReplacements;
+  planRunLoggerFinishSetState(Object.assign({}, st, { checking: true }));
+  api.prepareFinishReplacement({ ownerUid: old.ownerUid, operationId: old.operationId }, fresh).then(function () {
+    if (!currentWorkout || currentWorkout.id !== old.workoutId) return;
+    planRunLoggerFinishCurrentOperationId = fresh.operationId;
+    planRunLoggerFinishAttempt(fresh, ownerUid);   // replaces the draft's finishAttempt (pending) now that fresh is stored
   }, function () {
-    if (!planRunLoggerFinishResultStillCurrent(pkg)) return;
-    planRunLoggerFinishSetState(Object.assign({}, planRunLoggerFinishState, { checking: false }));
+    if (planRunLoggerFinishState && planRunLoggerFinishState.pkg === old) planRunLoggerFinishSetState(Object.assign({}, planRunLoggerFinishState, { checking: false, saveAgainFailed: true }));
   });
 }
 
@@ -1215,7 +1336,9 @@ function planRunLoggerFinishCheckStatus() {
 // abandoned attempt secretly did commit).
 function planRunLoggerFinishAbandon() {
   var st = planRunLoggerFinishState;
-  if (!st || (st.phase !== 'uncertain' && st.phase !== 'conflict' && st.phase !== 'notEligible' && st.phase !== 'budgetExceeded' && st.phase !== 'error' && st.phase !== 'competing' && st.phase !== 'alreadyCommittedUnverified')) return;
+  // RELEASE B: an unconfirmed attempt is never abandoned (spec I12): it is
+  // resolved by Check Status, Retry or Stop this save.
+  if (!st || (st.phase !== 'conflict' && st.phase !== 'notEligible' && st.phase !== 'budgetExceeded' && st.phase !== 'error' && st.phase !== 'competing' && st.phase !== 'alreadyCommittedUnverified')) return;
   planRunLoggerFinishState = null;
   planRunLoggerFinishCurrentOperationId = null;
   planRunLoggerFinishRender();
@@ -1233,6 +1356,14 @@ function planRunLoggerRestoreFromDraft(finishAttempt) {
   if (finishAttempt && finishAttempt.pkg && currentWorkout && finishAttempt.pkg.workoutId === currentWorkout.id) {
     planRunLoggerFinishState = { phase: 'uncertain', pkg: finishAttempt.pkg };
     planRunLoggerFinishCurrentOperationId = finishAttempt.pkg.operationId;
+    // RELEASE B: a recorded definitive outcome (e.g. stopped before a
+    // reload) is shown as such; anything else stays unconfirmed.
+    var rpkg = finishAttempt.pkg, api = (typeof planRunAttemptsApi === 'function') ? planRunAttemptsApi() : null;
+    if (api && rpkg.ownerUid === planRunLoggerCurrentUid()) api.get(rpkg.ownerUid, rpkg.operationId).then(function (rec) {
+      if (!rec || !planRunLoggerFinishState || planRunLoggerFinishState.pkg !== rpkg || planRunLoggerFinishState.phase !== 'uncertain') return;
+      if (rec.phase === 'notCommitted') planRunLoggerFinishSetState({ phase: 'fenced', pkg: rpkg, reason: rec.reason || null });
+      else if (rec.phase === 'integrityConflict') planRunLoggerFinishSetState({ phase: 'needsReview', pkg: rpkg });
+    }, function () {});
   } else {
     planRunLoggerFinishState = null;
     planRunLoggerFinishCurrentOperationId = null;
@@ -1300,6 +1431,30 @@ function planRunLoggerFinishOutcomeMessage(phase, st) {
   return 'Nothing was saved.';
 }
 
+// A refusal of the latest try, worded without claiming nothing was saved
+// (an earlier try of the same save may still have reached the server).
+function planRunLoggerFinishRefusalText(ref) {
+  if (ref.phase === 'notEligible') return 'The server refused this try: this Session doesn’t have enough recorded evidence to complete. Check that your prescribed sets are marked complete with the required reps/time.';
+  if (ref.phase === 'budgetExceeded') return 'The server refused this try: this Session is too large to finish in one operation.';
+  if (ref.phase === 'conflict') return 'The server refused this try: it found a conflict with this Run’s saved data.';
+  if (ref.phase === 'competing') return 'The server refused this try: this Session was already resolved by another attempt (e.g. another open tab).';
+  if (ref.phase === 'error' && ref.reason === 'progressionDecisionsRequireFeatureBuild') return 'The server refused this try: this Session needs a newer version of the app.';
+  return 'This try couldn’t be completed.';
+}
+function planRunLoggerFinishLastCheckText(st) {
+  if (!st.lastCheck || st.lastCheck === 'confirmedAbsent') return '';
+  if (st.lastCheck === 'saveRecordUnavailable') return ' This device couldn’t store the save record, so nothing was sent just now.';
+  if (st.lastCheck === 'earlierSaveUnresolved') return ' An earlier save of this workout is still unconfirmed.';
+  if (st.lastCheck === 'stopUnconfirmed') return ' Stop wasn’t confirmed yet — you can try again.';
+  if (st.lastCheck === 'noReceiptYet') return ' No saved copy was found yet. That alone doesn’t mean it wasn’t saved.';
+  return ' (Last check: ' + escapeHtml(st.lastCheck) + '.)';
+}
+function planRunLoggerFinishFenceText(reason) {
+  if (reason === 'userStopped') return 'you stopped this save.';
+  if (reason === 'conflict') return 'it changed elsewhere.';
+  if (reason === 'notEligible') return 'it is no longer eligible.';
+  return 'this save can’t complete.';
+}
 function planRunLoggerFinishRender() {
   var container = planRunLoggerFinishContainer();
   var finishBtn = document.getElementById('log-finish-btn');
@@ -1316,13 +1471,23 @@ function planRunLoggerFinishRender() {
     html = '<div data-testid="finish-pending" style="padding:8px;border-radius:6px;background:#eef;color:#046;margin-top:8px">Saving…</div>';
     if (finishBtn) finishBtn.disabled = true;
   } else if (st.phase === 'uncertain') {
-    html = '<div data-testid="finish-uncertain" style="padding:8px;border-radius:6px;background:#ffe;color:#740;margin-top:8px">We couldn’t confirm whether this Session was saved. Nothing is shown as saved until we know for sure.'
-      + (st.lastCheck && st.lastCheck !== 'confirmedAbsent' ? ' (Last check: ' + escapeHtml(st.lastCheck) + '.)' : '') + '</div>';
+    html = (st.refusal ? '<div data-testid="finish-refusal" style="padding:8px;border-radius:6px;background:#fee;color:#900;margin-top:8px">' + escapeHtml(planRunLoggerFinishRefusalText(st.refusal)) + '</div>' : '')
+      + '<div data-testid="finish-uncertain" style="padding:8px;border-radius:6px;background:#ffe;color:#740;margin-top:8px">We couldn’t confirm whether this Session was saved. Nothing is shown as saved until we know for sure.'
+      + planRunLoggerFinishLastCheckText(st) + '</div>';
     html += '<div style="margin-top:6px">'
       + '<button type="button" class="btn-primary" data-testid="finish-retry-btn" data-planrun-finish-action="retry" ' + (st.checking ? 'disabled' : '') + '>Retry</button> '
       + '<button type="button" class="btn-secondary" data-testid="finish-check-status-btn" data-planrun-finish-action="check-status" ' + (st.checking ? 'disabled' : '') + '>Check Status</button> '
-      + '<button type="button" class="btn-secondary" data-testid="finish-abandon-btn" data-planrun-finish-action="abandon" ' + (st.checking ? 'disabled' : '') + '>Abandon</button>'
-      + '</div>';
+      + '<button type="button" class="btn-secondary" data-testid="finish-stop-btn" data-planrun-finish-action="stop" ' + (st.checking ? 'disabled' : '') + '>Stop this save</button>'
+      + '</div>'
+      + '<div data-testid="finish-stop-help" style="font-size:12px;color:var(--text3);margin-top:4px">Stop this save: if the earlier save already reached the server, it stays saved. Otherwise it is cancelled for good.</div>';
+    if (finishBtn) finishBtn.disabled = true;
+  } else if (st.phase === 'fenced') {
+    html = '<div data-testid="finish-not-saved" style="padding:8px;border-radius:6px;background:#fee;color:#900;margin-top:8px">Not saved — ' + escapeHtml(planRunLoggerFinishFenceText(st.reason)) + ' Your workout is still open.</div>';
+    html += '<div style="margin-top:6px"><button type="button" class="btn-primary" data-testid="finish-save-again-btn" data-planrun-finish-action="save-again" ' + (st.checking ? 'disabled' : '') + '>Save workout again</button></div>';
+    if (st.saveAgainFailed) html += '<div data-testid="finish-save-again-failed" style="font-size:13px;color:#900;margin-top:4px">This workout couldn’t be prepared to save again on this device. Nothing was sent.</div>';
+    if (finishBtn) finishBtn.disabled = true;
+  } else if (st.phase === 'needsReview') {
+    html = '<div data-testid="finish-needs-review" style="padding:8px;border-radius:6px;background:#fee;color:#900;margin-top:8px">Couldn’t be confirmed — needs review. Something unexpected is stored for this save, so it is kept as it is and nothing more is sent. Your workout is still open.</div>';
     if (finishBtn) finishBtn.disabled = true;
   } else if (st.phase === 'notEligible' || st.phase === 'budgetExceeded' || st.phase === 'conflict' || st.phase === 'competing' || st.phase === 'error') {
     html = '<div data-testid="finish-rejected" style="padding:8px;border-radius:6px;background:#fee;color:#900;margin-top:8px">' + escapeHtml(planRunLoggerFinishOutcomeMessage(st.phase, st)) + '</div>';
