@@ -2355,6 +2355,7 @@ input[type=number]::-webkit-outer-spin-button, input[type=number]::-webkit-inner
 .pl-field > span { font-size: 13px; color: var(--text3); }
 .pl-field input, .pl-field select, .pl-field textarea { min-height: 44px; padding: 9px 10px; font-size: 16px; color-scheme: dark; }
 .pl-field textarea { min-height: 58px; }
+.pl-ex-current { font-size: 16px; color: var(--text); padding: 2px 0; overflow-wrap: anywhere; }
 .pl-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .pl-detail-fields { display: grid; gap: 8px; padding: 4px 12px 12px; border-top: 1px solid var(--border); }
 .pl-check { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text2); text-transform: none; letter-spacing: 0; }

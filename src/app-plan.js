@@ -15252,11 +15252,93 @@ function planUiAddSession(mi) {
   planCanonicalEditorHandleAddSession(mi);
   if (mc.sessions.length > before) planCanonicalEditorNavOpenSession(mi, before);
 }
-function planUiAddExercise(mi, si) {
+// ---- PLAN EXERCISE PICKER: Add Exercise and Change Exercise open the
+// shared LIBRARY picker (app-library.js openExBrowser, the same
+// 'exactSelect' picker the Workout Logger's Add Exercise uses: Collections,
+// search, sorting, filters, Create Custom, Randomize). Only the selection
+// callback is PLAN-specific.
+//
+// The picker is opened for one target, remembered by object identity (the
+// editor state, its draft, the microcycle, the session and, for Change, the
+// exercise entry and the exercise it had). When a selection comes back, the
+// target must still be the current one; otherwise nothing is applied (an
+// account change or Back to Programs replaces the editor state, and a
+// removed or moved entry is no longer found). The draft is edited in place
+// through the existing handlers, so it, the navigation layer and the save
+// protections are untouched. Cancel (closing the picker) applies nothing.
+function planUiExercisePickerAvailable() {
+  return typeof openExBrowser === 'function' && planCanonicalEditorExerciseOptions().length > 0;
+}
+function planUiExercisePickerCapture(mi, si, ei) {
+  var st = planCanonicalEditorState;
+  var mc = planCanonicalEditorResolveMicrocycle(mi);
   var sess = planCanonicalEditorResolveSession(mi, si);
-  var before = sess.exercises.length;
-  planCanonicalEditorHandleAddExercise(mi, si);
-  if (sess.exercises.length > before) planCanonicalEditorNavOpenExercise(mi, si, before);
+  var ex = (ei === null || ei === undefined) ? null : planCanonicalEditorResolveExercise(mi, si, ei);
+  return { st: st, es: st.editorState, mc: mc, sess: sess, ex: ex, exerciseIdAtOpen: ex ? ex.exerciseId : null };
+}
+// Returns the target's current indexes, or null when it is no longer current.
+function planUiExercisePickerResolve(t) {
+  var st = planCanonicalEditorState;
+  if (!st || st !== t.st || st.editorState !== t.es) return null;
+  var mi = t.es.microcycles.indexOf(t.mc);
+  if (mi < 0) return null;
+  var si = (t.mc.sessions || []).indexOf(t.sess);
+  if (si < 0) return null;
+  var ei = null;
+  if (t.ex) {
+    ei = (t.sess.exercises || []).indexOf(t.ex);
+    if (ei < 0 || t.ex.exerciseId !== t.exerciseIdAtOpen) return null;
+  }
+  return { mi: mi, si: si, ei: ei };
+}
+function planUiExercisePickerRefuse(message) {
+  if (typeof closeModal === 'function') closeModal('modal-ex-browser');
+  if (typeof showToast === 'function') showToast(message, 'error');
+}
+function planUiExercisePickerOpen(target, apply) {
+  openExBrowser('exactSelect', function (exId) {
+    var cur = planUiExercisePickerResolve(target);
+    if (!cur) {
+      planUiExercisePickerRefuse('Not changed: the program changed while the picker was open, so the exercise was not applied.');
+      return;
+    }
+    if (!planCanonicalEditorGuardMutable('planUiExercisePickerOpen')) {
+      planUiExercisePickerRefuse('Not changed: the program can\'t be edited while a save is in progress or unconfirmed.');
+      return;
+    }
+    apply(cur, exId);
+  }, 'plan');
+}
+function planUiAddExercise(mi, si) {
+  if (!planUiExercisePickerAvailable()) {
+    // No exercise catalog or picker loaded (never in the app itself): the
+    // previous behavior, an empty entry with a typed exercise id.
+    var sess = planCanonicalEditorResolveSession(mi, si);
+    var before = sess.exercises.length;
+    planCanonicalEditorHandleAddExercise(mi, si);
+    if (sess.exercises.length > before) planCanonicalEditorNavOpenExercise(mi, si, before);
+    return;
+  }
+  if (!planCanonicalEditorGuardMutable('planUiAddExercise')) return;
+  planUiExercisePickerOpen(planUiExercisePickerCapture(mi, si, null), function (cur, exId) {
+    var s = planCanonicalEditorResolveSession(cur.mi, cur.si);
+    var n = s.exercises.length;
+    planCanonicalEditorHandleAddExercise(cur.mi, cur.si);
+    if (s.exercises.length <= n) return;
+    planCanonicalEditorHandleSetExerciseField(cur.mi, cur.si, n, 'exerciseId', exId);
+    planCanonicalEditorNavOpenExercise(cur.mi, cur.si, n);
+  });
+}
+// Replacing changes only the entry's exercise, exactly as the previous
+// exercise dropdown did: sets, notes, progression, series links, Gateway,
+// recommended replacements, identities and order are kept.
+function planUiChangeExercise(mi, si, ei) {
+  if (!planUiExercisePickerAvailable()) return;
+  if (!planCanonicalEditorGuardMutable('planUiChangeExercise')) return;
+  planUiExercisePickerOpen(planUiExercisePickerCapture(mi, si, ei), function (cur, exId) {
+    planCanonicalEditorHandleSetExerciseField(cur.mi, cur.si, cur.ei, 'exerciseId', exId);
+    planCanonicalEditorRender();
+  });
 }
 function planUiAddSet(mi, si, ei) {
   var ex = planCanonicalEditorResolveExercise(mi, si, ei);
@@ -15820,20 +15902,18 @@ function planCanonicalEditorRender() {
   var exerciseOptions = planCanonicalEditorExerciseOptions();
   function exerciseSelectHtml(mi, si, ei, ex) {
     var idx = planCanonicalEditorIdxAttrs(mi, si, ei);
-    if (!exerciseOptions.length) {
+    if (!exerciseOptions.length || typeof openExBrowser !== 'function') {
       return '<label class="pl-field"><span>Exercise</span><input type="text" data-testid="exercise-id-input"' + idx + ' ' + lockedAttr + ' placeholder="exercise id" value="' + escapeHtml(ex.exerciseId || '') + '" oninput="planCanonicalEditorHandleSetExerciseField(' + mi + ',' + si + ',' + ei + ',\'exerciseId\',this.value)"></label>';
     }
-    var foundCurrent = false;
-    var optionsHtml = '<option value="">Select exercise</option>' + exerciseOptions.map(function (opt) {
-      var selected = opt.id === ex.exerciseId;
-      if (selected) foundCurrent = true;
-      return '<option value="' + escapeHtml(opt.id) + '" ' + (selected ? 'selected' : '') + '>' + escapeHtml(opt.name || opt.id) + '</option>';
-    }).join('');
-    if (ex.exerciseId && !foundCurrent) {
-      optionsHtml += '<option value="' + escapeHtml(ex.exerciseId) + '" selected>' + escapeHtml(ex.exerciseId) + '</option>';
-    }
-    // Choosing an exercise also refreshes the row title above it.
-    return '<label class="pl-field"><span>Exercise</span><select data-testid="exercise-select"' + idx + ' ' + lockedAttr + ' onchange="planCanonicalEditorHandleSetExerciseField(' + mi + ',' + si + ',' + ei + ',\'exerciseId\',this.value);planCanonicalEditorRender()">' + optionsHtml + '</select></label>';
+    // PLAN EXERCISE PICKER: the shared LIBRARY picker replaces the old
+    // dropdown (planUiChangeExercise). An id missing from the catalog is
+    // shown as the id itself, as the dropdown did.
+    var hasEx = !!ex.exerciseId;
+    var known = hasEx && exerciseOptions.some(function (opt) { return opt.id === ex.exerciseId; });
+    var current = !hasEx ? 'No exercise selected' : (known ? planCanonicalGetExerciseName(ex.exerciseId) : ex.exerciseId);
+    return '<div class="pl-field"><span>Exercise</span>' +
+      '<div class="pl-ex-current" data-testid="exercise-current"' + idx + '>' + escapeHtml(current) + '</div>' +
+      '<button type="button" class="pl-btn" data-testid="exercise-change-btn"' + idx + ' ' + lockedAttr + ' onclick="planUiChangeExercise(' + mi + ',' + si + ',' + ei + ')">' + (hasEx ? 'Change Exercise' : 'Choose Exercise') + '</button></div>';
   }
 
   // Every existing canonical Set field, unchanged rules: each type selector
