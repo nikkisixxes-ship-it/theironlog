@@ -79,6 +79,67 @@ function prCtxKey(uid) { return PLAN_RUN_REF_CTX_PREFIX + uid; }
 function prStore() { try { return (typeof localStorage !== 'undefined') ? localStorage : null; } catch (e) { return null; } }
 function prOpenOwner() { return (typeof awDraftOwnerUid !== 'undefined' && awDraftOwnerUid) || prUid(); }
 
+// ---- Reference identity for the Finish gate (CORRECTION 2) ----------------------
+// Every reference (standalone Rule or series) the open Session's assignments
+// can use, derived from the VERIFIED occurrence -- at launch, or at Resume
+// from the launch-mode check -- independently of the display context and of
+// which workout an edit attempt was made in (a cancelled and restarted
+// Session has a new workout id but the same references). Until it is known
+// for the open workout, Finish waits.
+function planRunRefEditKeysForOccurrence(occurrence, planRunId) {
+  var keys = {};
+  ((occurrence && occurrence.assignments) || []).forEach(function (a) {
+    (a.rules || []).forEach(function (rl) {
+      if (!rl || !rl.enabled || !planRunValueKindForAdjustment(rl.adjustmentType)) return;
+      var sid = planRunRuleEntrySeriesId(rl);
+      var stateId = sid !== null ? planRunBuildSeriesStateId(planRunId, sid) : planRunBuildRuleStateId(planRunId, rl.planRuleId);
+      if (stateId) keys[(sid !== null ? 'series_' : 'rule_') + stateId] = true;
+    });
+  });
+  return keys;
+}
+function planRunRefEditSetIdentity(occurrence) {
+  var cr = currentWorkout && currentWorkout.canonicalRun;
+  if (!cr || !occurrence || occurrence.occurrenceId !== cr.occurrenceId) return false;
+  planRunRefEdit.identity = { workoutId: currentWorkout.id, ownerUid: prUid(), state: 'ready', keys: planRunRefEditKeysForOccurrence(occurrence, cr.planRunId) };
+  return true;
+}
+// Resume without a verified occurrence in hand: read it (the same launch-mode
+// check Resume uses). Failure leaves Finish waiting, with "Check again".
+function planRunRefEditVerifyIdentity() {
+  var cr = currentWorkout && currentWorkout.canonicalRun, uid = prUid(), gen = prGen();
+  if (!cr || !uid) return Promise.resolve();
+  var wid = currentWorkout.id;
+  planRunRefEdit.identity = { workoutId: wid, ownerUid: uid, state: 'checking', keys: {} };
+  planRunRefEditRenderBanner();
+  var p;
+  try { p = Promise.resolve(fsPlanRunPersistence.fsPlanRunReadForDisplay({ ownerUid: uid, planRunId: cr.planRunId, occurrenceId: cr.occurrenceId, mode: 'launch' })); }
+  catch (e) { p = Promise.reject(e); }
+  return (planRunRefEdit.identityPromise = p.then(function (res) {
+    if (prUid() !== uid || prGen() !== gen || !currentWorkout || currentWorkout.id !== wid) return;
+    if (!res || res.outcome !== 'verified' || !planRunRefEditSetIdentity(res.occurrence)) throw new Error('notVerified');
+    if (!planRunRefEdit.resumeOccurrence) planRunRefEdit.resumeOccurrence = { workoutId: wid, occurrence: res.occurrence };
+    planRunRefEditRenderBanner();
+  }).catch(function () {
+    if (prUid() !== uid || prGen() !== gen || !currentWorkout || currentWorkout.id !== wid) return;
+    planRunRefEdit.identity = { workoutId: wid, ownerUid: uid, state: 'error', keys: {} };
+    planRunRefEditRenderBanner();
+  }));
+}
+// Identity unknown for the open workout and no check in flight (e.g. after an
+// account-boundary reset): start one, so Finish never waits forever.
+function planRunRefEditEnsureIdentity() {
+  if (!currentWorkout || !currentWorkout.canonicalRun) return null;
+  var id = planRunRefEdit.identity;
+  if (id && id.workoutId === currentWorkout.id && id.ownerUid === prUid()) return id.state === 'checking' ? planRunRefEdit.identityPromise : null;
+  return planRunRefEditVerifyIdentity();
+}
+function planRunRefEditIdentityState() {
+  var id = planRunRefEdit.identity;
+  if (!currentWorkout || !id || id.workoutId !== currentWorkout.id || id.ownerUid !== prUid()) return 'checking';
+  return id.state;
+}
+
 // ---- Reference context -----------------------------------------------------------
 // The rows of an occurrence that get a control: an enabled Rule that needs the
 // lifter's approval (successRequiresApproval === true), with a Training Max or
@@ -142,7 +203,8 @@ function planRunRefEditFinishWhenChecked() {
   var wid = currentWorkout && currentWorkout.id, uid = prUid(), gen = prGen();
   if (!wid || planRunRefEditFinishQueued === wid) return;
   planRunRefEditFinishQueued = wid;
-  Promise.resolve(planRunRefEditLoadAttempts()).then(function () {
+  var idWait = planRunRefEditIdentityState() === 'checking' ? planRunRefEditEnsureIdentity() : null;
+  Promise.all([planRunRefEditLoadAttempts(), idWait]).then(function () {
     planRunRefEditFinishQueued = null;
     if (!currentWorkout || currentWorkout.id !== wid || prUid() !== uid || prGen() !== gen) return;
     var why = planRunRefEditBlocksFinish();
@@ -175,6 +237,7 @@ function planRunRefEditOnLaunch(occurrence, refs) {
   planRunRefEditSaveCtx();
   planRunRefEdit.attempts = {}; planRunRefEdit.attemptsState = 'idle'; planRunRefEdit.attemptsFor = null;
   planRunRefEdit.workoutAttemptKeys = {}; planRunRefEdit.resumeOccurrence = null; planRunRefEdit.ctxRereadFailed = null;
+  planRunRefEdit.identity = null; planRunRefEditSetIdentity(occurrence);
   planRunRefEditLoadAttempts();
 }
 // The logger was restored from the recovery draft. The context is read back;
@@ -189,6 +252,9 @@ function planRunRefEditOnRestore() {
   var c = planRunRefEditReadCtx(uid, currentWorkout.id);
   planRunRefEdit.attempts = {}; planRunRefEdit.attemptsState = 'idle'; planRunRefEdit.attemptsFor = null;
   planRunRefEdit.workoutAttemptKeys = {}; planRunRefEdit.resumeOccurrence = null; planRunRefEdit.ctxRereadFailed = null;
+  // CORRECTION 2: the Finish gate's reference identity, from the verified occurrence.
+  planRunRefEdit.identity = null;
+  if (!planRunRefEditSetIdentity(occ)) planRunRefEditVerifyIdentity();
   if (c && c.planRunId === cr.planRunId && c.occurrenceId === cr.occurrenceId) { planRunRefEdit.ctx = c; planRunRefEditLoadAttempts(); return; }
   planRunRefEdit.ctx = null;
   // CORRECTION 1 (F1): the edit attempts are read at once, independently of
@@ -231,7 +297,7 @@ function planRunRefEditResetForAuthChange() {
   planRunRefEdit.reqSeq++; planRunRefEdit.attemptsSeq++;
   planRunRefEdit.editor = null; planRunRefEdit.refill = null;
   planRunRefEdit.attempts = {}; planRunRefEdit.attemptsState = 'idle'; planRunRefEdit.attemptsFor = null; planRunRefEdit.lastSig = null; planRunRefEdit.lastSigFor = null;
-  planRunRefEdit.ctx = null; planRunRefEdit.refillHandled = {}; planRunRefEdit.workoutAttemptKeys = {}; planRunRefEdit.resumeOccurrence = null; planRunRefEdit.ctxRereadFailed = null;
+  planRunRefEdit.ctx = null; planRunRefEdit.refillHandled = {}; planRunRefEdit.workoutAttemptKeys = {}; planRunRefEdit.resumeOccurrence = null; planRunRefEdit.ctxRereadFailed = null; planRunRefEdit.identity = null;
   var bn = document.getElementById('planrun-ref-pending'); if (bn) bn.innerHTML = '';
   ['modal-planrun-ref-edit', 'modal-planrun-ref-refill'].forEach(function (id) { var el = document.getElementById(id); if (el) { el.classList.remove('open'); el.innerHTML = ''; } });
 }
@@ -286,6 +352,7 @@ function planRunRefEditLoadAttempts() {
     if (currentWorkout && currentWorkout.id === wid) {
       all.filter(function (a) { return a.type === 'runProgressionReferenceEdit' && a.phase === 'committed' && a.workoutId === wid && a.refillState !== 'done'; })
         .forEach(function (a) { planRunRefEditAfterCommit(a, null); });
+      planRunRefEditEnsureIdentity();
       planRunRefEditRenderBanner();
       if (before !== planRunRefEdit.lastSig && typeof renderWorkoutExercises === 'function' && document.getElementById('page-log') && document.getElementById('page-log').classList.contains('active')) renderWorkoutExercises();
     }
@@ -322,6 +389,9 @@ function planRunRefEditGateKeys() {
   });
   var c = planRunRefEdit.ctx;
   if (c && c.workoutId === currentWorkout.id) Object.keys(c.rows).forEach(function (k) { keys[prKey(c.rows[k])] = true; });
+  // CORRECTION 2: every standalone and series reference of the verified occurrence.
+  var id = planRunRefEdit.identity;
+  if (id && id.state === 'ready' && id.workoutId === currentWorkout.id && id.ownerUid === prUid()) Object.keys(id.keys).forEach(function (k) { keys[k] = true; });
   return keys;
 }
 // The blocking attempts (unconfirmed or needs review) for this workout's references.
@@ -340,7 +410,14 @@ function planRunRefEditBlocksFinish() {
   if (ed && ed.workoutId === currentWorkout.id && ed.phase === 'saving') return 'saving';
   if (planRunRefEdit.refill) return 'refill';
   if (planRunRefEdit.attemptsState !== 'ready' || planRunRefEdit.attemptsFor !== prUid() + '|' + currentWorkout.id) return planRunRefEdit.attemptsState === 'error' ? 'unavailable' : 'checking';
+  // CORRECTION 2: an attempt already known to be unresolved for this Session
+  // blocks at once; otherwise the Session's reference identity must be known.
   var blocking = planRunRefEditBlockingAttempts();
+  if (blocking.some(function (a) { return a.phase === 'integrityConflict'; })) return 'review';
+  if (blocking.length) return 'unconfirmed';
+  var ids = planRunRefEditIdentityState();
+  if (ids === 'error') return 'identity';
+  if (ids !== 'ready') return 'checking';
   if (blocking.some(function (a) { return a.phase === 'integrityConflict'; })) return 'review';
   if (blocking.length) return 'unconfirmed';
   return null;
@@ -349,6 +426,7 @@ function planRunRefEditFinishBlockedMessage(why) {
   if (why === 'unavailable') return 'Saved Training Max / Working Load changes can’t be checked on this device right now, so this workout can’t be finished yet. Use “Check again” above Finish. Nothing was saved.';
   if (why === 'checking') return 'Checking your Training Max / Working Load changes. Try Finish again in a moment. Nothing was saved.';
   if (why === 'refill') return 'Choose Keep or Replace for the sets first. Nothing was saved.';
+  if (why === 'identity') return 'This Session’s Training Max / Working Load references couldn’t be checked, so this workout can’t be finished yet. Use “Check again” above Finish. Nothing was saved.';
   if (why === 'review') return 'A Training Max / Working Load change needs review, so this workout can’t be finished yet. Your workout stays open. Nothing was saved.';
   return 'A Training Max / Working Load change isn’t confirmed yet. Use Check Status, Retry or Stop above Finish, then Finish. Nothing was saved.';
 }
@@ -370,7 +448,10 @@ function planRunRefEditRenderBanner() {
   if (!currentWorkout || !currentWorkout.canonicalRun) { host.innerHTML = ''; return; }
   var why = planRunRefEditBlocksFinish();
   var h = '';
-  if (why === 'unavailable') {
+  if (why === 'identity') {
+    h = '<div class="prr-banner" data-kind="identity"><p>This Session’s Training Max / Working Load references couldn’t be checked (you may be offline), so Finish waits. Nothing was saved.</p>' +
+      '<button class="btn btn-secondary btn-sm" data-testid="planrun-ref-banner-identity" onclick="planRunRefEditVerifyIdentity()">Check again</button></div>';
+  } else if (why === 'unavailable') {
     h = '<div class="prr-banner" data-kind="unavailable"><p>Training Max / Working Load changes on this device can’t be checked right now, so Finish waits. Nothing was saved.</p>' +
       '<button class="btn btn-secondary btn-sm" data-testid="planrun-ref-banner-recheck" onclick="planRunRefEditLoadAttempts()">Check again</button></div>';
   } else if (why === 'review' || why === 'unconfirmed') {
