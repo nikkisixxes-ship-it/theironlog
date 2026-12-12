@@ -3547,6 +3547,8 @@ function updateSet(exIdx, setIdx, field, val) {
   s[field] = val;
   awDraftSaveSoon(); // ACTIVE-WORKOUT RECOVERY: typing (short debounce)
   if (field === 'weight') s.autoFilled = false;
+  // RELEASE C correction: a Program Run weight typed or cleared by hand (Keep / Replace after a reference save).
+  if (field === 'weight' && currentWorkout.canonicalRun && typeof planRunRefEditNoteWeightTyped === 'function') planRunRefEditNoteWeightTyped(exIdx, setIdx);
   const key = `${exIdx}-${setIdx}`;
   if (prDebounceTimers[key] && prDebounceTimers[key].timer) clearTimeout(prDebounceTimers[key].timer);
   // TIMER-OWNERSHIP CORRECTION (this round, Round 8, Finding 3): this

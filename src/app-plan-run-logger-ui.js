@@ -915,7 +915,10 @@ function finishCanonicalRunWorkout() {
   // so the evaluation uses the reference actually saved. Nothing is sent.
   var refWait = (typeof planRunRefEditBlocksFinish === 'function') ? planRunRefEditBlocksFinish() : null;
   if (refWait) {
+    // Still reading this device's edit attempts: Finish continues by itself once they are read.
+    if (refWait === 'checking' && typeof planRunRefEditFinishWhenChecked === 'function') { planRunRefEditFinishWhenChecked(); return; }
     showToast(planRunRefEditFinishBlockedMessage(refWait), 'error');
+    if (typeof planRunRefEditRenderBanner === 'function') planRunRefEditRenderBanner();
     if (typeof planRunRefEditLoadAttempts === 'function') planRunRefEditLoadAttempts();
     return;
   }

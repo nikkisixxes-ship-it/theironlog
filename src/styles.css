@@ -2558,3 +2558,6 @@ body > .app-update-banner { position: fixed; left: 8px; right: 8px; bottom: calc
 #modal-planrun-ref-edit .prr-units .btn { min-width: 48px; min-height: 36px; }
 #modal-planrun-ref-edit .prr-actions, #modal-planrun-ref-refill .prr-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
 #page-run-failure-decision .fr-outdated b { color: var(--red); }
+#planrun-ref-pending .prr-banner { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 6px; font-size: 14px; }
+#planrun-ref-pending .prr-banner p { margin: 0 0 8px; }
+#planrun-ref-pending .prr-actions { display: flex; flex-wrap: wrap; gap: 8px; }

@@ -40,6 +40,10 @@
 
 var PLAN_RUN_REF_CTX_PREFIX = 'ironlog.runRefContext:';
 var PLAN_RUN_REF_UNRESOLVED = ['prepared', 'sending', 'unconfirmed'];
+// CORRECTION 1 (F2): "needs review" (integrityConflict) is unresolved too,
+// exactly as the shared attempt store treats it. It blocks Finish, keeps its
+// review state and is never fenced, cleared, downgraded or replaced here.
+var PLAN_RUN_REF_BLOCKING = PLAN_RUN_REF_UNRESOLVED.concat(['integrityConflict']);
 var planRunRefEdit = {
   ctx: null,              // the open workout's reference context (see above)
   attempts: {},           // stateKind_stateId -> newest edit attempt record (this owner)
@@ -129,6 +133,38 @@ function planRunRefEditForgetContext(uid) {
   var st = prStore();
   if (st && uid) { try { st.removeItem(prCtxKey(uid)); } catch (e) { /* nothing more to do */ } }
   if (planRunRefEdit.ctx && planRunRefEdit.ctx.ownerUid === uid) planRunRefEdit.ctx = null;
+  var bn = (typeof document !== 'undefined') ? document.getElementById('planrun-ref-pending') : null; if (bn) bn.innerHTML = '';
+}
+// Finish tapped while the device's edit attempts are still being read: Finish
+// runs again by itself once they are read (it re-checks everything then).
+var planRunRefEditFinishQueued = null;
+function planRunRefEditFinishWhenChecked() {
+  var wid = currentWorkout && currentWorkout.id, uid = prUid(), gen = prGen();
+  if (!wid || planRunRefEditFinishQueued === wid) return;
+  planRunRefEditFinishQueued = wid;
+  Promise.resolve(planRunRefEditLoadAttempts()).then(function () {
+    planRunRefEditFinishQueued = null;
+    if (!currentWorkout || currentWorkout.id !== wid || prUid() !== uid || prGen() !== gen) return;
+    var why = planRunRefEditBlocksFinish();
+    if (why) { if (why !== 'checking') showToast(planRunRefEditFinishBlockedMessage(why), 'error'); planRunRefEditRenderBanner(); return; }
+    if (typeof finishCanonicalRunWorkout === 'function') finishCanonicalRunWorkout();
+  }, function () { planRunRefEditFinishQueued = null; });
+}
+// CORRECTION 1 (F3): a weight typed or cleared by hand in this workout
+// (app-core.js updateSet). Kept in the local context by the set's own id so
+// that, after a confirmed save, a field the lifter emptied on purpose is asked
+// about (Keep / Replace) instead of being refilled. A set that was auto-filled
+// and then cleared is also recognised from the draft itself (its autoType
+// stays set while autoFilled is false), so that case needs no local context.
+function planRunRefEditNoteWeightTyped(exIdx, setIdx) {
+  var c = planRunRefEdit.ctx;
+  if (!currentWorkout || !currentWorkout.canonicalRun || !c || c.workoutId !== currentWorkout.id) return;
+  var ex = currentWorkout.exercises[exIdx], st = ex && ex.sets[setIdx];
+  if (!st || !st.setId) return;
+  if (!c.typed) c.typed = {};
+  if (c.typed[st.setId]) return;
+  c.typed[st.setId] = true;
+  planRunRefEditSaveCtx();
 }
 // The logger has just opened a Program Run Session (before its first render).
 function planRunRefEditOnLaunch(occurrence, refs) {
@@ -138,6 +174,7 @@ function planRunRefEditOnLaunch(occurrence, refs) {
     rows: planRunRefEditRowsFor(occurrence, refs, occurrence.planRunId) };
   planRunRefEditSaveCtx();
   planRunRefEdit.attempts = {}; planRunRefEdit.attemptsState = 'idle'; planRunRefEdit.attemptsFor = null;
+  planRunRefEdit.workoutAttemptKeys = {}; planRunRefEdit.resumeOccurrence = null; planRunRefEdit.ctxRereadFailed = null;
   planRunRefEditLoadAttempts();
 }
 // The logger was restored from the recovery draft. The context is read back;
@@ -151,29 +188,51 @@ function planRunRefEditOnRestore() {
   var uid = prUid(), cr = currentWorkout.canonicalRun;
   var c = planRunRefEditReadCtx(uid, currentWorkout.id);
   planRunRefEdit.attempts = {}; planRunRefEdit.attemptsState = 'idle'; planRunRefEdit.attemptsFor = null;
+  planRunRefEdit.workoutAttemptKeys = {}; planRunRefEdit.resumeOccurrence = null; planRunRefEdit.ctxRereadFailed = null;
   if (c && c.planRunId === cr.planRunId && c.occurrenceId === cr.occurrenceId) { planRunRefEdit.ctx = c; planRunRefEditLoadAttempts(); return; }
   planRunRefEdit.ctx = null;
-  if (!occ || occ.occurrenceId !== cr.occurrenceId) { planRunRefEditLoadAttempts(); return; }
+  // CORRECTION 1 (F1): the edit attempts are read at once, independently of
+  // rebuilding the display context (Finish waits until they are read).
+  planRunRefEditLoadAttempts();
+  if (!occ || occ.occurrenceId !== cr.occurrenceId) return;
+  planRunRefEdit.resumeOccurrence = { workoutId: currentWorkout.id, occurrence: occ };
+  planRunRefEditRereadContext();
+}
+// Rebuilds the display context from a fresh read (Resume without context, or
+// "Read them again" after a failed read). Display only.
+function planRunRefEditRereadContext() {
+  var ro = planRunRefEdit.resumeOccurrence;
+  if (!currentWorkout || !currentWorkout.canonicalRun || !ro || ro.workoutId !== currentWorkout.id) return;
+  var occ = ro.occurrence, uid = prUid(), cr = currentWorkout.canonicalRun;
   var wid = currentWorkout.id, gen = prGen();
+  planRunRefEdit.ctxRereadFailed = null;
   var p;
   try { p = Promise.resolve(fsPlanRunPersistence.fsPlanRunReadReferencesForOccurrence({ ownerUid: uid, planRunId: cr.planRunId, occurrence: occ })); }
   catch (e) { p = Promise.reject(e); }
   p.then(function (r) {
     if (prUid() !== uid || prGen() !== gen || !currentWorkout || currentWorkout.id !== wid) return;
-    var refs = r && r.outcome === 'verified' ? { seriesValuesByRuleId: r.seriesValuesByRuleId || null, ruleValuesByRuleId: r.ruleValuesByRuleId || null } : null;
+    if (!r || (r.outcome !== 'verified' && r.outcome !== 'noReferences')) throw new Error('referencesNotRead');
+    var refs = r.outcome === 'verified' ? { seriesValuesByRuleId: r.seriesValuesByRuleId || null, ruleValuesByRuleId: r.ruleValuesByRuleId || null } : null;
     var rows = planRunRefEditRowsFor(occ, refs, cr.planRunId);
     Object.keys(rows).forEach(function (k) { rows[k].launch = null; rows[k].launchKnown = false; });
     planRunRefEdit.ctx = { v: 1, ownerUid: uid, workoutId: wid, planRunId: cr.planRunId, occurrenceId: cr.occurrenceId, rows: rows, rebuilt: true };
     planRunRefEditSaveCtx();
     if (typeof renderWorkoutExercises === 'function') renderWorkoutExercises();
-  }, function () { /* no badges until the next Resume; nothing else changes */ })
-    .then(function () { planRunRefEditLoadAttempts(); });
+    planRunRefEditRenderBanner();
+  }).catch(function () {
+    // No badges for now; Finish safety does not depend on them. A button
+    // above Finish reads the values again (no reload needed).
+    if (prUid() !== uid || prGen() !== gen || !currentWorkout || currentWorkout.id !== wid) return;
+    planRunRefEdit.ctxRereadFailed = wid;
+    planRunRefEditRenderBanner();
+  });
 }
 function planRunRefEditResetForAuthChange() {
   planRunRefEdit.reqSeq++; planRunRefEdit.attemptsSeq++;
   planRunRefEdit.editor = null; planRunRefEdit.refill = null;
   planRunRefEdit.attempts = {}; planRunRefEdit.attemptsState = 'idle'; planRunRefEdit.attemptsFor = null; planRunRefEdit.lastSig = null; planRunRefEdit.lastSigFor = null;
-  planRunRefEdit.ctx = null; planRunRefEdit.refillHandled = {};
+  planRunRefEdit.ctx = null; planRunRefEdit.refillHandled = {}; planRunRefEdit.workoutAttemptKeys = {}; planRunRefEdit.resumeOccurrence = null; planRunRefEdit.ctxRereadFailed = null;
+  var bn = document.getElementById('planrun-ref-pending'); if (bn) bn.innerHTML = '';
   ['modal-planrun-ref-edit', 'modal-planrun-ref-refill'].forEach(function (id) { var el = document.getElementById(id); if (el) { el.classList.remove('open'); el.innerHTML = ''; } });
 }
 // The row (if any) this logger exercise row's control belongs to.
@@ -188,7 +247,8 @@ function planRunRefEditRowIndex(aid, row) {
   if (!currentWorkout) return -1;
   for (var i = 0; i < currentWorkout.exercises.length; i++) {
     var ex = currentWorkout.exercises[i];
-    if (ex.planAssignmentId === aid && planRunRefEditRowFor(ex) === row) return i;
+    if (ex.planAssignmentId !== aid) continue;
+    if (row && row.synthetic ? (ex.exerciseId === row.exerciseId && ex.origin !== 'substituted' && ex.origin !== 'added') : planRunRefEditRowFor(ex) === row) return i;
   }
   return -1;
 }
@@ -201,34 +261,38 @@ function planRunRefEditLoadAttempts() {
   var wid = currentWorkout && currentWorkout.canonicalRun ? currentWorkout.id : null;
   var seq = ++planRunRefEdit.attemptsSeq, gen = prGen();
   if (!wid || !uid) { planRunRefEdit.attemptsState = 'idle'; return Promise.resolve(); }
-  if (!api) { planRunRefEdit.attemptsState = 'error'; planRunRefEdit.attemptsFor = uid + '|' + wid; return Promise.resolve(); }
+  if (!api) { planRunRefEdit.attemptsState = 'error'; planRunRefEdit.attemptsFor = uid + '|' + wid; planRunRefEditRenderBanner(); return Promise.resolve(); }
   if (!(planRunRefEdit.attemptsState === 'ready' && planRunRefEdit.attemptsFor === uid + '|' + wid)) planRunRefEdit.attemptsState = 'loading';
   return Promise.resolve().then(function () { return api.storeFor(uid); }).then(function (s) { return s.all(); }).then(function (all) {
     if (seq !== planRunRefEdit.attemptsSeq || prUid() !== uid || prGen() !== gen) return;
     var by = {};
     all.filter(function (a) { return a.type === 'runProgressionReferenceEdit'; }).forEach(function (a) {
       var k = a.pkg.stateKind + '_' + a.pkg.stateId;
-      var unresolved = PLAN_RUN_REF_UNRESOLVED.indexOf(a.phase) !== -1;
+      var unresolved = PLAN_RUN_REF_BLOCKING.indexOf(a.phase) !== -1;
       var cur = by[k];
-      // An unresolved attempt is the one that matters; otherwise the newest.
-      if (!cur || (unresolved && PLAN_RUN_REF_UNRESOLVED.indexOf(cur.phase) === -1) || ((unresolved === (PLAN_RUN_REF_UNRESOLVED.indexOf(cur.phase) !== -1)) && (a.createdAt || 0) > (cur.createdAt || 0))) by[k] = a;
+      // An unresolved (or needs-review) attempt is the one that matters; otherwise the newest.
+      if (!cur || (unresolved && PLAN_RUN_REF_BLOCKING.indexOf(cur.phase) === -1) || ((unresolved === (PLAN_RUN_REF_BLOCKING.indexOf(cur.phase) !== -1)) && (a.createdAt || 0) > (cur.createdAt || 0))) by[k] = a;
     });
     // Redraw the logger only when something a badge shows has changed (this
     // runs on the 15-second check too, and a redraw would interrupt typing).
-    var sig = function (m) { var c = planRunRefEdit.ctx; return c ? Object.keys(c.rows).map(function (k) { var a = m[prKey(c.rows[k])]; return a ? a.operationId + ':' + a.phase + ':' + (a.workoutId === wid ? 1 : 0) : '-'; }).join('|') : ''; };
+    var sig = function (m) { var c = planRunRefEdit.ctx; return c ? Object.keys(c.rows).map(function (k) { var a = m[prKey(c.rows[k])]; return a ? a.operationId + ':' + a.phase + ':' + (a.workoutId === wid ? 1 : 0) : '-'; }).join('|') : 'noctx'; };
     var before = planRunRefEdit.lastSigFor === uid + '|' + wid ? planRunRefEdit.lastSig : null;
     planRunRefEdit.lastSig = sig(by); planRunRefEdit.lastSigFor = uid + '|' + wid;
     planRunRefEdit.attempts = by;
+    planRunRefEdit.workoutAttemptKeys = {};
+    all.forEach(function (a) { if (a.type === 'runProgressionReferenceEdit' && a.workoutId === wid) planRunRefEdit.workoutAttemptKeys[a.pkg.stateKind + '_' + a.pkg.stateId] = true; });
     planRunRefEdit.attemptsState = 'ready';
     planRunRefEdit.attemptsFor = uid + '|' + wid;
     if (currentWorkout && currentWorkout.id === wid) {
       all.filter(function (a) { return a.type === 'runProgressionReferenceEdit' && a.phase === 'committed' && a.workoutId === wid && a.refillState !== 'done'; })
         .forEach(function (a) { planRunRefEditAfterCommit(a, null); });
+      planRunRefEditRenderBanner();
       if (before !== planRunRefEdit.lastSig && typeof renderWorkoutExercises === 'function' && document.getElementById('page-log') && document.getElementById('page-log').classList.contains('active')) renderWorkoutExercises();
     }
   }, function () {
     if (seq !== planRunRefEdit.attemptsSeq) return;
     planRunRefEdit.attemptsState = 'error'; planRunRefEdit.attemptsFor = uid + '|' + wid;
+    planRunRefEditRenderBanner();
   });
 }
 // Called whenever the device-wide attempt check is refreshed (Settings
@@ -237,26 +301,111 @@ function planRunRefEditOnAttemptsChanged() {
   if (currentWorkout && currentWorkout.canonicalRun && planRunRefEdit.ctx && planRunRefEdit.attemptsState !== 'loading') planRunRefEditLoadAttempts();
 }
 function planRunRefEditAttemptFor(row) { var a = planRunRefEdit.attempts[prKey(row)]; return a || null; }
-function planRunRefEditUnresolvedFor(row) { var a = planRunRefEditAttemptFor(row); return a && PLAN_RUN_REF_UNRESOLVED.indexOf(a.phase) !== -1 ? a : null; }
+function planRunRefEditUnresolvedFor(row) { var a = planRunRefEditAttemptFor(row); return a && PLAN_RUN_REF_BLOCKING.indexOf(a.phase) !== -1 ? a : null; }
 
-// Finish waits (spec 5.2): returns null, or why it must wait.
-function planRunRefEditBlocksFinish() {
+// CORRECTION 1 (F1): the references this workout's Finish depends on, from
+// DURABLE identity -- never only from the optional display context:
+//   - every reference an edit attempt of THIS workout (owner's store, extra
+//     field workoutId) was made for;
+//   - every series reference of the open workout (canonicalRun.seriesByAssignmentId,
+//     part of the workout itself);
+//   - the context's rows, when the context is there.
+function planRunRefEditGateKeys() {
+  var keys = {}, cr = currentWorkout && currentWorkout.canonicalRun;
+  if (!cr) return keys;
+  Object.keys(planRunRefEdit.workoutAttemptKeys || {}).forEach(function (k) { keys[k] = true; });
+  var sba = cr.seriesByAssignmentId || {};
+  Object.keys(sba).forEach(function (aid) {
+    var sid = sba[aid] && sba[aid].seriesId;
+    var stateId = sid ? planRunBuildSeriesStateId(cr.planRunId, sid) : null;
+    if (stateId) keys['series_' + stateId] = true;
+  });
   var c = planRunRefEdit.ctx;
-  if (!currentWorkout || !currentWorkout.canonicalRun || !c || c.workoutId !== currentWorkout.id) return null;
-  var rows = Object.keys(c.rows).map(function (k) { return c.rows[k]; });
-  if (!rows.length) return null;
+  if (c && c.workoutId === currentWorkout.id) Object.keys(c.rows).forEach(function (k) { keys[prKey(c.rows[k])] = true; });
+  return keys;
+}
+// The blocking attempts (unconfirmed or needs review) for this workout's references.
+function planRunRefEditBlockingAttempts() {
+  var keys = planRunRefEditGateKeys(), out = [];
+  Object.keys(keys).forEach(function (k) { var a = planRunRefEdit.attempts[k]; if (a && PLAN_RUN_REF_BLOCKING.indexOf(a.phase) !== -1) out.push(a); });
+  return out;
+}
+// Finish waits (spec 5.2): returns null, or why it must wait. For every
+// Program Run workout, the device's edit attempts must have been read for
+// this owner and workout first (fails closed while loading or unreadable),
+// whether or not the display context exists.
+function planRunRefEditBlocksFinish() {
+  if (!currentWorkout || !currentWorkout.canonicalRun) return null;
   var ed = planRunRefEdit.editor;
   if (ed && ed.workoutId === currentWorkout.id && ed.phase === 'saving') return 'saving';
   if (planRunRefEdit.refill) return 'refill';
   if (planRunRefEdit.attemptsState !== 'ready' || planRunRefEdit.attemptsFor !== prUid() + '|' + currentWorkout.id) return planRunRefEdit.attemptsState === 'error' ? 'unavailable' : 'checking';
-  for (var i = 0; i < rows.length; i++) if (planRunRefEditUnresolvedFor(rows[i])) return 'unconfirmed';
+  var blocking = planRunRefEditBlockingAttempts();
+  if (blocking.some(function (a) { return a.phase === 'integrityConflict'; })) return 'review';
+  if (blocking.length) return 'unconfirmed';
   return null;
 }
 function planRunRefEditFinishBlockedMessage(why) {
-  if (why === 'unavailable') return 'Saved Training Max / Working Load changes can’t be checked on this device right now, so this workout can’t be finished yet. Nothing was saved.';
+  if (why === 'unavailable') return 'Saved Training Max / Working Load changes can’t be checked on this device right now, so this workout can’t be finished yet. Use “Check again” above Finish. Nothing was saved.';
   if (why === 'checking') return 'Checking your Training Max / Working Load changes. Try Finish again in a moment. Nothing was saved.';
   if (why === 'refill') return 'Choose Keep or Replace for the sets first. Nothing was saved.';
-  return 'A Training Max / Working Load change isn’t confirmed yet. Tap its badge to Check Status, Retry or Stop it, then Finish. Nothing was saved.';
+  if (why === 'review') return 'A Training Max / Working Load change needs review, so this workout can’t be finished yet. Your workout stays open. Nothing was saved.';
+  return 'A Training Max / Working Load change isn’t confirmed yet. Use Check Status, Retry or Stop above Finish, then Finish. Nothing was saved.';
+}
+
+// CORRECTION 1 (F1, F2): a recovery panel above Finish, shown whenever Finish
+// would wait for an edit -- with or without the display context (so no badge
+// is needed and no reload). Unconfirmed: Check Status / Retry / Stop on the
+// stored attempt (same id, same package). Needs review: explained only;
+// nothing is fenced, cleared or replaced. Unreadable store: Check again.
+function planRunRefEditRenderBanner() {
+  if (typeof document === 'undefined') return;
+  var host = document.getElementById('planrun-ref-pending');
+  var fin = document.getElementById('log-finish-btn');
+  if (!host && fin && fin.parentNode && fin.parentNode.parentNode) {
+    host = document.createElement('div'); host.id = 'planrun-ref-pending'; host.setAttribute('data-testid', 'planrun-ref-pending-banner');
+    fin.parentNode.parentNode.insertBefore(host, fin.parentNode);
+  }
+  if (!host) return;
+  if (!currentWorkout || !currentWorkout.canonicalRun) { host.innerHTML = ''; return; }
+  var why = planRunRefEditBlocksFinish();
+  var h = '';
+  if (why === 'unavailable') {
+    h = '<div class="prr-banner" data-kind="unavailable"><p>Training Max / Working Load changes on this device can’t be checked right now, so Finish waits. Nothing was saved.</p>' +
+      '<button class="btn btn-secondary btn-sm" data-testid="planrun-ref-banner-recheck" onclick="planRunRefEditLoadAttempts()">Check again</button></div>';
+  } else if (why === 'review' || why === 'unconfirmed') {
+    planRunRefEditBlockingAttempts().forEach(function (a) {
+      var noun = prNoun(a.pkg.newValue.kind);
+      if (a.phase === 'integrityConflict') {
+        h += '<div class="prr-banner" data-kind="review" data-testid="planrun-ref-banner-item" data-phase="integrityConflict"><p><b>Needs review:</b> a ' + prEsc(noun) + ' change (' + prEsc(prFmt(a.pkg.newValue)) + ') couldn’t be confirmed because its saved record doesn’t match. Nothing is changed automatically, and Finish waits. Your workout stays open; you can keep it or cancel it. See Settings → Pending saves.</p></div>';
+      } else {
+        h += '<div class="prr-banner" data-kind="unconfirmed" data-testid="planrun-ref-banner-item" data-phase="' + prEsc(a.phase) + '"><p>Saving ' + prEsc(noun) + ' ' + prEsc(prFmt(a.pkg.newValue)) + ' wasn’t confirmed. It may still have been saved. Finish waits until this is resolved.</p>' +
+          '<div class="prr-actions"><button class="btn btn-secondary btn-sm" data-testid="planrun-ref-banner-check" onclick="planRunRefEditBannerAction(\'check\',\'' + prEsc(a.operationId) + '\')">Check Status</button>' +
+          '<button class="btn btn-secondary btn-sm" data-testid="planrun-ref-banner-retry" onclick="planRunRefEditBannerAction(\'retry\',\'' + prEsc(a.operationId) + '\')">Retry</button>' +
+          '<button class="btn btn-secondary btn-sm" data-testid="planrun-ref-banner-stop" onclick="planRunRefEditBannerAction(\'stop\',\'' + prEsc(a.operationId) + '\')">Stop this save</button></div></div>';
+      }
+    });
+  }
+  if (planRunRefEdit.ctxRereadFailed && currentWorkout && planRunRefEdit.ctxRereadFailed === currentWorkout.id) {
+    h += '<div class="prr-banner" data-kind="values"><p>This workout’s Training Max / Working Load values couldn’t be read, so their badges aren’t shown.</p><button class="btn btn-secondary btn-sm" data-testid="planrun-ref-banner-reread" onclick="planRunRefEditRereadContext()">Read them again</button></div>';
+  }
+  host.innerHTML = h;
+}
+var planRunRefEditBannerBusy = false;
+function planRunRefEditBannerAction(kind, op) {
+  var api = prApi(), uid = prUid(), gen = prGen(), wid = currentWorkout && currentWorkout.id;
+  if (!api || !uid || !wid || planRunRefEditBannerBusy) return;
+  var a = planRunRefEditBlockingAttempts().filter(function (x) { return x.operationId === op && x.phase !== 'integrityConflict'; })[0];
+  if (!a) return;
+  planRunRefEditBannerBusy = true;
+  var p = kind === 'check' ? api.checkStatus(a) : kind === 'retry' ? api.retry(a) : api.stop(a);
+  Promise.resolve(p).then(function (r) {
+    if (prUid() !== uid || prGen() !== gen || !currentWorkout || currentWorkout.id !== wid) return;
+    if (r && r.pkg) planRunRefEdit.attempts[r.pkg.stateKind + '_' + r.pkg.stateId] = r;
+    if (r && r.phase === 'committed') planRunRefEditAfterCommit(r, null);
+    else if (r && r.phase === 'notCommitted') showToast('Not saved' + (r.reason === 'userStopped' ? ' (stopped)' : r.reason === 'conflict' ? ' (changed elsewhere)' : '') + '. Nothing was changed.', '');
+  }, function () { showToast('That didn’t complete. Nothing is known yet; try again.', 'error'); })
+    .then(function () { planRunRefEditBannerBusy = false; if (typeof planRunAttemptsRefreshHold === 'function') planRunAttemptsRefreshHold(); return planRunRefEditLoadAttempts(); });
 }
 
 // ---- Badge ----------------------------------------------------------------------
@@ -267,7 +416,7 @@ function planRunRefEditBadgeHtml(ex, idx) {
   var suffix = '';
   if ((ed && ed.row === row && ed.phase === 'saving') || (a && (a.phase === 'prepared' || a.phase === 'sending'))) suffix = ' …saving';
   else if (a && a.phase === 'unconfirmed') suffix = ' unconfirmed';
-  else if (a && a.phase === 'integrityConflict' && a.workoutId === currentWorkout.id) suffix = ' needs review';
+  else if (a && a.phase === 'integrityConflict') suffix = ' needs review';
   var text;
   if (row.current) text = prShort(row.valueKind) + ': ' + row.current.amount + (row.current.unit !== prWorkoutUnit() ? ' ' + prUnitLabel(row.current.unit) : '');
   else text = row.valueKind === 'trainingMax' ? 'Set TM' : 'Set Working Load';
@@ -301,7 +450,8 @@ function planRunRefEditOpen(aid) {
   var ed = { req: ++planRunRefEdit.reqSeq, owner: prUid(), gen: prGen(), workoutId: currentWorkout.id, aid: aid, row: row, name: name,
     phase: 'loading', read: null, unit: row.current ? row.current.unit : prWorkoutUnit(), input: row.current ? String(row.current.amount) : '',
     ack: false, message: null, attempt: planRunRefEditAttemptFor(row) };
-  if (ed.attempt && (ed.attempt.workoutId !== ed.workoutId && PLAN_RUN_REF_UNRESOLVED.indexOf(ed.attempt.phase) === -1)) ed.attempt = null;
+  if (ed.attempt && (ed.attempt.workoutId !== ed.workoutId && PLAN_RUN_REF_BLOCKING.indexOf(ed.attempt.phase) === -1)) ed.attempt = null;
+  if (ed.attempt && PLAN_RUN_REF_BLOCKING.indexOf(ed.attempt.phase) === -1) ed.attempt = null;
   planRunRefEdit.editor = ed;
   planRunRefEditRender();
   openModal('modal-planrun-ref-edit');
@@ -309,7 +459,10 @@ function planRunRefEditOpen(aid) {
 }
 function planRunRefEditRead(ed) {
   var req = ed.req;
-  ed.phase = ed.attempt && PLAN_RUN_REF_UNRESOLVED.indexOf(ed.attempt.phase) !== -1 ? 'unconfirmed' : 'loading';
+  // CORRECTION 1 (F2): a needs-review attempt keeps its review state (never
+  // Ready, never ordinary Unconfirmed); it offers no Save, Retry or Stop.
+  ed.phase = !ed.attempt ? 'loading' : ed.attempt.phase === 'integrityConflict' ? 'review' : 'unconfirmed';
+  if (ed.phase === 'review') ed.message = 'This change couldn’t be confirmed because its saved record doesn’t match, so it needs review (Settings → Pending saves). Nothing is changed automatically, and Finish waits.';
   planRunRefEditRender();
   var p;
   try { p = Promise.resolve(fsPlanRunPersistence.fsPlanRunReadReferenceForEdit({ ownerUid: ed.owner, stateKind: ed.row.stateKind, stateId: ed.row.stateId })); }
@@ -317,8 +470,7 @@ function planRunRefEditRead(ed) {
   p.then(function (r) {
     if (!planRunRefEditCurrent(ed) || ed.req !== req) return;
     if (!r || r.outcome !== 'ok' || !r.state || !r.state.currentValue || r.state.currentValue.kind !== ed.row.valueKind) {
-      if (ed.phase !== 'unconfirmed') ed.phase = 'error';
-      ed.message = 'This value can’t be read right now. Nothing was changed.';
+      if (ed.phase !== 'unconfirmed' && ed.phase !== 'review') { ed.phase = 'error'; ed.message = 'This value can’t be read right now. Nothing was changed.'; }
       planRunRefEditRender(); return;
     }
     ed.read = r;
@@ -329,8 +481,7 @@ function planRunRefEditRead(ed) {
     planRunRefEditRender();
   }, function () {
     if (!planRunRefEditCurrent(ed) || ed.req !== req) return;
-    if (ed.phase !== 'unconfirmed') ed.phase = 'error';
-    ed.message = 'This value can’t be read right now (you may be offline). Nothing was changed.';
+    if (ed.phase !== 'unconfirmed' && ed.phase !== 'review') { ed.phase = 'error'; ed.message = 'This value can’t be read right now (you may be offline). Nothing was changed.'; }
     planRunRefEditRender();
   });
 }
@@ -405,6 +556,7 @@ function planRunRefEditRender() {
     var needAck = state && (state.progressionDecisions || []).some(function (d) { return d.status === 'pending'; });
     h += '<button class="btn btn-primary" style="width:100%" data-testid="planrun-ref-save" onclick="planRunRefEditSave()"' + (needAck && !ed.ack ? ' disabled' : '') + '>Save</button>';
   }
+  if (ed.phase === 'review') h += '<p class="prr-problem" data-testid="planrun-ref-review">Needs review</p>';
   if (ed.phase === 'conflict' || ed.phase === 'notSaved' || ed.phase === 'error' || ed.phase === 'review') {
     h += '<div class="prr-actions">' + (ed.phase !== 'review' ? '<button class="btn btn-secondary btn-sm" data-testid="planrun-ref-reload" onclick="planRunRefEditReload()">Read the current value</button>' : '') +
       '<button class="btn btn-secondary btn-sm" data-testid="planrun-ref-cancel" onclick="planRunRefEditClose()">Close</button></div>';
@@ -419,7 +571,7 @@ function planRunRefEditSwitchUnit(u) {
   ed.unit = u; ed.input = ''; ed.touched = true; if (ed.phase === 'unchanged') ed.phase = 'ready';
   planRunRefEditRender();
 }
-function planRunRefEditReload() { var ed = planRunRefEdit.editor; if (!ed) return; ed.req = ++planRunRefEdit.reqSeq; ed.message = null; ed.attempt = null; ed.touched = false; ed.phase = 'loading'; planRunRefEditRead(ed); }
+function planRunRefEditReload() { var ed = planRunRefEdit.editor; if (!ed || ed.phase === 'review') return; ed.req = ++planRunRefEdit.reqSeq; ed.message = null; ed.attempt = null; ed.touched = false; ed.phase = 'loading'; planRunRefEditRead(ed); }
 
 // Save: one new attempt (new operation id) through the shared controller.
 function planRunRefEditSave() {
@@ -458,8 +610,9 @@ function planRunRefEditSave() {
   }).catch(function (e) {
     if (!planRunRefEditCurrent(ed) || ed.req !== req) return;
     if (e && e.code === 'unresolvedAttemptExists' && e.attempt) {
-      ed.attempt = e.attempt; ed.phase = 'unconfirmed';
-      ed.message = 'An earlier change to this value is still unconfirmed. Resolve it first.';
+      ed.attempt = e.attempt;
+      if (e.attempt.phase === 'integrityConflict') { ed.phase = 'review'; ed.message = 'An earlier change to this value needs review (Settings → Pending saves), so no new change can be saved. Nothing was changed.'; }
+      else { ed.phase = 'unconfirmed'; ed.message = 'An earlier change to this value is still unconfirmed. Resolve it first.'; }
     } else {
       ed.phase = 'ready';
       ed.message = 'This change couldn’t be prepared on this device, so nothing was sent. Nothing was changed.';
@@ -503,9 +656,9 @@ function planRunRefEditOnResult(ed, req, a) {
     else if (a.reason === 'notEligible' || a.reason === 'runNotActive') { ed.phase = 'notSaved'; ed.message = 'Not saved: this Program Run can’t take this change now (it may have ended). Nothing was changed.'; }
     else { ed.phase = 'notSaved'; ed.message = 'Not saved' + (a.reason === 'userStopped' ? ' (stopped)' : '') + '. Nothing was changed.'; }
   } else if (a.phase === 'integrityConflict') {
-    ed.phase = 'review'; ed.message = 'This save couldn’t be confirmed and needs review (Settings → Pending saves). Nothing more was changed here.';
+    ed.phase = 'review'; ed.message = 'This change couldn’t be confirmed because its saved record doesn’t match, so it needs review (Settings → Pending saves). Nothing is changed automatically, and Finish waits.';
   } else if (a.phase === 'blocked') {
-    ed.phase = ed.attempt && PLAN_RUN_REF_UNRESOLVED.indexOf(ed.attempt.phase) !== -1 ? 'unconfirmed' : 'ready';
+    ed.phase = ed.attempt && ed.attempt.phase === 'integrityConflict' ? 'review' : ed.attempt && PLAN_RUN_REF_UNRESOLVED.indexOf(ed.attempt.phase) !== -1 ? 'unconfirmed' : 'ready';
     ed.message = 'This device’s storage isn’t available, so nothing was sent.';
   } else {
     ed.phase = 'unconfirmed';
@@ -526,12 +679,21 @@ function planRunRefEditAfterCommit(a, ed) {
   var mine = !!currentWorkout && a.workoutId === currentWorkout.id && !!c && c.workoutId === currentWorkout.id && c.ownerUid === uid;
   var row = mine ? c.rows[a.planAssignmentId] : null;
   if (row && (row.stateKind !== a.pkg.stateKind || row.stateId !== a.pkg.stateId)) row = null;
+  // CORRECTION 1 (F1): no display context -- the row comes from the attempt's
+  // own durable facts (its workout, assignment and reference), re-checked
+  // against the open workout below.
+  var synthetic = false;
+  if (!row && !!currentWorkout && a.workoutId === currentWorkout.id && !c && a.refillContext && a.planAssignmentId) {
+    row = { planAssignmentId: a.planAssignmentId, exerciseId: a.refillContext.exerciseId, stateKind: a.pkg.stateKind, stateId: a.pkg.stateId,
+      valueKind: a.refillContext.valueKind, adjustmentType: a.refillContext.adjustmentType, synthetic: true };
+    synthetic = true;
+  }
   var nv = prVal(a.pkg.newValue);
   if (ed) { planRunRefEdit.editor = null; var m = document.getElementById('modal-planrun-ref-edit'); if (m) { m.classList.remove('open'); m.innerHTML = ''; } }
   if (!row) { if (typeof renderWorkoutExercises === 'function' && currentWorkout) renderWorkoutExercises(); return; }
   if (planRunRefEditRunning(a)) return;
   row.current = nv;
-  planRunRefEditSaveCtx();
+  if (!synthetic) planRunRefEditSaveCtx();
   var plan = planRunRefEditRefillPlan(a, row);
   if (plan.apply.length) {
     plan.apply.forEach(function (x) { Object.assign(currentWorkout.exercises[plan.idx].sets[x.si], x.patch); });
@@ -587,9 +749,14 @@ function planRunRefEditRefillPlan(a, row) {
     var patch = { weight: res.weight, autoFilled: true, autoType: res.autoType || null };
     if (res.failureAdjusted) patch.failureAdjusted = true; else if (s.failureAdjusted) patch.failureAdjusted = false;
     if (String(s.weight) === String(res.weight) && s.autoFilled) return;
-    var untouched = (s.autoFilled === true && s.autoType !== 'startingLoad') || s.weight === '' || s.weight === null || s.weight === undefined;
+    var empty = s.weight === '' || s.weight === null || s.weight === undefined;
+    var typedHere = !!(planRunRefEdit.ctx && planRunRefEdit.ctx.typed && s.setId && planRunRefEdit.ctx.typed[s.setId]);
+    // Untouched: still auto-filled from the reference, or empty and never
+    // filled or typed in (no autoType, not typed here). An emptied field that
+    // was filled before (autoType kept) or typed in is a manual choice: ask.
+    var untouched = (s.autoFilled === true && s.autoType !== 'startingLoad') || (empty && !s.autoFilled && !s.autoType && !typedHere);
     if (untouched) out.apply.push({ si: si, patch: patch });
-    else if (String(s.weight) !== String(res.weight)) out.ask.push({ si: si, patch: patch, typed: String(s.weight) });
+    else if (String(empty ? '' : s.weight) !== String(res.weight)) out.ask.push({ si: si, patch: patch, typed: empty ? '' : String(s.weight) });
   });
   return out;
 }
@@ -600,9 +767,9 @@ function planRunRefEditAskKeepReplace(a, row, plan) {
   planRunRefEdit.refill = q;
   var el = prModal('modal-planrun-ref-refill');
   var unit = a.pkg.newValue.unit;
-  var lines = plan.ask.map(function (x) { return '<li data-testid="planrun-ref-refill-set">Set ' + (x.si + 1) + ': ' + prEsc(x.typed + ' ' + unit) + ' → ' + prEsc(x.patch.weight + ' ' + unit) + '</li>'; }).join('');
+  var lines = plan.ask.map(function (x) { return '<li data-testid="planrun-ref-refill-set">Set ' + (x.si + 1) + ': ' + (x.typed === '' ? 'empty (you cleared it)' : prEsc(x.typed + ' ' + unit)) + ' → ' + prEsc(x.patch.weight + ' ' + unit) + '</li>'; }).join('');
   el.innerHTML = '<div class="modal" data-testid="planrun-ref-refill"><div class="modal-header"><div class="modal-title">Update your typed loads?</div></div>' +
-    '<p>Your new ' + prEsc(prNoun(row.valueKind)) + ' (' + prEsc(prFmt(a.pkg.newValue)) + ') gives different loads for sets you typed yourself:</p><ul>' + lines + '</ul>' +
+    '<p>Your new ' + prEsc(prNoun(row.valueKind)) + ' (' + prEsc(prFmt(a.pkg.newValue)) + ') gives different loads for sets you typed or cleared yourself:</p><ul>' + lines + '</ul>' +
     '<p class="prr-muted">Completed sets are never changed.</p>' +
     '<div class="prr-actions"><button class="btn btn-secondary" data-testid="planrun-ref-keep" onclick="planRunRefEditKeepReplace(false)">Keep mine</button>' +
     '<button class="btn btn-primary" data-testid="planrun-ref-replace" onclick="planRunRefEditKeepReplace(true)">Replace</button></div></div>';
