@@ -230,12 +230,15 @@
       return prepare(TYPES.choice, { operationId: opts.newOperationId(), ownerUid: uid, planRunId: p.planRunId, stateKind: p.stateKind, stateId: p.stateId,
         ruleOrSeriesId: p.ruleOrSeriesId, workoutId: p.workoutId, finishOperationId: p.finishOperationId, chosen: p.chosen, expectedHeadChangeCount: 0 });
     }
-    function prepareEdit(p) {
+    // RELEASE C: `extra` -- the workout, row and refill facts of the logger
+    // control -- is kept in the attempt record beside (never inside) the
+    // exact server package, so it is not hashed or sent.
+    function prepareEdit(p, extra) {
       var uid = opts.uid();
       var c = root.planRunCanonicalJson || (typeof planRunCanonicalJson !== 'undefined' ? planRunCanonicalJson : null);
       if (c && c(p.newValue) === c(p.expectedBefore.currentValue)) return Promise.resolve({ unchanged: true });
       return prepare(TYPES.edit, { operationId: opts.newOperationId(), ownerUid: uid, planRunId: p.planRunId, stateKind: p.stateKind, stateId: p.stateId,
-        ruleOrSeriesId: p.ruleOrSeriesId, newValue: p.newValue, expectedBefore: p.expectedBefore });
+        ruleOrSeriesId: p.ruleOrSeriesId, newValue: p.newValue, expectedBefore: p.expectedBefore }, extra);
     }
     // Finish: the real Finish package (it already carries its operation id).
     function prepareFinish(finishPkg, extra) { return prepare(TYPES.finish, finishPkg, extra); }
@@ -403,6 +406,7 @@
       holdCount = (r.blocking || []).filter(function (b) { return b.corrupt || b.type === 'runProgressionChooseWorkingLoad' || b.type === 'runProgressionReferenceEdit'; }).length;
       if (r.error && r.error !== 'unavailable') holdCount = Math.max(holdCount, 1);
       if (typeof root.planRunPendingSavesRender === 'function') root.planRunPendingSavesRender();
+      if (typeof root.planRunRefEditOnAttemptsChanged === 'function') { try { root.planRunRefEditOnAttemptsChanged(); } catch (e) { /* display only */ } }
       return r;
     }, function () { refreshing = null; return lastReadiness; });
     return refreshing;

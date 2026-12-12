@@ -362,6 +362,11 @@ auth.onAuthStateChanged(async user => {
   if (typeof planRunLoggerFinishResetForAuthChange === 'function') {
     planRunLoggerFinishResetForAuthChange();
   }
+  // RELEASE C: drop the TM / WL editor and every pending read or result of
+  // the previous account (its saves stay in the attempt store).
+  if (typeof planRunRefEditResetForAuthChange === 'function') {
+    planRunRefEditResetForAuthChange();
+  }
   // END RUN SLICE ADDITION -- the same auth boundary, for
   // app-plan-run-end-ui.js's own per-Run End-attempt tracking. An End
   // attempt has no local, editable content to preserve across an owner
@@ -1929,6 +1934,8 @@ function awDraftClear(ownerUid) {
   if (awDraftTypingTimer) { clearTimeout(awDraftTypingTimer); awDraftTypingTimer = null; }
   if (uid) { const store = awDraftStore(); try { if (store) store.removeItem(awDraftKey(uid)); } catch (e) { /* nothing more can be done; never blocks the logger */ } }
   if (!ownerUid || ownerUid === awDraftOwnerUid) { awDraftOwnerUid = null; awDraftLastBody = null; awDraftRecoveredWorkoutId = null; }
+  // RELEASE C: the workout ended, so its local reference context goes too.
+  if (uid && typeof planRunRefEditForgetContext === 'function') planRunRefEditForgetContext(uid);
 }
 // Opening another workout over a recovered one -- or while the recovery
 // question is still unanswered -- is refused (it would replace the draft).
@@ -2090,7 +2097,7 @@ function awDraftResume() {
   Promise.resolve(p).then(function (res) {
     if (awDraftRecovery !== r || r.ownerUid !== awDraftAuthUid()) return;
     r.busy = false;
-    if (res && res.outcome === 'verified') { awDraftRestore(d); return; }
+    if (res && res.outcome === 'verified') { if (typeof planRunRefEditResumeOccurrence !== 'undefined') planRunRefEditResumeOccurrence = res.occurrence || null; awDraftRestore(d); return; }
     const saved = appDb.workouts.some(function (w) { return w && w.id === d.workoutId; });
     r.canResume = false; r.retry = false;
     r.message = saved
@@ -2116,6 +2123,7 @@ function awDraftRestore(d) {
   recomputeAllSetPRFlags(currentWorkout); // derived state regenerated, not trusted from storage
   restoreWorkoutTimer(d.timer);
   if (currentWorkout.canonicalRun && typeof planRunLoggerRestoreFromDraft === 'function') planRunLoggerRestoreFromDraft(d.finishAttempt);
+  if (typeof planRunRefEditOnRestore === 'function') planRunRefEditOnRestore();   // RELEASE C
   document.getElementById('workout-exercises').innerHTML = '';
   const nameDisplay = document.getElementById('log-session-name-display');
   if (nameDisplay) nameDisplay.textContent = (currentWorkout.name || (currentWorkout.canonicalRun ? 'WORKOUT' : 'NEW WORKOUT')).toUpperCase();
@@ -3274,6 +3282,9 @@ function buildExerciseBlock(ex, idx) {
       const wlVal = getActiveWorkingLoad(active, ex.exerciseId);
       if (wlVal != null) metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer" onclick="openActiveWorkingLoadEditModal(${idx})">WL: ${escapeHtml(loggerRefBadgeValue(active.workingLoads[ex.exerciseId], wlVal))}</span>`;
     }
+  } else if (currentWorkout.canonicalRun && typeof planRunRefEditBadgeHtml === 'function') {
+    // RELEASE C: Program Run Training Max / Working Load control (app-plan-run-ref-edit-ui.js).
+    metaBadgesHtml += planRunRefEditBadgeHtml(ex, idx);
   }
   const hasVideos = (ex.perfVideos||[]).length > 0;
   metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer;color:${hasVideos ? 'var(--accent3)' : 'var(--text3)'};padding:2px 6px" onclick="openVideosModal(${idx})"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="display:block"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg></span>`;

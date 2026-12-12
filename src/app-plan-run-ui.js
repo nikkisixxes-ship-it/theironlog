@@ -1460,7 +1460,12 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
   if (frPendingSeries.length) {
     var frPd = (frPendingSeries[0].pendingDecisions || [])[0];
     var frGateHtml;
-    if (frPd && frPd.kind === 'success') {
+    var frOutdated = !!(frPd && typeof planRunRefEditDecisionOutdated === 'function' && planRunRefEditDecisionOutdated({ status: 'pending', valueAtEvaluation: frPd.valueAtEvaluation }, frPendingSeries[0]));
+    if (frOutdated) {
+      // RELEASE C (spec 5.3): worked out from a value that has since changed.
+      frGateHtml = '<p data-testid="planrun-decision-gate-outdated">A ' + (frPd.kind === 'success' ? 'proposed increase' : 'recommendation') + ' for “' + escapeHtml(frPendingSeries[0].seriesName) + '” is <b>Outdated</b>: it was worked out from ' +
+        escapeHtml(planRunFailureFormatValue(frPd.valueAtEvaluation)) + ', and the value is now ' + escapeHtml(planRunFailureFormatValue(frPendingSeries[0].currentValue)) + '. Review it to dismiss it before starting this Session.</p>';
+    } else if (frPd && frPd.kind === 'success') {
       var frNoun = frPd.valueAtEvaluation.kind === 'trainingMax' ? 'Training Max' : 'Working Load';
       // What this Session's sets would actually get either way -- resolved
       // exactly as the logger fills them (planRunLoggerRunSets).

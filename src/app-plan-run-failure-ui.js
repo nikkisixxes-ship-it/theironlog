@@ -155,6 +155,10 @@ function planRunFailureUiPlan(response) {
 }
 function planRunFailureUiSubmit(response) {
   var cur = planRunFailureUi.current;
+  // RELEASE C: an Outdated recommendation can only be dismissed.
+  if (response && response.choice !== 'declined' && cur && planRunFailureUiOutdated(cur.decision)) {
+    planRunFailureUi.message = 'This recommendation is Outdated, so it can only be dismissed. Nothing was saved.'; planRunFailureUiRender(); return;
+  }
   var plan = planRunFailureUiPlan(response);
   if (!plan || !plan.ok) { planRunFailureUi.message = plan ? plan.message : 'Not available.'; planRunFailureUiRender(); return; }
   var prior = planRunFailureUiRecallOp(cur.decision.decisionId);
@@ -401,6 +405,7 @@ function planRunFailureUiRender() {
   }
   if (d.kind === 'success') { el.innerHTML = h + planRunFailureUiSuccessHtml(st, d) + '</div>'; return; }
   var rec = d.recommendation;
+  if (planRunFailureUiOutdated(d)) { el.innerHTML = h + planRunFailureUiOutdatedHtml(st, d) + '</div>'; return; }
   h += '<div class="fr-rec"><div class="fr-label">The program recommends</div><div class="fr-rec-name" data-testid="fr-recommendation">' + planRunFailureUiEsc(PLAN_RUN_FAILURE_ACTION_LABELS[rec.action]) +
     (rec.amount != null ? ' — ' + rec.amount + (rec.unit === '%' ? '%' : ' ' + rec.unit) + ', ' + (rec.duration === 'carryForward' ? 'carried forward' : 'next applicable session only') : '') + '</div></div>';
   if (st.message) h += '<p class="fr-problem" role="alert" data-testid="fr-message">' + planRunFailureUiEsc(st.message) + '</p>';
@@ -424,6 +429,30 @@ function planRunFailureUiRender() {
   el.innerHTML = h + '</div>';
 }
 
+// RELEASE C (spec 5.3): a pending recommendation worked out from a value
+// that is no longer the reference's value is Outdated. It is shown as such
+// and can only be dismissed (declined); it is never accepted from here.
+function planRunFailureUiOutdated(d) {
+  var st = planRunFailureUi.ctx && planRunFailureUi.ctx.state;
+  return typeof planRunRefEditDecisionOutdated === 'function' && planRunRefEditDecisionOutdated(d, st);
+}
+function planRunFailureUiOutdatedHtml(st, d) {
+  var noun = d.valueAtEvaluation.kind === 'trainingMax' ? 'Training Max' : 'Working Load';
+  var h = '';
+  if (st.message) h += '<p class="fr-problem" role="alert" data-testid="fr-message">' + planRunFailureUiEsc(st.message) + '</p>';
+  if (st.phase === 'saving') return h + '<p class="fr-muted" data-testid="fr-saving">Saving your decision…</p>';
+  if (st.phase === 'uncertain') {
+    return h + '<p class="fr-problem" role="alert" data-testid="fr-uncertain">We couldn’t confirm your decision was saved. Trying again is safe — it can only be applied once.</p>' +
+      '<div class="fr-actions"><button type="button" class="btn fr-primary" data-testid="fr-retry" data-fr-action="retry">Try again</button><button type="button" class="btn fr-secondary" data-testid="fr-back" data-fr-action="back">Back</button></div>';
+  }
+  h += '<div class="fr-rec fr-outdated" data-testid="fr-outdated"><div class="fr-label"><b>Outdated</b></div>' +
+    '<p>This ' + (d.kind === 'success' ? 'proposed increase' : 'recommendation') + ' was worked out from a ' + noun + ' of ' + planRunFailureUiEsc(planRunFailureFormatValue(d.valueAtEvaluation)) +
+    '. Your ' + noun + ' is now ' + planRunFailureUiEsc(planRunFailureFormatValue(planRunFailureUi.ctx.state.currentValue)) + ', so it can’t be accepted. Dismiss it to continue with your current values.</p></div>';
+  h += '<div class="fr-actions"><button type="button" class="btn fr-primary" data-testid="fr-dismiss" data-fr-action="decline">Dismiss</button>' +
+    '<button type="button" class="btn fr-secondary" data-testid="fr-back" data-fr-action="back">Decide later</button></div>';
+  return h;
+}
+
 // The success-approval view: approved value, proposed increase, result and
 // scope, then Approve / Decline / Decide later.
 function planRunFailureUiSuccessHtml(st, d) {
@@ -434,6 +463,7 @@ function planRunFailureUiSuccessHtml(st, d) {
     return h + '<p class="fr-problem" role="alert" data-testid="fr-uncertain">We couldn’t confirm your decision was saved. Trying again is safe — it can only be applied once.</p>' +
       '<div class="fr-actions"><button type="button" class="btn fr-primary" data-testid="fr-retry" data-fr-action="retry">Try again</button><button type="button" class="btn fr-secondary" data-testid="fr-back" data-fr-action="back">Back</button></div>';
   }
+  if (planRunFailureUiOutdated(d)) return h + planRunFailureUiOutdatedHtml(st, d);
   var noun = d.valueAtEvaluation.kind === 'trainingMax' ? 'Training Max' : 'Working Load';
   var plan = planRunFailureUiPlan({ choice: 'accepted' });
   var sx = (plan && plan.explain && plan.explain.success) || (planRunDecisionPlanResponse(st.ctx, { choice: 'declined' }).explain.success);

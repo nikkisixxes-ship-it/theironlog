@@ -794,6 +794,8 @@ function planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads) {
   // The Session records the logger's unit (series values were only filled
   // above when they are in that same unit) and its row and set ids.
   if (typeof recordBeginWorkout === 'function') recordBeginWorkout(currentWorkout);
+  // RELEASE C: which rows get a TM / WL control, and their launch values.
+  if (typeof planRunRefEditOnLaunch === 'function') planRunRefEditOnLaunch(occurrence, refs);
   planRunLoggerFinishState = null;
   planRunLoggerFinishCurrentOperationId = null;
   document.getElementById('workout-exercises').innerHTML = '';
@@ -908,6 +910,15 @@ function finishCanonicalRunWorkout() {
       planRunLoggerFinishState.phase === 'fenced' || planRunLoggerFinishState.phase === 'needsReview')) return;
   var ownerUid = planRunLoggerCurrentUid();
   if (!ownerUid) { planRunLoggerFinishSetState({ phase: 'error', reason: 'noAuthenticatedUser' }); return; }
+  // RELEASE C (spec 5.2): Finish waits while a Training Max / Working Load
+  // change for one of this workout's references is saving or unconfirmed,
+  // so the evaluation uses the reference actually saved. Nothing is sent.
+  var refWait = (typeof planRunRefEditBlocksFinish === 'function') ? planRunRefEditBlocksFinish() : null;
+  if (refWait) {
+    showToast(planRunRefEditFinishBlockedMessage(refWait), 'error');
+    if (typeof planRunRefEditLoadAttempts === 'function') planRunRefEditLoadAttempts();
+    return;
+  }
   // SYNCHRONOUS PRE-SAVE RECOMPUTATION (Round 8, Finding 1 -- the
   // save-before-debounce race): app-core.js's own updateSet schedules a
   // 400ms debounced recompute of isPR/isNew1RM after every weight/reps
