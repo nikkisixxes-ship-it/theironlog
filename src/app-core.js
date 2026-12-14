@@ -469,7 +469,9 @@ auth.onAuthStateChanged(async user => {
 // snapshot fails. A later error, for a dataset that already loaded successfully
 // once, is logged but never discards the already-loaded data.
 function setupListeners(mySession) {
-  const datasetKeys = ['workouts','programs','customExercises','exerciseCollections','exerciseNotes','exerciseVideos','exOverrides'];
+  // RUN WORKOUT CORRECTIONS: 'workoutCorrections' (revisions + heads) settles
+  // on its first snapshots, or at once if unavailable -- it never fails the load.
+  const datasetKeys = ['workouts','programs','customExercises','exerciseCollections','exerciseNotes','exerciseVideos','exOverrides','workoutCorrections'];
   const settled  = {};
   const resolvers = {};
   const firstSnapshotPromises = datasetKeys.map(key => new Promise((resolve, reject) => { resolvers[key] = { resolve, reject }; }));
@@ -488,7 +490,10 @@ function setupListeners(mySession) {
 
   firestoreListeners.push(COL_WORKOUTS.onSnapshot(snap => {
     if (mySession !== initSession) return;
-    appDb.workouts = snap.docs.map(d => d.data()).sort((a,b) => b.date - a.date);
+    // RUN WORKOUT CORRECTIONS: each Run workout is shown as its latest
+    // complete version (workout-corrections.js); every reader of
+    // appDb.workouts follows it.
+    appDb.workouts = (typeof wcApplyToList === 'function' ? wcApplyToList(snap.docs.map(d => d.data())) : snap.docs.map(d => d.data())).sort((a,b) => b.date - a.date);
     const isFirst = !settled.workouts;
     if (isFirst) firstSuccess('workouts', snap.docs.length, snap.metadata.fromCache);
     if (appReady) {
@@ -503,6 +508,21 @@ function setupListeners(mySession) {
       if (pg === 'page-history' && importedSetsLoaded) renderHistory();
     }
   }, err => { if (mySession !== initSession) return; settled.workouts ? laterFailure('workouts', err) : firstFailure('workouts', err); }));
+
+  // RUN WORKOUT CORRECTIONS (Phase 1): revisions + current-version heads.
+  // A change re-applies the latest versions to appDb.workouts and refreshes
+  // whatever is showing, exactly like the workouts listener above.
+  if (typeof wcAttachListeners !== 'function') firstSuccess('workoutCorrections', 0, false);
+  else wcAttachListeners(mySession, () => firstSuccess('workoutCorrections', 0, false), () => {
+    if (mySession !== initSession) return;
+    appDb.workouts = wcApplyToList(appDb.workouts).sort((a,b) => b.date - a.date);
+    statsInvalidate();
+    if (appReady) {
+      const pg = activePage();
+      if (pg === 'page-home') renderHome();
+      if (pg === 'page-history' && importedSetsLoaded) renderHistory();
+    }
+  }).forEach(u => firestoreListeners.push(u));
 
   // PHASE A CORRECTION, FINDING 3 -- legacy `programs` snapshot listener.
   firestoreListeners.push(COL_PROGRAMS.onSnapshot(snap => {
@@ -1978,6 +1998,9 @@ function awDraftHandleAuthChange(user) {
   const newUid = user ? user.uid : null;
   awDraftCloseRecovery();
   awDraftRecovery = null;
+  // RUN WORKOUT CORRECTIONS: an open correction belongs to its owner; its
+  // last recovery copy stays under that owner's key and the editor closes.
+  if (typeof wcHandleAuthChange === 'function') wcHandleAuthChange(newUid);
   if (awDraftLiveWorkoutOpen() && awDraftOwnerUid && newUid !== awDraftOwnerUid) {
     awDraftWrite(true); // keep the previous owner's latest state under the previous owner's key
     if (!currentWorkout.canonicalRun) { // canonical: planRunLoggerFinishResetForAuthChange discards it
@@ -2305,6 +2328,9 @@ function deleteExercise(idx) {
   const ex = currentWorkout.exercises[idx];
   const exData = getExercise(ex.exerciseId);
   const name = exData ? exData.name : 'this exercise';
+  // RUN WORKOUT CORRECTIONS: removing a row from a correction removes it from
+  // the new version only (confirmed; earlier versions keep it).
+  if (currentWorkout._correction) { wcDeleteExercise(idx); return; }
   if (planRunLoggerIsCanonicalRunSession()) {
     // WORKOUT-FLEXIBILITY CORRECTION. Three honest cases, chosen by what
     // is actually true of this row -- never a blanket refusal:
@@ -2412,9 +2438,12 @@ function getWorkoutBW() { if (currentWorkout && currentWorkout.bodyweight) retur
 // ==================== NOTES MODAL ====================
 let notesEditExIdx = null;
 function toggleNotesSection(idx) { const content = document.getElementById(`ex-notes-content-${idx}`); if (!content) return; const isHidden = content.style.display === 'none'; content.style.display = isHidden ? '' : 'none'; const label = document.getElementById(`notes-hide-btn-${idx}`); if (label) label.textContent = isHidden ? 'Hide' : 'Show'; }
-function openNotesEditModal(exIdx) { notesEditExIdx = exIdx; const ex = currentWorkout.exercises[exIdx]; const exData = getExercise(ex.exerciseId); document.getElementById('notes-edit-modal-title').textContent = exData ? exData.name : 'Notes'; document.getElementById('notes-edit-textarea').value = getExNote(ex.exerciseId); openModal('modal-notes-edit'); }
+function openNotesEditModal(exIdx) { if (currentWorkout && currentWorkout._correction) { wcOpenNote(exIdx); return; } notesEditExIdx = exIdx; const ex = currentWorkout.exercises[exIdx]; const exData = getExercise(ex.exerciseId); document.getElementById('notes-edit-modal-title').textContent = exData ? exData.name : 'Notes'; document.getElementById('notes-edit-textarea').value = getExNote(ex.exerciseId); openModal('modal-notes-edit'); }
 function saveNotesFromModal() {
   if (notesEditExIdx === null) return;
+  // RUN WORKOUT CORRECTIONS: a correction edits THIS workout's note; the
+  // exercise-wide note is never changed from a correction.
+  if (currentWorkout && currentWorkout._correction) { wcSaveNote(); return; }
   const exId = currentWorkout.exercises[notesEditExIdx].exerciseId;
   const note = document.getElementById('notes-edit-textarea').value.trim();
   saveExNote(exId, note); closeModal('modal-notes-edit');
@@ -2684,6 +2713,9 @@ function confirmChangeExercise(newExId) {
 }
 function confirmChangeExerciseApply(newExId) {
   if (changeExTargetIdx === null || !currentWorkout) return;
+  // RUN WORKOUT CORRECTIONS: relabels the whole row (which exercise was
+  // actually performed); see wcChangeExerciseApply.
+  if (currentWorkout._correction) { wcChangeExerciseApply(changeExTargetIdx, newExId); return; }
   const idx = changeExTargetIdx;
   const ex = currentWorkout.exercises[idx];
   // WORKOUT-FLEXIBILITY CORRECTION, amended ROUND 2 per the independent
@@ -3285,6 +3317,10 @@ function buildExerciseBlock(ex, idx) {
   } else if (currentWorkout.canonicalRun && typeof planRunRefEditBadgeHtml === 'function') {
     // RELEASE C: Program Run Training Max / Working Load control (app-plan-run-ref-edit-ui.js).
     metaBadgesHtml += planRunRefEditBadgeHtml(ex, idx);
+  } else if (currentWorkout._correction) {
+    // RUN WORKOUT CORRECTIONS: the Working Load / Training Max THIS session
+    // was based on (recorded in the correction only; never the Run's value).
+    metaBadgesHtml += wcBasisBadgeHtml(ex, idx);
   }
   const hasVideos = (ex.perfVideos||[]).length > 0;
   metaBadgesHtml += `<span class="ex-meta-badge" style="cursor:pointer;color:${hasVideos ? 'var(--accent3)' : 'var(--text3)'};padding:2px 6px" onclick="openVideosModal(${idx})"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="display:block"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg></span>`;
@@ -3327,7 +3363,7 @@ function buildExerciseBlock(ex, idx) {
       }
     }
   }
-  const notesHtml = `<div><div class="ex-notes-label">Notes <span class="ex-notes-hide-btn" id="notes-hide-btn-${idx}" onclick="toggleNotesSection(${idx})">Hide</span></div><div class="ex-notes-content" id="ex-notes-content-${idx}" onclick="openNotesEditModal(${idx})" style="cursor:pointer">${note ? escapeHtml(note) : '<span style="color:var(--text3);font-style:italic">Tap to add notes...</span>'}</div></div>`;
+  const notesHtml = currentWorkout._correction ? wcNotesHtml(ex, idx) : `<div><div class="ex-notes-label">Notes <span class="ex-notes-hide-btn" id="notes-hide-btn-${idx}" onclick="toggleNotesSection(${idx})">Hide</span></div><div class="ex-notes-content" id="ex-notes-content-${idx}" onclick="openNotesEditModal(${idx})" style="cursor:pointer">${note ? escapeHtml(note) : '<span style="color:var(--text3);font-style:italic">Tap to add notes...</span>'}</div></div>`;
   const hdrCls = rpe ? 'set-header with-rpe' : 'set-header';
   return `<div class="exercise-item" id="ex-block-${idx}">
     <div class="exercise-item-header"><div class="exercise-item-name">${name}${exrxHtml}</div><button class="ex-menu-btn" onclick="openExerciseMenu(event,${idx})">•••</button></div>
@@ -3642,7 +3678,11 @@ function sanitizeSetPRFlags(s) {
 //
 // None of this changes this function's own behavior for any ordinary
 // (non-Program-Run) workout.
-function planRunLoggerIsCanonicalRunSession() { return !!(currentWorkout && currentWorkout.canonicalRun); }
+// RUN WORKOUT CORRECTIONS: a correction of a finished Run workout follows the
+// same Run row/set rules (supplemental sets, 'added' rows, no + PR Set). Every
+// Run-STATE path (Finish, references, replacements, drafts) still checks
+// currentWorkout.canonicalRun itself, which a correction never has.
+function planRunLoggerIsCanonicalRunSession() { return !!(currentWorkout && (currentWorkout.canonicalRun || currentWorkout._correction)); }
 function addSet(idx) {
   const sets = currentWorkout.exercises[idx].sets; const last = sets.length > 0 ? sets[sets.length-1] : null;
   if (planRunLoggerIsCanonicalRunSession()) {
@@ -3757,6 +3797,9 @@ function calcPRWeightReps(target, inc) {
 // ==================== FINISH / CANCEL ====================
 function finishWorkout() {
   if (!currentWorkout) return;
+  // RUN WORKOUT CORRECTIONS: "Save Correction" saves a new version; it never
+  // runs the legacy edit save (which would overwrite) or a Run Finish.
+  if (currentWorkout._correction) { wcSaveCorrection(); return; }
   recordEnsureIds(currentWorkout);   // STAGE 4b
   const nameDisplay = document.getElementById('log-session-name-display'); const nm = nameDisplay ? nameDisplay.textContent.trim() : '';
   currentWorkout.name = (nm && nm !== 'NEW WORKOUT') ? nm : `Workout ${new Date(currentWorkout.date).toLocaleDateString('en-US',{month:'short',day:'numeric'})}`;
@@ -3919,6 +3962,11 @@ function cancelWorkout() {
   // pending debounce timer scheduled against it must be cancelled here too,
   // never left to fire later against whatever workout (if any) is open by
   // then.
+  if (currentWorkout && currentWorkout._correction) {
+    if (currentWorkout._correction.saving) { showToast('Wait for the save to finish.', 'error'); return; }
+    confirm2('Discard Correction', 'Discard your unsaved correction? The saved versions stay as they are.', () => { wcCancelConfirmed(); }, 'Discard');
+    return;
+  }
   confirm2('Cancel Workout','Discard this workout? All data will be lost.', () => { if (currentWorkout && !currentWorkout._isEdit) awDraftClear(); clearAllPRDebounceTimers(); stopWorkoutTimer(); currentWorkout = null; showPage('page-home'); }, 'Discard');
 }
 
@@ -4633,14 +4681,14 @@ function workoutHistoryCard(w, compact=false) {
   const metaHtml = `<div class="recent-card-meta">${metaParts.join('<span class="recent-meta-dot">•</span>')}</div>`;
   if (compact) {
     return `<div class="recent-card" onclick="toggleRecentCard('${wid}')">
-      <div class="recent-card-collapsed" id="recent-collapsed-${wid}"><div class="recent-card-main"><div class="recent-card-date">${d}</div><div class="recent-card-name-row"><div class="recent-card-name">${w.name}</div>${badges}<svg class="recent-card-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></div>${metaHtml}</div></div>
+      <div class="recent-card-collapsed" id="recent-collapsed-${wid}"><div class="recent-card-main"><div class="recent-card-date">${d}</div><div class="recent-card-name-row"><div class="recent-card-name">${w.name}</div>${typeof wcCardIndicatorHtml === 'function' ? wcCardIndicatorHtml(w) : ''}${badges}<svg class="recent-card-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></div>${metaHtml}</div></div>
       <div class="recent-card-expanded" id="recent-expanded-${wid}" style="display:none"></div>
     </div>`;
   }
   const highlights = getWorkoutHighlights(w);
   const highlightsHtml = highlights.length ? `<div class="history-card-highlights" id="hist-highlights-${wid}">${highlights.map(h => `<div class="history-highlight-row"><span class="history-highlight-name">${h.name}</span><span class="history-highlight-val">${h.display}</span></div>`).join('')}</div>` : '';
   return `<div class="recent-card" onclick="toggleHistoryCard('${wid}')">
-    <div class="recent-card-collapsed" id="hist-collapsed-${wid}"><div class="recent-card-main"><div class="recent-card-date">${d}</div><div class="recent-card-name-row"><div class="recent-card-name">${w.name}</div>${badges}<svg class="recent-card-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></div>${metaHtml}${highlightsHtml}</div></div>
+    <div class="recent-card-collapsed" id="hist-collapsed-${wid}"><div class="recent-card-main"><div class="recent-card-date">${d}</div><div class="recent-card-name-row"><div class="recent-card-name">${w.name}</div>${typeof wcCardIndicatorHtml === 'function' ? wcCardIndicatorHtml(w) : ''}${badges}<svg class="recent-card-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></div>${metaHtml}${highlightsHtml}</div></div>
     <div class="recent-card-expanded" id="hist-expanded-${wid}" style="display:none"></div>
   </div>`;
 }
@@ -4729,8 +4777,10 @@ function buildRecentExpandedHtml(wid) {
   // concern). Legacy/imported workouts (no recordKind at all) are
   // unaffected and keep both controls exactly as before.
   const isCanonical = w.recordKind === 'canonicalWorkout';
+  // RUN WORKOUT CORRECTIONS: a Run workout offers Correct (a new version)
+  // and, once corrected, its correction details. Never an in-place Edit.
   const editOrNotice = isCanonical
-    ? `<span style="flex:1;text-align:center;font-size:12px;color:var(--text3);align-self:center">Completed via Program Run — not editable here</span>`
+    ? (typeof wcHistoryActionsHtml === 'function' ? wcHistoryActionsHtml(w) : `<span style="flex:1;text-align:center;font-size:12px;color:var(--text3);align-self:center">Completed via Program Run — not editable here</span>`)
     : `<button class="btn btn-secondary" style="flex:1;justify-content:center" onclick="editHistoricalWorkout('${wid}');event.stopPropagation()">Edit</button>`;
   // FAILURE RECOMMENDATIONS / SUCCESS APPROVAL (release-gated): a Program
   // Run workout gets a "Program details" section, filled from the persisted
@@ -4773,7 +4823,9 @@ function openExpandedVideosModal(wid, exIdx) {
 // false-success possibility open if either guard were skipped.
 function editHistoricalWorkout(wid) {
   const w = appDb.workouts.find(x => x.id === wid); if (!w) return;
-  if (w.recordKind === 'canonicalWorkout') { showToast('This session was completed through a Program Run and cannot be edited here.', 'error'); return; }
+  // RUN WORKOUT CORRECTIONS: a Run workout is never edited in place; it is
+  // corrected as a new version (workout-corrections.js).
+  if (w.recordKind === 'canonicalWorkout') { if (typeof wcOpenCorrection === 'function') wcOpenCorrection(wid); else showToast('This session was completed through a Program Run and cannot be edited here.', 'error'); return; }
   // STALE-TIMER / OWNERSHIP-TRANSITION DEFENSE (this round, Round 8): see
   // finalizeStartActiveWorkout's own comment above -- same real gap, same
   // fix, cleared before the replacement just below.

@@ -27,7 +27,8 @@ const persistenceReady = fsDb.enablePersistence({ synchronizeTabs: true })
 
 let COL_WORKOUTS, COL_PROGRAMS, COL_CUSTOM_EX, COL_META, COL_EX_NOTES,
     COL_IMPORTED_SETS, COL_EX_VIDEOS, COL_EX_OVERRIDES,
-    COL_EX_COLLECTIONS, COL_EX_COLLECTION_MEMBERSHIP;
+    COL_EX_COLLECTIONS, COL_EX_COLLECTION_MEMBERSHIP,
+    COL_WORKOUT_REVISIONS, COL_WORKOUT_REVISION_HEADS;
 let firestoreListeners = [];
 
 function initCollections(uid) {
@@ -48,6 +49,11 @@ function initCollections(uid) {
   // transaction in app-collections.js so failures are never silently swallowed.
   COL_EX_COLLECTIONS           = base.collection('exerciseCollections');
   COL_EX_COLLECTION_MEMBERSHIP = base.collection('exerciseCollectionMembership');
+  // RUN WORKOUT CORRECTIONS (Phase 1, workout-corrections.js): create-only
+  // revisions of finished Run workouts and each workout's current-version
+  // head. Written only together, in one transaction (wcCommitRevision).
+  COL_WORKOUT_REVISIONS      = base.collection('workoutRevisions');
+  COL_WORKOUT_REVISION_HEADS = base.collection('workoutRevisionHeads');
 
   // Slice 2 (Canonical PLAN Persistence Handles and Disabled Writer Gate,
   // Draft 0.1, §9): initialize the canonical reference registry from this

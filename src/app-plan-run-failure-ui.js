@@ -556,7 +556,9 @@ function planRunFailureUiHistoryFill(wid, containerEl) {
   var ep = (planRunFailureUiHistoryEpoch[wid] || 0) + 1; planRunFailureUiHistoryEpoch[wid] = ep;
   Promise.resolve(fsPlanRunPersistence.fsPlanRunReadWorkoutProgressionHistory({ ownerUid: uid, planRunId: w.planRunId, occurrenceId: w.planOccurrenceId, workoutId: w.id })).then(function (r) {
     if (planRunFailureUiHistoryEpoch[wid] !== ep || !box.isConnected) return;
-    target.innerHTML = planRunFailureUiHistoryHtml(r, target !== box);
+    // RUN WORKOUT CORRECTIONS: on a corrected workout, these decisions are
+    // identified as made from version 1 (the original record).
+    target.innerHTML = (typeof wcProgramDetailsNoteHtml === 'function' ? wcProgramDetailsNoteHtml(w) : '') + planRunFailureUiHistoryHtml(r, target !== box);
     box.setAttribute('data-loaded', '1');
   }, function () {
     if (planRunFailureUiHistoryEpoch[wid] !== ep || !box.isConnected) return;

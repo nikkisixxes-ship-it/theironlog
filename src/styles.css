@@ -2562,3 +2562,23 @@ body > .app-update-banner { position: fixed; left: 8px; right: 8px; bottom: calc
 #planrun-ref-pending .prr-banner { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 6px; font-size: 14px; }
 #planrun-ref-pending .prr-banner p { margin: 0 0 8px; }
 #planrun-ref-pending .prr-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* RUN WORKOUT CORRECTIONS (Phase 1) */
+.wc-banner { background: var(--surface2, #1c1c1c); border: 1px solid var(--accent2, #ffaa00); border-radius: var(--radius, 10px); padding: 12px; margin: 0 0 14px; }
+.wc-banner-title { font-family: var(--font-display); font-weight: 800; text-transform: uppercase; font-size: 14px; letter-spacing: 0.04em; color: var(--accent2, #ffaa00); margin-bottom: 4px; }
+.wc-banner-text { font-size: 13px; color: var(--text2); line-height: 1.45; }
+.wc-banner-actions { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
+.wc-corrected-tag { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--accent2, #ffaa00); border: 1px solid rgba(255,170,0,0.5); vertical-align: middle; }
+.wc-shared-note { margin-top: 6px; font-size: 12px; color: var(--text3); }
+.wc-shared-note span { font-weight: 600; }
+.wc-version { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.wc-version-title { font-weight: 700; color: var(--text); }
+.wc-basis-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.wc-basis-section:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.wc-basis-h { font-weight: 700; color: var(--text); margin-bottom: 4px; }
+.wc-basis-note { font-size: 12px; color: var(--text3); margin-top: 4px; line-height: 1.4; }
+.wc-setval-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.wc-setval-label { flex: 1; font-size: 13px; }
+.wc-setval-input { width: 96px; }
+.wc-setval-same { font-size: 11px; color: var(--text3); white-space: nowrap; }
+.wc-varies-status { margin-top: 8px; font-size: 12px; color: var(--accent2, #ffaa00); }

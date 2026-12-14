@@ -2885,6 +2885,78 @@
       } catch (err) { throw classifyRunTransactionFailure(err); }
     }
 
+    // =========================================================================
+    // RUN WORKOUT CORRECTIONS (Phase 1) -- read-only. Everything a correction
+    // of one finished Run workout needs from the Run, and nothing is written:
+    //   - the Run's status (an ended Run is reported, never changed);
+    //   - the occurrence's prescription, made EFFECTIVE exactly as Finish did
+    //     (planRunFailureEffectiveOccurrence with the series documents -- a
+    //     finished member's schedule never changes again), and the active
+    //     exercise per Assignment exactly as Finish computed it
+    //     (planRunSeriesActiveExerciseForOccurrence), so a revision is checked
+    //     with the same planRunWorkoutContextMatchesOccurrence as the Finish;
+    //   - per enabled Rule: the decisions recorded for THIS workout (pending
+    //     ones gate Phase 1 corrections), the Finish outcome, and the session
+    //     basis (the Working Load / Training Max the Session was based on)
+    //     where the Run's records establish it -- otherwise 'notRecorded'.
+    //   { outcome: 'verified', runStatus, occurrence, effectiveOccurrence,
+    //     activeExerciseByAssignmentId, rules: [...] } | { outcome: 'occurrenceUnavailable' | 'runUnavailable' | 'invalidInput', reason? }
+    // =========================================================================
+    async function fsPlanRunReadCorrectionContext(pkg) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(pkg) || !M('planRunIsId')(pkg.ownerUid) || !M('planRunIsId')(pkg.planRunId) || !M('planRunIsId')(pkg.occurrenceId) || !M('planRunIsId')(pkg.workoutId)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (pkg.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      var ownerUid = pkg.ownerUid, planRunId = pkg.planRunId;
+      try {
+        var runRaw = await deps.getDoc(colPath(ownerUid, 'runs', planRunId));
+        if (!runRaw.exists || !M('planRunDocValid')(runRaw.data) || runRaw.data.ownerUid !== ownerUid) return { outcome: 'runUnavailable' };
+        var occRaw = await deps.getDoc(colPath(ownerUid, 'occurrences', pkg.occurrenceId));
+        if (!occRaw.exists || !M('planRunOccurrenceDocValid')(occRaw.data) || !M('planRunOccurrenceIdentityOk')(occRaw.data, ownerUid, planRunId, pkg.occurrenceId)) return { outcome: 'occurrenceUnavailable' };
+        // Kept as read (Timestamps intact) -- the same validators Finish uses run on them later.
+        var occ = occRaw.data;
+        var seriesDocs = {}, rules = [], activeByAssignmentId = {};
+        for (var ai = 0; ai < occ.assignments.length; ai++) {
+          var a = occ.assignments[ai];
+          for (var ri = 0; ri < a.rules.length; ri++) {
+            var rl = a.rules[ri];
+            if (!rl.enabled) continue;
+            var sid = M('planRunRuleEntrySeriesId')(rl);
+            var stateKind = sid !== null ? 'series' : 'rule';
+            var key = sid !== null ? sid : rl.planRuleId;
+            var sRaw = await deps.getDoc(frStatePath(ownerUid, planRunId, stateKind, key));
+            var state = (sRaw.exists && frStateValid(stateKind, sRaw.data, ownerUid, planRunId, key)) ? sRaw.data : null;
+            if (state && stateKind === 'series') {
+              seriesDocs[sid] = state;
+              var act = M('planRunSeriesActiveExerciseForOccurrence')(state, pkg.occurrenceId);
+              if (act !== a.exerciseId) activeByAssignmentId[a.planAssignmentId] = act;
+            }
+            var appRaw = await deps.getDoc(colPath(ownerUid, 'applications', M('planRunBuildApplicationId')(planRunId, rl.planRuleId, pkg.workoutId)));
+            var app = (appRaw.exists && M('planRunApplicationDocValid')(appRaw.data)) ? appRaw.data : null;
+            var mine = ((state && state.progressionDecisions) || []).filter(function (d) { return d && d.workoutId === pkg.workoutId && d.planRuleId === rl.planRuleId; });
+            var valueKind = rl.adjustmentType === 'increaseTM' ? 'trainingMax' : 'workingLoad';
+            // Session basis: only what the Run's records establish.
+            var basis = null, basisSource = 'notRecorded';
+            var withValue = mine.filter(function (d) { return d.valueAtEvaluation && typeof d.valueAtEvaluation.amount === 'number'; })[0];
+            var repl = (state && stateKind === 'series') ? M('planRunSeriesReplacementForOccurrence')(state, pkg.occurrenceId, pkg.workoutId) : null;
+            if (withValue) { basis = { amount: withValue.valueAtEvaluation.amount, unit: withValue.valueAtEvaluation.unit }; basisSource = 'runDecision'; }
+            else if (repl && repl.previousValue && typeof repl.previousValue.amount === 'number') { basis = { amount: repl.previousValue.amount, unit: repl.previousValue.unit }; basisSource = 'runReplacement'; }
+            else if (app && app.outcome === 'established') { basisSource = 'establishedByThisWorkout'; }
+            rules.push({
+              planRuleId: rl.planRuleId, planAssignmentId: a.planAssignmentId, exerciseId: a.exerciseId,
+              stateKind: stateKind, key: key, seriesName: state && stateKind === 'series' ? state.seriesName : null,
+              valueKind: valueKind, stateReadable: !!state,
+              evaluationOutcome: app ? app.outcome : null,
+              decisions: mine.map(function (d) { return { decisionId: d.decisionId, kind: d.kind, status: d.status, valueAtEvaluation: d.valueAtEvaluation ? M('planRunDeepClone')(d.valueAtEvaluation) : null }; }),
+              pendingDecisionIds: mine.filter(function (d) { return d.status === 'pending'; }).map(function (d) { return d.decisionId; }),
+              basis: basis, basisSource: basisSource
+            });
+          }
+        }
+        var effectiveOcc = M('planRunFailureEffectiveOccurrence')(occ, seriesDocs);
+        return { outcome: 'verified', runStatus: runRaw.data.status, occurrence: occ, effectiveOccurrence: effectiveOcc, activeExerciseByAssignmentId: activeByAssignmentId, rules: rules };
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+
     async function fsPlanRunReadForDisplay(pkg) {
       disabledGate();
       // Step 1: validate input shape, mode, and ownerUid -- zero I/O on any
@@ -3386,6 +3458,7 @@
       fsPlanRunReadFailureDecisionContext: fsPlanRunReadFailureDecisionContext,
       fsPlanRunDecideFailure: fsPlanRunDecideFailure,
       fsPlanRunReadWorkoutProgressionHistory: fsPlanRunReadWorkoutProgressionHistory,
+      fsPlanRunReadCorrectionContext: fsPlanRunReadCorrectionContext,
       CanonicalPlanRunWriterDisabledError: CanonicalPlanRunWriterDisabledError,
       CanonicalPlanRunAuthorizationError: CanonicalPlanRunAuthorizationError,
       CanonicalPlanRunUnavailableError: CanonicalPlanRunUnavailableError,
