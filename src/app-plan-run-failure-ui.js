@@ -20,7 +20,16 @@
 
 var planRunFailureUi = {
   planRunId: null, items: [], epoch: 0, phase: 'idle', current: null, ctx: null, missed: null,
-  mode: 'review', other: null, message: null, lastResult: null, inFlight: null, countByRun: {}, kindsByRun: {}, countEpochByRun: {}
+  mode: 'review', other: null, message: null, lastResult: null, inFlight: null, countByRun: {}, kindsByRun: {}, countEpochByRun: {},
+  // DEFERRED APPROVAL (follow-up 1): opened from a Session's pre-start --
+  // where Back returns, and the response the lifter already tapped there.
+  returnTo: null, autoResponse: null,
+  // FINAL-SESSION INCREASE (follow-up 1, revision 2): planRunId of a
+  // COMPLETED Run whose proposed increase must be decided now (no later
+  // Session exists to offer it before, and the Run leaves TRAIN).
+  mandatory: null,
+  // Revision 3: an account-wide server re-check is running while gated.
+  checking: false
 };
 
 function planRunFailureUiEnabled() {
@@ -89,6 +98,7 @@ function planRunFailureUiOpenForRun(planRunId) {
   if (!uid) return;
   var epoch = ++planRunFailureUi.epoch;
   planRunFailureUi.planRunId = planRunId;
+  planRunFailureUi.returnTo = null; planRunFailureUi.autoResponse = null;
   planRunFailureUi.phase = 'loading'; planRunFailureUi.message = null; planRunFailureUi.lastResult = null;
   planRunFailureUiWire();
   showPage('page-run-failure-decision');
@@ -98,9 +108,27 @@ function planRunFailureUiOpenForRun(planRunId) {
     if (!r || r.outcome !== 'verified') { planRunFailureUi.phase = 'error'; planRunFailureUiRender(); return; }
     planRunFailureUi.items = r.decisions;
     planRunFailureUi.countByRun[planRunId] = planRunFailureUiRecordPending(planRunId, r.decisions);
-    var next = r.decisions.filter(function (d) { return d.decision.status === 'pending'; })[0];
-    if (next) planRunFailureUiOpenDecision(next);
-    else { planRunFailureUi.phase = 'list'; planRunFailureUiRender(); }
+    var proceed = function () {
+      var next = r.decisions.filter(function (d) { return d.decision.status === 'pending'; })[0];
+      if (next) planRunFailureUiOpenDecision(next);
+      else { planRunFailureUi.phase = 'list'; planRunFailureUiRender(); }
+    };
+    // FINAL-SESSION INCREASE: a completed Run is checked on the server for an
+    // increase still waiting; one is opened first, with no way to defer it.
+    // If that check fails, the gate stays (with Try again).
+    if (!r.run || r.run.status !== 'complete') { proceed(); return; }
+    planRunFailureUiFinalCheck(uid, [planRunId]).then(function (fr) {
+      if (epoch !== planRunFailureUi.epoch) return;
+      if (fr.items.length) { planRunFailureUiMandatoryOpen(fr.items[0]); return; }
+      if (planRunFailureUi.mandatory === planRunId) planRunFailureUiGateLift(uid);
+      proceed();
+    }, function () {
+      // Couldn't confirm with the server (e.g. offline): not gated, the
+      // notice is shown and the account-wide check runs again later.
+      if (epoch !== planRunFailureUi.epoch) return;
+      planRunFailureUiDiscUnconfirmed();
+      proceed();
+    });
   }, function () {
     if (epoch !== planRunFailureUi.epoch) return;
     planRunFailureUi.phase = 'error'; planRunFailureUiRender();
@@ -124,6 +152,13 @@ function planRunFailureUiOpenDecision(item, keepMessage) {
     var rec = r.ctx.entry.recommendation || { action: 'continue' };
     planRunFailureUi.other = { action: rec.action === 'none' ? 'continue' : rec.action, amount: rec.amount != null ? String(rec.amount) : '', unit: rec.unit || ((typeof appDb !== 'undefined' && appDb.unit === 'kg') ? 'kg' : 'lb'), duration: rec.duration || 'nextSession' };
     planRunFailureUiRender();
+    // DEFERRED APPROVAL: the response tapped on the pre-start is sent now,
+    // through the same checks and save as tapping it here.
+    var auto = planRunFailureUi.autoResponse;
+    if (auto && auto.decisionId === r.ctx.entry.decisionId) {
+      planRunFailureUi.autoResponse = null;
+      if (planRunFailureUi.phase === 'decide') planRunFailureUiSubmit(auto.response);
+    }
   }, function () {
     if (epoch !== planRunFailureUi.epoch) return;
     planRunFailureUi.phase = 'error'; planRunFailureUiRender();
@@ -189,11 +224,24 @@ function planRunFailureUiSend(op) {
       planRunFailureUi.phase = 'saved';
       planRunFailureUi.countByRun[planRunFailureUi.planRunId] = Math.max(0, (planRunFailureUi.countByRun[planRunFailureUi.planRunId] || 1) - 1);
       planRunFailureUi.countEpochByRun = {};
+      if (planRunFailureUi.mandatory) {
+        // FINAL-SESSION INCREASE: confirmed saved. Re-read the Run: another
+        // waiting increase is opened next; otherwise the gate is lifted.
+        planRunFailureUiRecheck(r);
+        return;
+      }
+      if (planRunFailureUi.returnTo) {
+        var back = planRunFailureUi.returnTo; planRunFailureUi.returnTo = null;
+        if (typeof showToast === 'function') showToast(r.decision && r.decision.status === 'accepted' ? 'Increase approved.' : 'Increase declined.', 'success');
+        back();
+        return;
+      }
     } else if (r && r.outcome === 'alreadyDecided') {
       planRunFailureUiForgetOp(cur.decision.decisionId);
       planRunFailureUi.current = Object.assign({}, cur, { decision: r.decision });
       planRunFailureUi.phase = 'decided';
       planRunFailureUi.message = 'This was already decided (perhaps on another device). Nothing else was changed.';
+      if (planRunFailureUi.mandatory) { planRunFailureUiRender(); planRunFailureUiRecheck(null); return; }
     } else if (r && r.outcome === 'changedSincePreview') {
       planRunFailureUiOpenDecision(cur, 'This Program changed while you were deciding, so nothing was saved. Review the updated details and decide again.');
       return;
@@ -365,7 +413,384 @@ function planRunFailureUiDecidedHtml(d, ctx) {
   }
   return h + '</div>';
 }
+// =============================================================================
+// FINAL-SESSION INCREASE (follow-up 1, revisions 2-3). When the LAST Session of
+// a whole Program Run is finished, the Run completes and leaves TRAIN, so there
+// is no later Session to offer a proposed increase before and no card to reach
+// it from. Such an increase must be decided right away:
+//  - the decision screen offers Approve increase and Decline only (no Decide
+//    later / Back), and no in-app navigation can leave it (showPage guard +
+//    a watchdog for direct page switches);
+//  - SOURCE OF TRUTH = THE SERVER (revision 3): after every sign-in / app
+//    start, every completed Run of the account is checked on the server
+//    (fsPlanRunListFinalSessionIncreases) -- nothing on this device is needed
+//    to find it, so any device signed into the account finds it;
+//  - REVISION 4 (offline): while that check is in flight navigation is held
+//    briefly ("Checking…" screen if tapped / after 1.5 s), at most 8 s, and
+//    not at all when the device reports it is offline. A check that can't
+//    finish (offline, error, too slow) does NOT block the app: a small notice
+//    says the status couldn't be checked (never that nothing is waiting), and
+//    the check runs again when the connection returns, when the app comes
+//    back to the foreground, or on "Check now". A failed check never changes,
+//    resolves or declines anything;
+//  - once an ONLINE check has confirmed a waiting increase and opened the
+//    gate, this device remembers that gate (ironlog-final-gate:<uid>) so a
+//    restart -- even offline -- reopens it. The note only re-opens a gate the
+//    server confirmed; it is cleared only by a confirmed save or an online
+//    check showing the decision no longer waits, and it is never used to
+//    find a decision (the server check alone does that);
+//  - the gate lifts only when a choice is CONFIRMED saved (a refused,
+//    unconfirmed or failed save keeps it, with Try again / status check; a
+//    retry reuses the same operation id, so no duplicate decision is made),
+//    or a fresh server check confirms it was decided (e.g. on another device);
+//  - Sign out stays available on these screens (never locked out).
+// Nothing new is written for the gate itself.
+// =============================================================================
+var planRunFailureUiDisc = { uid: null, status: 'idle', wanted: null, allowedPage: null, slowTimer: null, capTimer: null, epoch: 0 };
+function planRunFailureUiDiscReset() {
+  clearTimeout(planRunFailureUiDisc.slowTimer); clearTimeout(planRunFailureUiDisc.capTimer);
+  planRunFailureUiDisc = { uid: null, status: 'idle', wanted: null, allowedPage: null, slowTimer: null, capTimer: null, epoch: planRunFailureUiDisc.epoch + 1 };
+  planRunFailureUiNoticeRender();
+}
+// Navigation is held only while a check is IN FLIGHT and still within its
+// short hold (status 'checking'); 'unconfirmed' never holds.
+function planRunFailureUiDiscovering() { return planRunFailureUiDisc.status === 'checking'; }
+function planRunFailureUiBlocking() { return !!planRunFailureUi.mandatory || planRunFailureUiDiscovering(); }
+// Server check: resolves only with a VERIFIED result; anything else rejects.
+function planRunFailureUiFinalCheck(uid, planRunIds) {
+  return Promise.resolve().then(function () {
+    return fsPlanRunPersistence.fsPlanRunListFinalSessionIncreases(planRunIds ? { ownerUid: uid, planRunIds: planRunIds } : { ownerUid: uid });
+  }).then(function (r) {
+    if (!r || r.outcome !== 'verified' || !Array.isArray(r.items)) throw new Error('final-session check not verified');
+    return r;
+  });
+}
+function planRunFailureUiActivePageId() { var p = document.querySelector('.page.active'); return p ? p.id : null; }
+// ---- Gate note on this device (restart protection of an OPEN gate) --------
+function planRunFailureUiGateKey(uid) { return 'ironlog-final-gate:' + uid; }
+function planRunFailureUiGateRead(uid) {
+  try { var v = JSON.parse(localStorage.getItem(planRunFailureUiGateKey(uid)) || 'null'); return (v && typeof v.planRunId === 'string' && typeof v.decisionId === 'string' && (v.stateKind === 'series' || v.stateKind === 'rule') && typeof v.key === 'string') ? v : null; } catch (e) { return null; }
+}
+function planRunFailureUiGateWrite(uid, item) {
+  try { localStorage.setItem(planRunFailureUiGateKey(uid), JSON.stringify({ planRunId: item.planRunId, decisionId: item.decision.decisionId, stateKind: item.stateKind, key: item.key, exerciseId: item.exerciseId || null, seriesName: item.seriesName || null, occurrenceName: item.occurrenceName || null })); } catch (e) {}
+}
+function planRunFailureUiGateForget(uid) { try { localStorage.removeItem(planRunFailureUiGateKey(uid)); } catch (e) {} }
+// Opens one waiting final-session increase, gated. Only ever called with an
+// item the SERVER returned (or the note of a gate it confirmed earlier).
+function planRunFailureUiMandatoryOpen(item) {
+  var uid = planRunFailureUiUid();
+  planRunFailureUi.epoch++;
+  planRunFailureUi.planRunId = item.planRunId;
+  planRunFailureUi.returnTo = null; planRunFailureUi.autoResponse = null; planRunFailureUi.lastResult = null;
+  planRunFailureUi.mandatory = item.planRunId;
+  if (uid) planRunFailureUiGateWrite(uid, item);
+  planRunFailureUiNoticeRender();
+  planRunFailureUiWire(); planRunFailureUiWatch();
+  if (planRunFailureUiActivePageId() !== 'page-run-failure-decision') showPage('page-run-failure-decision');
+  planRunFailureUiOpenDecision(item);
+}
+// An online check confirmed nothing waits: the gate (if any) lifts and the
+// note is cleared.
+function planRunFailureUiGateLift(uid) {
+  planRunFailureUi.mandatory = null;
+  if (uid) planRunFailureUiGateForget(uid);
+}
+// A fresh account-wide server check while gated (after a confirmed save, an
+// "already decided", or Try again / Check status): another waiting increase
+// is opened next; none -> the gate lifts; a failed check keeps the gate.
+function planRunFailureUiRecheck(saveResult) {
+  var uid = planRunFailureUiUid();
+  if (!uid) return;
+  var epoch = ++planRunFailureUi.epoch;
+  planRunFailureUi.checking = true; planRunFailureUiRender();
+  planRunFailureUiFinalCheck(uid).then(function (fr) {
+    planRunFailureUi.checking = false;
+    if (epoch !== planRunFailureUi.epoch) return;
+    planRunFailureUiDiscClear();
+    if (saveResult && typeof showToast === 'function') showToast(saveResult.decision && saveResult.decision.status === 'accepted' ? 'Increase approved.' : 'Increase declined.', 'success');
+    if (fr.items.length) { planRunFailureUiMandatoryOpen(fr.items[0]); return; }
+    planRunFailureUiGateLift(uid); planRunFailureUi.message = saveResult ? null : planRunFailureUi.message;
+    if (planRunFailureUi.phase === 'saved' || planRunFailureUi.phase === 'decided') { planRunFailureUiRender(); return; }
+    planRunFailureUi.phase = 'idle';
+    showPage('page-home'); if (typeof planRunUiRenderSection === 'function') planRunUiRenderSection();
+  }, function () {
+    planRunFailureUi.checking = false;
+    if (epoch !== planRunFailureUi.epoch) return;
+    planRunFailureUi.message = 'We couldn’t confirm with the server whether an increase is still waiting. Check your connection and try again.';
+    if (planRunFailureUi.phase !== 'saved' && planRunFailureUi.phase !== 'decided' && planRunFailureUi.phase !== 'decide') planRunFailureUi.phase = 'error';
+    planRunFailureUiRender();
+  });
+}
+// While a final-session increase is open: a banner, no exits, Sign out, and a
+// Try again / Check status wherever the screen would otherwise leave no way
+// forward.
+function planRunFailureUiApplyMandatory() {
+  var el = planRunFailureUiContainer();
+  if (!el) return;
+  Array.prototype.forEach.call(el.querySelectorAll('[data-fr-action="back"], [data-fr-action="other"]'), function (b) { b.remove(); });
+  var wrap = el.querySelector('.fr-wrap') || el;
+  if (!el.querySelector('[data-testid="fr-final-banner"]')) {
+    var banner = document.createElement('div');
+    banner.className = 'fr-problem';
+    banner.setAttribute('data-testid', 'fr-final-banner');
+    banner.textContent = 'This was the last Session of this Program Run. Approve or decline the increase now — it can’t be decided later.';
+    wrap.insertBefore(banner, wrap.firstChild);
+  }
+  if (planRunFailureUi.message && !planRunFailureUi.checking && !el.querySelector('[data-testid="fr-gate-message"]') && /server/.test(planRunFailureUi.message)) {
+    var m = document.createElement('p'); m.className = 'fr-problem'; m.setAttribute('role', 'alert'); m.setAttribute('data-testid', 'fr-gate-message'); m.textContent = planRunFailureUi.message; wrap.appendChild(m);
+  }
+  var actionable = el.querySelector('[data-fr-action="accept-success"]:not([disabled]), [data-fr-action="decline"], [data-fr-action="retry"], [data-fr-action="reload"], [data-fr-action="mandatory-retry"]');
+  if (!actionable && planRunFailureUi.phase !== 'loading' && planRunFailureUi.phase !== 'saving' && !planRunFailureUi.checking) {
+    var b = document.createElement('button');
+    b.type = 'button'; b.className = 'btn fr-primary'; b.setAttribute('data-fr-action', 'mandatory-retry'); b.setAttribute('data-testid', 'fr-final-retry');
+    b.textContent = (planRunFailureUi.phase === 'saved' || planRunFailureUi.phase === 'decided') ? 'Check status' : 'Try again';
+    wrap.appendChild(b);
+  }
+  planRunFailureUiAddSignOut(wrap);
+}
+function planRunFailureUiAddSignOut(wrap) {
+  if (!wrap || wrap.querySelector('[data-fr-action="sign-out"]')) return;
+  var so = document.createElement('button');
+  so.type = 'button'; so.className = 'btn fr-secondary'; so.setAttribute('data-fr-action', 'sign-out'); so.setAttribute('data-testid', 'fr-gate-signout');
+  so.textContent = 'Sign out';
+  wrap.appendChild(so);
+}
+// The "checking" screen shown while the account-wide check is in flight (if
+// navigation is tried, or after 1.5 s), during its short hold only.
+function planRunFailureUiDiscoveryHtml() {
+  return '<div class="page-title-zone"><div class="page-title-zone-title" data-testid="fr-title">Program decisions</div></div>' +
+    '<div class="fr-wrap" data-testid="fr-discovery" data-phase="discovering">' +
+    '<p class="fr-muted" role="status" data-testid="fr-discovery-checking">Checking whether a finished Program Run has an increase waiting for your answer…</p>' +
+    '<div class="fr-actions"><button type="button" class="btn fr-secondary" data-fr-action="sign-out" data-testid="fr-gate-signout">Sign out</button></div></div>';
+}
+function planRunFailureUiShowDiscovery() {
+  if (planRunFailureUi.mandatory || !planRunFailureUiDiscovering()) return;
+  planRunFailureUi.epoch++;
+  planRunFailureUi.phase = 'discovering';
+  planRunFailureUiWire(); planRunFailureUiWatch();
+  if (planRunFailureUiActivePageId() !== 'page-run-failure-decision') showPage('page-run-failure-decision');
+  planRunFailureUiRender();
+}
+function planRunFailureUiGoTo(pageId) {
+  if (pageId === 'page-history' && typeof showHistoryPage === 'function') { showHistoryPage(); return; }
+  showPage(pageId);
+  if (pageId === 'page-home' && typeof planRunUiRenderSection === 'function') planRunUiRenderSection();
+}
+// Leaves the "Checking…" screen (if shown) for the page asked for meanwhile,
+// or the page that was open when the check began.
+function planRunFailureUiLeaveDiscovery() {
+  var d = planRunFailureUiDisc;
+  var onStatus = planRunFailureUi.phase === 'discovering';
+  var wanted = d.wanted; d.wanted = null;
+  if (onStatus) planRunFailureUi.phase = 'idle';
+  if (wanted) planRunFailureUiGoTo(wanted);
+  else if (onStatus) planRunFailureUiGoTo(d.allowedPage && d.allowedPage !== 'page-run-failure-decision' ? d.allowedPage : 'page-home');
+}
+// ---- The non-blocking notice: status could not be checked ---------------
+function planRunFailureUiNoticeRender() {
+  if (typeof document === 'undefined') return;
+  var show = planRunFailureUiDisc.status === 'unconfirmed' && !planRunFailureUi.mandatory && !!planRunFailureUiUid();
+  var el = document.getElementById('fr-check-notice');
+  if (!show) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'fr-check-notice'; el.className = 'fr-check-notice'; el.setAttribute('role', 'status'); el.setAttribute('data-testid', 'fr-check-notice');
+    el.addEventListener('click', function (e) { var b = e.target.closest ? e.target.closest('[data-fr-action="notice-check"]') : null; if (b && !b.disabled) planRunFailureUiDiscover(); });
+    document.body.appendChild(el);
+  }
+  el.innerHTML = '<span class="fr-check-notice-text">Couldn’t check for a Program Run decision waiting for you' + ((typeof navigator !== 'undefined' && navigator.onLine === false) ? ' — you’re offline' : '') + '. You can keep using the app; it will check again when you’re back online.</span>' +
+    '<button type="button" class="fr-check-notice-btn" data-fr-action="notice-check" data-testid="fr-check-now">Check now</button>';
+}
+function planRunFailureUiDiscUnconfirmed() {
+  var d = planRunFailureUiDisc;
+  clearTimeout(d.slowTimer); clearTimeout(d.capTimer);
+  if (!planRunFailureUiUid()) return;
+  d.uid = planRunFailureUiUid(); d.status = 'unconfirmed';
+  planRunFailureUiLeaveDiscovery();
+  planRunFailureUiNoticeRender();
+}
+function planRunFailureUiDiscClear() {
+  var d = planRunFailureUiDisc;
+  clearTimeout(d.slowTimer); clearTimeout(d.capTimer);
+  d.status = 'clear';
+  planRunFailureUiNoticeRender();
+}
+// The account-wide server check. Navigation is held while it is in flight
+// (at most 8 s; not when the device says it is offline); a page asked for
+// meanwhile is opened once it clears. If it can't finish, the app is NOT
+// blocked: the notice is shown and the check runs again later. A failed
+// check never lifts an open gate and never changes any decision.
+var PLAN_RUN_FR_HOLD_MAX_MS = 8000;
+function planRunFailureUiDiscover() {
+  var uid = planRunFailureUiUid();
+  if (!uid || !planRunFailureUiEnabled()) return;
+  var d = planRunFailureUiDisc;
+  var epoch = ++d.epoch;
+  var wasUnconfirmed = d.status === 'unconfirmed';
+  d.uid = uid;
+  clearTimeout(d.slowTimer); clearTimeout(d.capTimer);
+  var offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (offline || wasUnconfirmed) {
+    // Offline, or a background re-check: never hold navigation.
+    d.status = 'unconfirmed';
+    planRunFailureUiNoticeRender();
+    var btn = document.querySelector('[data-testid="fr-check-now"]'); if (btn) { btn.disabled = true; btn.textContent = 'Checking…'; }
+  } else {
+    d.status = 'checking';
+    d.allowedPage = planRunFailureUiActivePageId();
+    planRunFailureUiWatch();
+    d.slowTimer = setTimeout(function () { if (d.epoch === epoch && d.status === 'checking') planRunFailureUiShowDiscovery(); }, 1500);
+    d.capTimer = setTimeout(function () { if (d.epoch === epoch && d.status === 'checking') planRunFailureUiDiscUnconfirmed(); }, PLAN_RUN_FR_HOLD_MAX_MS);
+  }
+  planRunFailureUiFinalCheck(uid).then(function (fr) {
+    if (d.epoch !== epoch || planRunFailureUiUid() !== uid) return;
+    var wasHolding = d.status === 'checking';
+    planRunFailureUiDiscClear();
+    if (fr.items.length) { d.wanted = null; planRunFailureUiMandatoryOpen(fr.items[0]); return; }
+    // Online check: nothing waits. An open gate (from this device's note)
+    // lifts; otherwise continue where the lifter was going.
+    if (planRunFailureUi.mandatory) {
+      planRunFailureUiGateLift(uid);
+      if (planRunFailureUi.phase === 'saved' || planRunFailureUi.phase === 'decided') planRunFailureUiRender();
+      else { planRunFailureUi.phase = 'idle'; planRunFailureUiGoTo('page-home'); }
+      return;
+    }
+    planRunFailureUiGateForget(uid);
+    if (wasHolding) planRunFailureUiLeaveDiscovery();
+  }, function () {
+    if (d.epoch !== epoch || planRunFailureUiUid() !== uid) return;
+    planRunFailureUiDiscUnconfirmed();   // not blocked; nothing changed
+  });
+}
+// Re-check when the connection returns or the app comes back to the front,
+// while the status is unconfirmed.
+(function () {
+  if (typeof window === 'undefined' || !window.addEventListener) return;
+  var again = function () { if (planRunFailureUiDisc.status === 'unconfirmed' && planRunFailureUiUid()) planRunFailureUiDiscover(); else planRunFailureUiNoticeRender(); };
+  window.addEventListener('online', again);
+  window.addEventListener('offline', function () { planRunFailureUiNoticeRender(); });
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') again(); });
+})();
+// In-app navigation while a final-session increase waits (or the check for
+// one is in its short hold): stay on (or return to) the gate. Returns true
+// when the navigation was stopped.
+function planRunFailureUiNavGuard(targetPageId) {
+  if (targetPageId === 'page-run-failure-decision' || !planRunFailureUiBlocking()) return false;
+  // Signed out: never blocked.
+  if (!planRunFailureUiUid()) { planRunFailureUi.mandatory = null; planRunFailureUiDiscReset(); return false; }
+  if (!planRunFailureUi.mandatory) {
+    if (targetPageId !== 'other') planRunFailureUiDisc.wanted = targetPageId;
+    if (typeof showToast === 'function') showToast('Checking for a decision that needs your answer…', 'info');
+    planRunFailureUiShowDiscovery();
+    return true;
+  }
+  if (typeof showToast === 'function') showToast('Approve or decline the increase first — this was the last Session of the Program Run.', 'error');
+  if (planRunFailureUiActivePageId() !== 'page-run-failure-decision') showPage('page-run-failure-decision');
+  return true;
+}
+// A page switched by other means (not showPage) while gated is switched
+// straight back. While the check runs, the page that was open when it began
+// stays allowed.
+var planRunFailureUiWatcher = null;
+function planRunFailureUiWatch() {
+  if (planRunFailureUiWatcher || typeof MutationObserver === 'undefined') return;
+  planRunFailureUiWatcher = new MutationObserver(function () {
+    if (!planRunFailureUiBlocking()) return;
+    setTimeout(function () {
+      if (!planRunFailureUiBlocking()) return;
+      var cur = planRunFailureUiActivePageId();
+      if (cur === 'page-run-failure-decision') return;
+      if (!planRunFailureUi.mandatory && planRunFailureUiDisc.status === 'checking' && cur === planRunFailureUiDisc.allowedPage) return;
+      planRunFailureUiNavGuard('other');
+    }, 0);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('.page'), function (p) { planRunFailureUiWatcher.observe(p, { attributes: true, attributeFilter: ['class'] }); });
+}
+// After a Finish: when the finished Session was the Run's last (or that
+// can't be told from the TRAIN list), the server is asked whether the
+// now-completed Run has an increase waiting -- also when this Finish added no
+// new decision (an increase deferred earlier).
+function planRunFailureUiAfterFinish(planRunId, occurrenceId, hasNewDecisions) {
+  var run = (typeof planRunUiState !== 'undefined' && planRunUiState && Array.isArray(planRunUiState.runs)) ? planRunUiState.runs.filter(function (r) { return r.planRunId === planRunId; })[0] : null;
+  var mayBeLast = !run || (run.remainingOccurrenceIds || []).filter(function (o) { return o !== occurrenceId; }).length === 0;
+  if (hasNewDecisions || mayBeLast) planRunFailureUiOpenForRunIfNeeded(planRunId, hasNewDecisions);
+}
+function planRunFailureUiOpenForRunIfNeeded(planRunId, alwaysOpen) {
+  if (alwaysOpen) { planRunFailureUiOpenForRun(planRunId); return; }
+  var uid = planRunFailureUiUid();
+  if (!uid) return;
+  planRunFailureUiFinalCheck(uid, [planRunId]).then(function (fr) {
+    if (planRunFailureUiUid() !== uid) return;
+    if (fr.items.length) planRunFailureUiMandatoryOpen(fr.items[0]);
+  }, function () {
+    if (planRunFailureUiUid() !== uid) return;
+    planRunFailureUiDiscover();          // couldn't tell: the full check, with navigation held
+  });
+}
+// After every sign-in / app start (once per account per app start).
+var planRunFailureUiStartupDoneFor = null;
+function planRunFailureUiStartupCheck() {
+  var uid = planRunFailureUiUid();
+  if (!uid || planRunFailureUiStartupDoneFor === uid || !planRunFailureUiEnabled()) return;
+  planRunFailureUiStartupDoneFor = uid;
+  // A gate the server confirmed earlier on this device is reopened at once
+  // (also offline); the server check below then confirms or lifts it.
+  var note = planRunFailureUiGateRead(uid);
+  if (note) planRunFailureUiMandatoryOpen({ planRunId: note.planRunId, stateKind: note.stateKind, key: note.key, exerciseId: note.exerciseId, seriesName: note.seriesName, occurrenceName: note.occurrenceName, decision: { decisionId: note.decisionId, kind: 'success', status: 'pending' } });
+  planRunFailureUiDiscover();
+}
+
+// DEFERRED APPROVAL (follow-up 1): opens ONE decision from a Session's
+// pre-start and sends the response already tapped there (Approve or
+// Decline). A committed save returns to the Session; anything else (a
+// refusal, an unconfirmed save, a changed Program) stays here so it can be
+// read and retried, and Back returns to the Session.
+function planRunFailureUiDecideFromPreview(planRunId, decisionId, response, onReturn) {
+  if (!planRunFailureUiEnabled()) return;
+  var uid = planRunFailureUiUid();
+  if (!uid) return;
+  var epoch = ++planRunFailureUi.epoch;
+  planRunFailureUi.planRunId = planRunId;
+  planRunFailureUi.returnTo = onReturn || null;
+  planRunFailureUi.autoResponse = { decisionId: decisionId, response: response };
+  planRunFailureUi.phase = 'loading'; planRunFailureUi.message = null; planRunFailureUi.lastResult = null;
+  planRunFailureUiWire();
+  showPage('page-run-failure-decision');
+  planRunFailureUiRender();
+  Promise.resolve(fsPlanRunPersistence.fsPlanRunListFailureDecisions({ ownerUid: uid, planRunId: planRunId, occurrenceIds: planRunFailureUiKnownOccurrenceIds(planRunId) })).then(function (r) {
+    if (epoch !== planRunFailureUi.epoch) return;
+    if (!r || r.outcome !== 'verified') { planRunFailureUi.phase = 'error'; planRunFailureUiRender(); return; }
+    planRunFailureUi.items = r.decisions;
+    planRunFailureUi.countByRun[planRunId] = planRunFailureUiRecordPending(planRunId, r.decisions);
+    var item = r.decisions.filter(function (d) { return d.decision.decisionId === decisionId; })[0];
+    if (!item) { planRunFailureUi.autoResponse = null; planRunFailureUi.phase = 'list'; planRunFailureUiRender(); return; }
+    planRunFailureUiOpenDecision(item);
+  }, function () {
+    if (epoch !== planRunFailureUi.epoch) return;
+    planRunFailureUi.phase = 'error'; planRunFailureUiRender();
+  });
+}
+// The decision was worked out from version 1 of its workout; say so when
+// that workout has since been edited in HISTORY.
+function planRunFailureUiV1NoteHtml(d) {
+  if (!d || typeof planRunUiDecisionFromCorrectedWorkout !== 'function' || !planRunUiDecisionFromCorrectedWorkout(d)) return '';
+  return '<p class="fr-muted" data-testid="fr-based-on-v1">Worked out from version 1 (the original record) of that workout. Edits made in HISTORY don’t change it.</p>';
+}
 function planRunFailureUiRender() {
+  if (planRunFailureUi.phase === 'discovering') {
+    var del = planRunFailureUiContainer();
+    if (del) del.innerHTML = planRunFailureUiDiscoveryHtml();
+    return;
+  }
+  planRunFailureUiRenderScreen();
+  if (planRunFailureUi.mandatory) planRunFailureUiApplyMandatory();
+  // Opened from a Session's pre-start: "Back to TRAIN" returns there instead.
+  if (planRunFailureUi.returnTo) {
+    var el = planRunFailureUiContainer();
+    if (el) Array.prototype.forEach.call(el.querySelectorAll('[data-fr-action="back"]'), function (b) { if (/Back to TRAIN|^Back$/.test(b.textContent)) b.textContent = 'Back to Session'; });
+  }
+}
+function planRunFailureUiRenderScreen() {
   var el = planRunFailureUiContainer();
   if (!el) return;
   var st = planRunFailureUi;
@@ -406,6 +831,7 @@ function planRunFailureUiRender() {
   if (d.kind === 'success') { el.innerHTML = h + planRunFailureUiSuccessHtml(st, d) + '</div>'; return; }
   var rec = d.recommendation;
   if (planRunFailureUiOutdated(d)) { el.innerHTML = h + planRunFailureUiOutdatedHtml(st, d) + '</div>'; return; }
+  h += planRunFailureUiV1NoteHtml(d);
   h += '<div class="fr-rec"><div class="fr-label">The program recommends</div><div class="fr-rec-name" data-testid="fr-recommendation">' + planRunFailureUiEsc(PLAN_RUN_FAILURE_ACTION_LABELS[rec.action]) +
     (rec.amount != null ? ' — ' + rec.amount + (rec.unit === '%' ? '%' : ' ' + rec.unit) + ', ' + (rec.duration === 'carryForward' ? 'carried forward' : 'next applicable session only') : '') + '</div></div>';
   if (st.message) h += '<p class="fr-problem" role="alert" data-testid="fr-message">' + planRunFailureUiEsc(st.message) + '</p>';
@@ -486,7 +912,8 @@ function planRunFailureUiSuccessHtml(st, d) {
   h += '<div class="fr-actions"><button type="button" class="btn fr-primary" data-testid="fr-accept" data-fr-action="accept-success"' + (plan && plan.ok ? '' : ' disabled') + '>Approve increase</button>' +
     '<button type="button" class="btn fr-secondary" data-testid="fr-decline" data-fr-action="decline">Decline</button>' +
     '<button type="button" class="btn fr-secondary" data-testid="fr-back" data-fr-action="back">Decide later</button></div>' +
-    (scope.kind === 'series' ? '<p class="fr-muted">Until you decide, the next Session of this series waits.</p>' : '');
+    (scope.kind === 'series' ? '<p class="fr-muted" data-testid="fr-decide-later-note">If you decide later, you’ll be asked again before the next Session of this series, and you can start it with your current value.</p>' : '') +
+    planRunFailureUiV1NoteHtml(d);
   return h;
 }
 
@@ -499,7 +926,14 @@ function planRunFailureUiWire() {
     var b = e.target.closest ? e.target.closest('[data-fr-action]') : null;
     if (!b || b.disabled) return;
     var a = b.getAttribute('data-fr-action');
-    if (a === 'back') { planRunFailureUi.epoch++; showPage('page-home'); if (typeof planRunUiRenderSection === 'function') planRunUiRenderSection(); }
+    if (a === 'mandatory-retry') { planRunFailureUiRecheck(null); return; }
+    if (a === 'sign-out') { if (typeof signOut === 'function') signOut(); return; }
+    if (a === 'back' && planRunFailureUi.mandatory) { planRunFailureUiNavGuard('page-home'); return; }
+    if (a === 'back') {
+      planRunFailureUi.epoch++;
+      if (planRunFailureUi.returnTo) { var rt = planRunFailureUi.returnTo; planRunFailureUi.returnTo = null; planRunFailureUi.autoResponse = null; rt(); return; }
+      showPage('page-home'); if (typeof planRunUiRenderSection === 'function') planRunUiRenderSection();
+    }
     else if (a === 'accept') planRunFailureUiSubmit(planRunFailureUiRecommendationResponse());
     else if (a === 'accept-success') planRunFailureUiSubmit({ choice: 'accepted' });
     else if (a === 'decline') planRunFailureUiSubmit({ choice: 'declined' });

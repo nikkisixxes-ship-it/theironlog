@@ -500,6 +500,15 @@ function planRunLoggerLaunch(run, occurrence, startingLoads, launchCtx) {
     // FAILURE RECOMMENDATIONS: a series with an undecided miss waits for the
     // lifter's decision before its next Session opens.
     var pendingSeries = Object.keys(seriesVals).map(function (k) { return seriesVals[k]; }).filter(function (v) { return v.pendingDecisionIds && v.pendingDecisionIds.length; });
+    // DEFERRED APPROVAL (follow-up 1, revision 1): a proposed increase the
+    // lifter chose "Not now" for on this Session's preview (remembered on this
+    // device, per Run -- it survives a reload) no longer holds the Session;
+    // it opens on the Run's current (approved) value and the proposal stays
+    // waiting. A miss decision, or an Outdated proposal, still holds it.
+    if (typeof planRunUiDeferReconcile === 'function') planRunUiDeferReconcile(run, occurrence, seriesVals);
+    if (typeof planRunUiDecisionsDeferred === 'function') {
+      pendingSeries = pendingSeries.filter(function (v) { return !planRunUiDecisionsDeferred(run.planRunId, occurrence.occurrenceId, v); });
+    }
     if (pendingSeries.length) {
       var frKinds = (pendingSeries[0].pendingDecisions || []).map(function (d) { return d.kind; });
       showToast(frKinds.indexOf('failure') === -1
@@ -1224,9 +1233,13 @@ function planRunLoggerFinishCommit(pkg, result) {
     // the optional "Choose your Working Load" first (it then leads to any
     // decision); otherwise the decision opens directly, as before.
     var openDecisions = function () {
-      if (result && Array.isArray(result.progressionDecisions) && result.progressionDecisions.length && typeof planRunFailureUiOpenForRun === 'function') {
-        planRunFailureUiOpenForRun(pkg.planRunId);
-      }
+      var hasNew = !!(result && Array.isArray(result.progressionDecisions) && result.progressionDecisions.length);
+      // FINAL-SESSION INCREASE (follow-up 1, revision 2): after the Run's last
+      // Session the Run's decisions are re-read, so a waiting increase on the
+      // completed Run is opened (and must be decided) even when this Finish
+      // added no new decision.
+      if (typeof planRunFailureUiAfterFinish === 'function') planRunFailureUiAfterFinish(pkg.planRunId, pkg.occurrenceId, hasNew);
+      else if (hasNew && typeof planRunFailureUiOpenForRun === 'function') planRunFailureUiOpenForRun(pkg.planRunId);
     };
     if (typeof planRunChoiceUiAfterFinish === 'function') {
       planRunChoiceUiAfterFinish(pkg, result).then(function (opened) {
@@ -1246,6 +1259,10 @@ function planRunLoggerFinishCommit(pkg, result) {
     // redirect, no toast) through the same renderHome() path showPage uses,
     // so the finished Session never stays displayed as In Progress.
     if (typeof activePage === 'function' && activePage() === 'page-home' && typeof renderHome === 'function') renderHome();
+    // FINAL-SESSION INCREASE: a Run completed by this late commit with an
+    // increase still waiting is brought to the front even here -- it can't be
+    // reached from TRAIN once the Run has completed.
+    if (typeof planRunFailureUiAfterFinish === 'function') planRunFailureUiAfterFinish(pkg.planRunId, pkg.occurrenceId, false);
   }
 }
 

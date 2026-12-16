@@ -1351,13 +1351,20 @@
                   if (usedIds.indexOf(d.decisionId) !== -1 && d.effects) { d.effects = Object.assign({}, d.effects, { consumedByOccurrenceId: pkg.occurrenceId, consumedByWorkoutId: pkg.workoutId }); frTouched = true; }
                 });
               }
-              (frDecisions || []).forEach(function (d) {
-                if (d.status !== 'pending') return;
-                d.status = 'superseded'; d.effects = { kind: 'none', note: d.kind === 'success' ? 'A later Session of this series was finished before this was decided, so the increase was not applied.' : 'A later Session of this series was finished before this was decided, so it no longer applies.' };
-                frTimes[d.decisionId] = { recordedAt: frTimes[d.decisionId].recordedAt, decidedAt: now };
-                frServerMarks.push({ id: d.decisionId, field: 'decidedAt' });
-                frTouched = true;
-              });
+              // DEFERRED APPROVAL (follow-up 1, revision 1). A Session started
+              // with its proposed INCREASE deferred ("Not now") ran on the
+              // approved, unchanged value:
+              //  - it PASSES (or is not evaluated): the waiting proposal is
+              //    kept exactly as it is and no second decision is added, so
+              //    the same proposal is offered before the next Session;
+              //  - it MISSES: the miss supersedes the waiting increase (kept
+              //    in history as 'superseded') and the normal miss
+              //    recommendation is recorded as the new pending decision.
+              // A waiting MISS decision is closed as superseded, as before.
+              // (The Rules allow both: a Finish may leave the newest entry
+              // unchanged and add nothing, or supersede it and add one.)
+              var frPendingIncreaseOnly = (frDecisions || []).some(function (d) { return d.status === 'pending' && d.kind === 'success'; }) &&
+                (frDecisions || []).every(function (d) { return d.status !== 'pending' || d.kind === 'success'; });
               // A decision is recorded only for the exercise the series kept:
               // when this same Finish switches the series to a replacement
               // exercise, its fresh starting value stands and no proposal
@@ -1371,6 +1378,18 @@
                 else if (sDecision.decision === 'passed' && ruleEntry.successRequiresApproval === true && sDecision.nextValue.amount !== sDecisionBase.amount) frKind = 'success';
               }
               if (frKind && !sDoc.memberPrescriptions) frKind = null;
+              var frKeepPendingSuccess = frPendingIncreaseOnly && frKind !== 'failure';
+              (frDecisions || []).forEach(function (d) {
+                if (d.status !== 'pending') return;
+                if (frKeepPendingSuccess) return;
+                var byMiss = d.kind === 'success' && frKind === 'failure';
+                d.status = 'superseded';
+                d.effects = { kind: 'none', note: byMiss ? 'A later Session of this series was missed before this was decided, so the increase was not applied; the miss decision replaces it.' : (d.kind === 'success' ? 'A later Session of this series was finished before this was decided, so the increase was not applied.' : 'A later Session of this series was finished before this was decided, so it no longer applies.') };
+                frTimes[d.decisionId] = { recordedAt: frTimes[d.decisionId].recordedAt, decidedAt: now };
+                frServerMarks.push({ id: d.decisionId, field: 'decidedAt' });
+                frTouched = true;
+              });
+              if (frKeepPendingSuccess) frKind = null;   // the waiting proposal stands (see above)
               if (frKind) {
                 var frList = frDecisions || [];
                 var frEff = M('planRunFailureEffectivePrescription')(sDoc, occurrenceDoc, r.seriesIdByRuleId[rid]);
@@ -2562,7 +2581,7 @@
           // What each waiting decision is, so the held Session can explain
           // what it will use after accepting or declining.
           pendingDecisions: (raw.data.progressionDecisions || []).filter(function (d) { return d.status === 'pending'; }).map(function (d) {
-            return { decisionId: d.decisionId, kind: d.kind, valueAtEvaluation: M('planRunDeepClone')(d.valueAtEvaluation), proposedValue: d.proposal ? M('planRunDeepClone')(d.proposal.proposedValue) : null };
+            return { decisionId: d.decisionId, kind: d.kind, workoutId: d.workoutId, valueAtEvaluation: M('planRunDeepClone')(d.valueAtEvaluation), proposedValue: d.proposal ? M('planRunDeepClone')(d.proposal.proposedValue) : null };
           })
         };
       }
@@ -2702,6 +2721,74 @@
         }
         out.sort(function (a, b) { return (a.decision.status === 'pending' ? 0 : 1) - (b.decision.status === 'pending' ? 0 : 1); });
         return { outcome: 'verified', decisions: out, run: M('planRunDeepClone')(runRaw.data) };
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+    // FINAL-SESSION INCREASE DISCOVERY (follow-up 1, revision 3). Every
+    // increase still waiting on a COMPLETED Run of this account, found on the
+    // server (never from this device's own memory or workout list):
+    //   1. the account's completed Runs (status == 'complete'), paged by
+    //      document id, 100 at a time;
+    //   2. their series and rule states, 10 Runs per query (planRunId in [...]).
+    // Only equality / 'in' filters on single fields plus the document id are
+    // used, so Firestore's automatic single-field indexes serve every query
+    // (no composite index, no rules change). Every query is read from the
+    // server, not the device cache, so a result is only 'verified' when the
+    // whole account was really checked; any failure throws (the caller keeps
+    // the gate and offers Try again). pkg.planRunIds (optional) limits the
+    // check to those Runs (each still read from the server).
+    async function fsPlanRunListFinalSessionIncreases(pkg) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(pkg) || !M('planRunIsId')(pkg.ownerUid)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (pkg.planRunIds !== undefined && (!Array.isArray(pkg.planRunIds) || !pkg.planRunIds.every(function (x) { return M('planRunIsId')(x); }))) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (pkg.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      var ownerUid = pkg.ownerUid;
+      try {
+        var runs = {};
+        var keepRun = function (d) {
+          if (d && d.data && M('planRunDocValid')(d.data) && d.data.ownerUid === ownerUid && d.data.planRunId === d.id && d.data.status === 'complete') runs[d.id] = d.data;
+        };
+        if (pkg.planRunIds) {
+          for (var r0 = 0; r0 < pkg.planRunIds.length; r0++) {
+            var one = await deps.getDocFromServer(colPath(ownerUid, 'runs', pkg.planRunIds[r0]));
+            if (one.exists) keepRun({ id: pkg.planRunIds[r0], data: one.data });
+          }
+        } else {
+          var after = null;
+          for (;;) {
+            var page = await deps.queryCompletedRunsPage(ownerUid, { limit: 100, afterId: after });
+            page.docs.forEach(keepRun);
+            if (!page.hasMore) break;
+            after = page.docs[page.docs.length - 1].id;
+          }
+        }
+        var runIds = Object.keys(runs).sort();
+        var items = [], statesChecked = 0;
+        for (var c = 0; c < runIds.length; c += 10) {
+          var chunk = runIds.slice(c, c + 10);
+          for (var kk = 0; kk < 2; kk++) {
+            var stateKind = kk === 0 ? 'series' : 'rule';
+            var docs = await deps.queryRunStatesForRuns(ownerUid, stateKind === 'series' ? 'seriesState' : 'progressionState', chunk);
+            for (var j = 0; j < docs.length; j++) {
+              var data = docs[j].data;
+              if (!data || chunk.indexOf(data.planRunId) === -1) continue;
+              var key = stateKind === 'series' ? data.seriesId : data.planRuleId;
+              if (!M('planRunIsId')(key) || !frStateValid(stateKind, data, ownerUid, data.planRunId, key)) continue;
+              if (frStatePath(ownerUid, data.planRunId, stateKind, key) !== colPath(ownerUid, stateKind === 'series' ? 'seriesState' : 'progressionState', docs[j].id)) continue;
+              statesChecked++;
+              var pend = (data.progressionDecisions || []).filter(function (d) { return d && d.status === 'pending' && d.kind === 'success'; });
+              for (var q = 0; q < pend.length; q++) {
+                var occName = null;
+                var oRaw = await deps.getDocFromServer(colPath(ownerUid, 'occurrences', pend[q].occurrenceId));
+                if (oRaw.exists && M('planRunOccurrenceDocValid')(oRaw.data) && M('planRunOccurrenceIdentityOk')(oRaw.data, ownerUid, data.planRunId, pend[q].occurrenceId)) occName = oRaw.data.nameSnapshot;
+                items.push({ planRunId: data.planRunId, runName: runs[data.planRunId].nameSnapshot || null, completedAt: runs[data.planRunId].completedAt || null, stateKind: stateKind, key: key, exerciseId: stateKind === 'series' ? data.exerciseId : null, seriesName: stateKind === 'series' ? data.seriesName : null, decision: M('planRunDeepClone')(pend[q]), occurrenceName: occName });
+              }
+            }
+          }
+        }
+        // Oldest completed Run first.
+        items.sort(function (a, b) { var ta = a.completedAt && a.completedAt.toMillis ? a.completedAt.toMillis() : 0, tb = b.completedAt && b.completedAt.toMillis ? b.completedAt.toMillis() : 0; return ta - tb || (a.planRunId < b.planRunId ? -1 : a.planRunId > b.planRunId ? 1 : 0); });
+        items.forEach(function (it) { delete it.completedAt; });
+        return { outcome: 'verified', items: items, runsChecked: runIds.length, statesChecked: statesChecked };
       } catch (err) { throw classifyRunTransactionFailure(err); }
     }
     // Shared by the context read and the decision write: loads everything
@@ -3455,6 +3542,7 @@
       fsPlanRunReadSeriesForOccurrence: fsPlanRunReadSeriesForOccurrence,
       fsPlanRunReadReferencesForOccurrence: fsPlanRunReadReferencesForOccurrence,
       fsPlanRunListFailureDecisions: fsPlanRunListFailureDecisions,
+      fsPlanRunListFinalSessionIncreases: fsPlanRunListFinalSessionIncreases,
       fsPlanRunReadFailureDecisionContext: fsPlanRunReadFailureDecisionContext,
       fsPlanRunDecideFailure: fsPlanRunDecideFailure,
       fsPlanRunReadWorkoutProgressionHistory: fsPlanRunReadWorkoutProgressionHistory,
@@ -3608,6 +3696,26 @@
           lastCursor = M('planRunEncodeUnresolvedTrainingMaxCursor')({ ownerUid: ownerUid, createdAtTimestamp: last.data.createdAt, documentId: last.id });
         }
         return { docs: pageDocs, hasMore: hasMore, lastCursor: lastCursor };
+      },
+      // FINAL-SESSION INCREASE DISCOVERY (follow-up 1, revision 3): server-only
+      // reads (never the device cache), so "nothing found" means the account
+      // was really checked. Equality / 'in' filters on one field plus the
+      // document id: served by Firestore's automatic single-field indexes.
+      getDocFromServer: async function (path) {
+        var s = await ref(path).get({ source: 'server' });
+        return { exists: s.exists, data: s.exists ? s.data() : null };
+      },
+      queryCompletedRunsPage: async function (ownerUid, opts) {
+        var docId = root.firebase.firestore.FieldPath.documentId();
+        var q = db.collection('users').doc(ownerUid).collection(M('PLAN_RUN_COLLECTIONS').runs).where('status', '==', 'complete');
+        if (opts.afterId) q = q.where(docId, '>', opts.afterId);
+        var snap = await q.orderBy(docId).limit(opts.limit + 1).get({ source: 'server' });
+        var all = snap.docs.map(function (d) { return { id: d.id, data: d.data() }; });
+        return { docs: all.slice(0, opts.limit), hasMore: all.length > opts.limit };
+      },
+      queryRunStatesForRuns: async function (ownerUid, kind, planRunIds) {
+        var snap = await db.collection('users').doc(ownerUid).collection(M('PLAN_RUN_COLLECTIONS')[kind]).where('planRunId', 'in', planRunIds).get({ source: 'server' });
+        return snap.docs.map(function (d) { return { id: d.id, data: d.data() }; });
       },
       // CORRECTION ROUND (Release B): the committed Finish receipt(s) that name
       // a workout -- existing server evidence, read-only (one equality query on

@@ -637,6 +637,9 @@ function activePage() { return document.querySelector('.page.active')?.id; }
 // fires for in-flow navigation, only for actual app-level page switches. This never
 // touches PLAN's own (separately unguarded) editor.
 function showPage(id) {
+  // FINAL-SESSION INCREASE (follow-up 1, revision 2): while a completed
+  // Run's increase must be decided, no navigation leaves the decision.
+  if (typeof planRunFailureUiNavGuard === 'function' && planRunFailureUiNavGuard(id)) return;
   if (libraryRoute.view !== 'browser') {
     if (isEditableLibraryRoute(libraryRoute) && isCollectionDraftDirty()) {
       confirm2(
@@ -723,6 +726,7 @@ function showPage(id) {
 }
 
 function showHistoryPage() {
+  if (typeof planRunFailureUiNavGuard === 'function' && planRunFailureUiNavGuard('page-history')) return;
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.getElementById('page-history').classList.add('active');
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));

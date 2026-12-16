@@ -197,10 +197,106 @@ function planRunUiWireHomeSectionEvents(el) {
   el.addEventListener('click', planRunUiHandleHomeSectionClick);
   el.__planRunUiWired = true;
 }
+// =============================================================================
+// DEFERRED APPROVAL (follow-up 1, revision 1). A proposed INCREASE is
+// decided at the pre-start of the next Session of its series: Approve,
+// Decline or Not now. "Not now" writes NOTHING to the database. It is
+// remembered on THIS DEVICE only (localStorage), one entry per account and
+// Run -- { occurrenceId, decisionIds } -- so a deferred Session stays
+// resumable after a reload, and deferring in one Run never replaces another
+// Run's deferral. The entry is retired as soon as it no longer applies: when
+// that Session is no longer in progress (finished, cancelled, or another
+// Session is being previewed) or its decisions are no longer waiting. The
+// Finish keeps the waiting proposal (or, on a miss, supersedes it --
+// firebase-plan-run.js). Miss decisions and Outdated proposals are not
+// deferrable.
+// =============================================================================
+function planRunUiDeferStoreKey(uid, planRunId) { return 'ironlog-deferred-increase:' + uid + ':' + planRunId; }
+function planRunUiDeferRead(planRunId) {
+  var uid = planRunUiCurrentUid();
+  if (!uid || !planRunId) return null;
+  try {
+    var v = JSON.parse(localStorage.getItem(planRunUiDeferStoreKey(uid, planRunId)) || 'null');
+    if (v && typeof v.occurrenceId === 'string' && Array.isArray(v.decisionIds)) return v;
+  } catch (e) {}
+  return null;
+}
+function planRunUiDeferWrite(planRunId, occurrenceId, decisionIds) {
+  var uid = planRunUiCurrentUid();
+  if (!uid || !planRunId) return;
+  try { localStorage.setItem(planRunUiDeferStoreKey(uid, planRunId), JSON.stringify({ occurrenceId: occurrenceId, decisionIds: decisionIds, at: Date.now() })); } catch (e) {}
+}
+function planRunUiDeferRetire(planRunId) {
+  var uid = planRunUiCurrentUid();
+  if (!uid || !planRunId) return;
+  try { localStorage.removeItem(planRunUiDeferStoreKey(uid, planRunId)); } catch (e) {}
+}
+// Called with every freshly read Session of a Run (preview / logger launch):
+// retires this Run's deferral when it no longer applies to that Session.
+function planRunUiDeferReconcile(run, occurrence, seriesValuesByRuleId) {
+  var d = planRunUiDeferRead(run && run.planRunId);
+  if (!d || !occurrence) return;
+  var stillPending = [];
+  Object.keys(seriesValuesByRuleId || {}).forEach(function (k) { stillPending = stillPending.concat(seriesValuesByRuleId[k].pendingDecisionIds || []); });
+  var applies = d.occurrenceId === occurrence.occurrenceId && occurrence.status === 'inProgress' &&
+    d.decisionIds.some(function (id) { return stillPending.indexOf(id) !== -1; });
+  // A different Session of this Run being read says nothing about the
+  // deferred one unless the Run no longer lists it as unfinished.
+  if (d.occurrenceId !== occurrence.occurrenceId) {
+    if ((run.remainingOccurrenceIds || []).indexOf(d.occurrenceId) === -1) planRunUiDeferRetire(run.planRunId);
+    return;
+  }
+  if (!applies) planRunUiDeferRetire(run.planRunId);
+}
+// A series value whose every waiting decision is a proposed increase that
+// is not Outdated.
+function planRunUiSeriesDeferrable(v) {
+  var pds = (v && v.pendingDecisions) || [];
+  return pds.length > 0 && pds.every(function (d) {
+    if (d.kind !== 'success') return false;
+    return !(typeof planRunRefEditDecisionOutdated === 'function' && planRunRefEditDecisionOutdated({ status: 'pending', valueAtEvaluation: d.valueAtEvaluation }, v));
+  });
+}
+function planRunUiDecisionsDeferred(planRunId, occurrenceId, v) {
+  if (!planRunUiSeriesDeferrable(v)) return false;
+  var d = planRunUiDeferRead(planRunId);
+  if (!d || d.occurrenceId !== occurrenceId) return false;
+  return (v.pendingDecisionIds || []).every(function (id) { return d.decisionIds.indexOf(id) !== -1; });
+}
+function planRunUiDeferForPreview(last) {
+  var vals = (last && last.refs && last.refs.seriesValuesByRuleId) || {};
+  var ids = [];
+  Object.keys(vals).forEach(function (k) { var v = vals[k]; if (planRunUiSeriesDeferrable(v)) ids = ids.concat(v.pendingDecisionIds || []); });
+  if (ids.length) planRunUiDeferWrite(last.run.planRunId, last.occurrence.occurrenceId, ids);
+}
+// Was the workout a decision came from edited in HISTORY (a later version)?
+function planRunUiDecisionFromCorrectedWorkout(d) {
+  if (!d || !d.workoutId || typeof appDb === 'undefined' || !appDb || !Array.isArray(appDb.workouts) || typeof wcIsCorrected !== 'function') return false;
+  var w = appDb.workouts.filter(function (x) { return x && x.id === d.workoutId; })[0];
+  return !!(w && wcIsCorrected(w));
+}
+
 function planRunUiHandlePreviewClick(event) {
   var btn = event.target.closest ? event.target.closest('[data-planrun-action]') : null;
   if (!btn) return;
   var action = btn.getAttribute('data-planrun-action');
+  if (action === 'decision-defer') {
+    if (planRunUiLastPreviewRunOccurrence) {
+      var lastD = planRunUiLastPreviewRunOccurrence;
+      planRunUiDeferForPreview(lastD);
+      planRunUiRenderSessionPreviewContent(lastD.run, lastD.occurrence, lastD.refs);
+    }
+    return;
+  }
+  if (action === 'decision-approve' || action === 'decision-decline') {
+    var lastA = planRunUiLastPreviewRunOccurrence;
+    var did = btn.getAttribute('data-decision-id');
+    if (lastA && did && typeof planRunFailureUiDecideFromPreview === 'function') {
+      var rid = lastA.run.planRunId, oid = lastA.occurrence.occurrenceId;
+      planRunFailureUiDecideFromPreview(rid, did, { choice: action === 'decision-approve' ? 'accepted' : 'declined' }, function () { planRunUiOpenSessionPreview(rid, oid); });
+    }
+    return;
+  }
   if (action === 'back') { if (typeof planRunLoggerCancelPendingLaunch === 'function') planRunLoggerCancelPendingLaunch(); if (typeof planRunTmDropGate === 'function') planRunTmDropGate(); showPage('page-home'); return; }
   if (action === 'failure-decisions') { if (planRunUiLastPreviewRunOccurrence && typeof planRunFailureUiOpenForRun === 'function') planRunFailureUiOpenForRun(planRunUiLastPreviewRunOccurrence.run.planRunId); return; }
   if (action === 'open-logger') {
@@ -586,6 +682,10 @@ function planRunUiIsPreviewResponseCurrent(epoch, expectedUid) {
 function planRunUiResetState() {
   planRunUiState = { phase: 'idle', runs: [], hasMore: false, nextCursor: null, loadingMore: false, loadMoreError: false, expandedRunId: null, detailByRunId: {}, menuOpenRunId: null };
   planRunUiJustFinishedByRunId = {};
+  planRunUiChosen = {};                         // CHOOSE SESSION: in-memory chosen Sessions
+  if (typeof planRunFailureUi !== 'undefined' && planRunFailureUi) planRunFailureUi.mandatory = null;   // FINAL-SESSION INCREASE: never carried across accounts
+  if (typeof planRunFailureUiStartupDoneFor !== 'undefined') planRunFailureUiStartupDoneFor = null;
+  if (typeof planRunFailureUiDiscReset === 'function') planRunFailureUiDiscReset();   // FINAL-SESSION CHECK: restarts for the new account
   planRunUiAuthoritativeAttempts = 0;
   planRunUiNextPageAttempts = 0;
   planRunUiListEpoch++;
@@ -679,6 +779,10 @@ function planRunUiFetchFirstPage() {
   if (!planRunUiCapabilityEnabled()) return;
   var ownerUid = planRunUiCurrentUid();
   if (!ownerUid) { planRunUiState = Object.assign(planRunUiState, { phase: 'error' }); planRunUiRenderSection(); return; }
+  // FINAL-SESSION INCREASE: after every sign-in / app start, the account's
+  // completed Runs are checked on the server for an increase still waiting
+  // (once per account per app start; independent of this list's own result).
+  if (typeof planRunFailureUiStartupCheck === 'function') planRunFailureUiStartupCheck();
   var epoch = ++planRunUiListEpoch;
   var expectedUid = ownerUid;
   planRunUiState = Object.assign(planRunUiState, { phase: 'loading' });
@@ -970,6 +1074,11 @@ function planRunUiRenderRunCard(run, dotsHtml) {
     extra += '<div data-testid="planrun-session-unavailable" style="font-size:13px;color:#b00">This Session can’t be shown safely right now.</div>';
   } else {
     var occ = detail.occurrence;
+    // CHOOSE SESSION (follow-up 1): a Session chosen out of order and still
+    // in progress is what the card resumes; otherwise the card shows the
+    // oldest unfinished Session, as before.
+    var chosenOcc = planRunUiChosenInProgress(run.planRunId, occ);
+    if (chosenOcc) occ = chosenOcc;
     occId = occ.occurrenceId || '';
     sessionLabel = escapeHtml(planRunUiRunCardSessionLabel(occ));
     if (occ.status === 'inProgress') { action = 'resume'; inProgress = true; }
@@ -991,8 +1100,14 @@ function planRunUiRenderRunCard(run, dotsHtml) {
     var frPending = planRunFailureUiPendingCount(run.planRunId);
     if (frPending > 0) {
       var frKindsPending = (typeof planRunFailureUiPendingKinds === 'function') ? planRunFailureUiPendingKinds(run.planRunId) : ['failure'];
-      var frBtnText = frKindsPending.length > 1 ? 'Decisions needed' : (frKindsPending[0] === 'success' ? 'Approve progression increase' : 'Decision needed after a miss');
-      extra += '<button type="button" class="btn fr-card-btn" data-testid="planrun-decision-needed" data-planrun-action="failure-decisions" data-planrun-run-id="' + runIdAttr + '">' + frBtnText + '</button>';
+      // DEFERRED APPROVAL (follow-up 1): a proposed INCREASE no longer gets
+      // a button on the card -- it is offered at the next Session's
+      // pre-start (and stays reachable from ••• > Review decisions). A miss
+      // decision keeps its button, as before.
+      if (frKindsPending.indexOf('failure') !== -1) {
+        var frBtnText = frKindsPending.length > 1 ? 'Decisions needed' : 'Decision needed after a miss';
+        extra += '<button type="button" class="btn fr-card-btn" data-testid="planrun-decision-needed" data-planrun-action="failure-decisions" data-planrun-run-id="' + runIdAttr + '">' + frBtnText + '</button>';
+      }
     }
   }
 
@@ -1037,7 +1152,146 @@ var planRunUiMenuRunId = null;
 function planRunUiOpenRunMenu(btn, planRunId) {
   if (typeof showDropdown !== 'function') return;
   planRunUiMenuRunId = planRunId;
-  showDropdown(btn, [{ label: 'End Run', icon: '✕', action: 'planRunUiMenuEndRun()', danger: true }]);
+  // FOLLOW-UP 1: Choose Session and Open Template are back in the menu (as
+  // on the older program card); Review decisions appears while a decision
+  // is waiting (proposed increases no longer have a card button).
+  var items = [
+    { label: 'Choose Session', icon: '☰', action: 'planRunUiMenuChooseSession()' },
+    { label: 'Open Template', icon: '→', action: 'planRunUiMenuOpenTemplate()' }
+  ];
+  if (typeof planRunFailureUiPendingCount === 'function' && planRunFailureUiPendingCount(planRunId) > 0) {
+    items.push({ label: 'Review decisions', icon: '✓', action: 'planRunUiMenuReviewDecisions()' });
+  }
+  items.push({ label: 'End Run', icon: '✕', action: 'planRunUiMenuEndRun()', danger: true });
+  showDropdown(btn, items);
+}
+function planRunUiMenuReviewDecisions() {
+  var id = planRunUiMenuRunId;
+  planRunUiMenuRunId = null;
+  if (id && typeof planRunFailureUiOpenForRun === 'function') planRunFailureUiOpenForRun(id);
+}
+
+// ---- OPEN TEMPLATE (follow-up 1) -------------------------------------------
+// Opens the Run's own template's profile in PLAN. Read-only: the Run, its
+// Sessions and its progression are untouched (the template's later edits
+// never change a started Run, which keeps the revision it started from).
+function planRunUiMenuOpenTemplate() {
+  var id = planRunUiMenuRunId;
+  planRunUiMenuRunId = null;
+  var run = planRunUiState.runs.filter(function (r) { return r.planRunId === id; })[0];
+  if (!run || !run.planTemplateId) return;
+  var templateId = run.planTemplateId;
+  showPage('page-programs');
+  var tries = 0;
+  (function openWhenReady() {
+    var st = (typeof planCanonicalLibraryState !== 'undefined') ? planCanonicalLibraryState : null;
+    if (typeof planCanonicalEditorState !== 'undefined' && planCanonicalEditorState) {
+      // An open template editor is never replaced (it may hold unsaved edits).
+      if (typeof showToast === 'function') showToast('Close the template you’re editing first, then use Open Template again.', 'error');
+      return;
+    }
+    if (st && st.status === 'ready' && typeof planCanonicalLibraryOpenProfile === 'function') { planCanonicalLibraryOpenProfile(templateId); return; }
+    if (++tries > 50) { if (typeof showToast === 'function') showToast('PLAN isn’t ready yet. Try Open Template again in a moment.', 'error'); return; }
+    setTimeout(openWhenReady, 100);
+  })();
+}
+
+// ---- CHOOSE SESSION (follow-up 1) ------------------------------------------
+// Lists the Run's unfinished Sessions (its remainingOccurrenceIds, in
+// schedule order) with read-only reads. Choosing one starts it through the
+// SAME path as the card (planRunUiStartSession: Training Max check, Mark In
+// Progress, preview). Nothing else changes: earlier Sessions are not
+// skipped or completed, and the Run's next Session stays the oldest
+// unfinished one, so the card returns to it after the chosen Session is
+// finished. Only one Session may be in progress at a time.
+var planRunUiChosen = {};   // planRunId -> { occurrenceId, occurrence } (this account, in memory)
+var planRunUiChooseEpoch = 0;
+function planRunUiChosenKey(planRunId) { return 'ironlog-chosen-session:' + (planRunUiCurrentUid() || '') + ':' + planRunId; }
+function planRunUiRememberChosen(planRunId, occurrenceId) {
+  try { if (occurrenceId) localStorage.setItem(planRunUiChosenKey(planRunId), occurrenceId); else localStorage.removeItem(planRunUiChosenKey(planRunId)); } catch (e) {}
+}
+// The chosen Session the card should resume instead of the next one: only
+// while it is in progress and still unfinished in this Run.
+function planRunUiChosenInProgress(planRunId, nextOcc) {
+  var c = planRunUiChosen[planRunId];
+  if (!c || !c.occurrence || !nextOcc || c.occurrenceId === nextOcc.occurrenceId) return null;
+  if (nextOcc.status === 'inProgress') return null;           // the next Session itself is in progress: it wins
+  var run = planRunUiState.runs.filter(function (r) { return r.planRunId === planRunId; })[0];
+  if (!run || (run.remainingOccurrenceIds || []).indexOf(c.occurrenceId) === -1) return null;
+  return c.occurrence.status === 'inProgress' ? c.occurrence : null;
+}
+// After the card's detail loads: re-reads a chosen Session remembered on
+// this device (e.g. after a reload), so an unfinished one is resumed.
+function planRunUiRefreshChosen(planRunId) {
+  var uid = planRunUiCurrentUid();
+  var occId = null;
+  try { occId = localStorage.getItem(planRunUiChosenKey(planRunId)); } catch (e) {}
+  if (!uid || !occId) { delete planRunUiChosen[planRunId]; return; }
+  var run = planRunUiState.runs.filter(function (r) { return r.planRunId === planRunId; })[0];
+  if (!run || (run.remainingOccurrenceIds || []).indexOf(occId) === -1) { delete planRunUiChosen[planRunId]; planRunUiRememberChosen(planRunId, null); return; }
+  Promise.resolve(fsPlanRunPersistence.fsPlanRunReadForDisplay({ ownerUid: uid, planRunId: planRunId, occurrenceId: occId, mode: 'display' })).then(function (r) {
+    if (planRunUiCurrentUid() !== uid) return;
+    if (!r || r.outcome !== 'verified' || r.occurrence.status !== 'inProgress') {
+      if (r && r.outcome === 'verified') planRunUiRememberChosen(planRunId, null);
+      delete planRunUiChosen[planRunId];
+    } else {
+      planRunUiChosen[planRunId] = { occurrenceId: occId, occurrence: r.occurrence };
+    }
+    if (typeof planRunUiRenderSection === 'function') planRunUiRenderSection();
+  }, function () {});
+}
+function planRunUiMenuChooseSession() {
+  var id = planRunUiMenuRunId;
+  planRunUiMenuRunId = null;
+  var run = planRunUiState.runs.filter(function (r) { return r.planRunId === id; })[0];
+  var uid = planRunUiCurrentUid();
+  if (!run || !uid || typeof openModal !== 'function') return;
+  var titleEl = document.getElementById('session-modal-title'), body = document.getElementById('session-modal-body');
+  if (!titleEl || !body) return;
+  titleEl.textContent = 'Choose Session';
+  body.innerHTML = '<div data-testid="planrun-choose-loading" style="color:var(--text2);padding:8px 0">Loading Sessions…</div>';
+  openModal('modal-session');
+  var epoch = ++planRunUiChooseEpoch;
+  var ids = (run.remainingOccurrenceIds || []).slice();
+  if (run.status !== 'active' || !ids.length) { body.innerHTML = '<div class="plan-profile-empty" data-testid="planrun-choose-empty">No unfinished Sessions in this Program Run.</div>'; return; }
+  Promise.all(ids.map(function (oid) {
+    return Promise.resolve(fsPlanRunPersistence.fsPlanRunReadForDisplay({ ownerUid: uid, planRunId: run.planRunId, occurrenceId: oid, mode: 'display' })).catch(function () { return null; });
+  })).then(function (results) {
+    if (epoch !== planRunUiChooseEpoch || planRunUiCurrentUid() !== uid) return;
+    if (results.some(function (r) { return !r || r.outcome !== 'verified'; })) {
+      body.innerHTML = '<div class="fr-problem" data-testid="planrun-choose-error">This Program Run’s Sessions can’t be shown safely right now. Nothing was changed.</div>';
+      return;
+    }
+    var occs = results.map(function (r) { return r.occurrence; });
+    planRunUiChooseState = { planRunId: run.planRunId, occurrences: occs };
+    var inProg = occs.filter(function (o) { return o.status === 'inProgress'; });
+    var h = '<div class="fr-muted" style="margin-bottom:8px" data-testid="planrun-choose-note">Any unfinished Session can be done next. Sessions you pass over stay unfinished; the Program goes back to the oldest unfinished Session afterwards.</div>';
+    occs.forEach(function (o, i) {
+      var tag = o.status === 'inProgress' ? 'In progress' : (i === 0 ? 'Next' : '');
+      h += '<div class="planrun-choose-row" role="button" tabindex="0" data-testid="planrun-choose-row" data-occurrence-id="' + escapeHtml(o.occurrenceId) + '" data-status="' + escapeHtml(o.status) + '" onclick="planRunUiChooseSessionPick(' + i + ')">' +
+        '<span class="planrun-choose-name">' + escapeHtml(planRunUiRunCardSessionLabel(o)) + '</span>' + (tag ? '<span class="planrun-choose-tag">' + tag + '</span>' : '') + '</div>';
+    });
+    if (inProg.length) h += '<div class="fr-muted" style="margin-top:8px" data-testid="planrun-choose-inprogress-note">“' + escapeHtml(planRunUiRunCardSessionLabel(inProg[0])) + '” is in progress. Resume it, or finish or cancel it, before starting another Session.</div>';
+    body.innerHTML = h;
+  });
+}
+var planRunUiChooseState = null;
+function planRunUiChooseSessionPick(i) {
+  var cs = planRunUiChooseState;
+  if (!cs || !cs.occurrences[i]) return;
+  var o = cs.occurrences[i];
+  var other = cs.occurrences.filter(function (x) { return x.status === 'inProgress' && x.occurrenceId !== o.occurrenceId; })[0];
+  if (other) {
+    if (typeof showToast === 'function') showToast('“' + planRunUiRunCardSessionLabel(other) + '” is in progress. Resume it, or finish or cancel it, before starting another Session.', 'error');
+    return;
+  }
+  if (typeof closeModal === 'function') closeModal('modal-session');
+  var run = planRunUiState.runs.filter(function (r) { return r.planRunId === cs.planRunId; })[0];
+  var isNext = !!(run && (run.remainingOccurrenceIds || [])[0] === o.occurrenceId);
+  if (isNext) { planRunUiRememberChosen(cs.planRunId, null); delete planRunUiChosen[cs.planRunId]; }
+  else { planRunUiRememberChosen(cs.planRunId, o.occurrenceId); planRunUiChosen[cs.planRunId] = { occurrenceId: o.occurrenceId, occurrence: Object.assign({}, o, { status: 'inProgress' }) }; }
+  if (o.status === 'inProgress') planRunUiResumeSession(cs.planRunId, o.occurrenceId);
+  else planRunUiStartSession(cs.planRunId, o.occurrenceId);
 }
 function planRunUiMenuEndRun() {
   var id = planRunUiMenuRunId;
@@ -1090,6 +1344,10 @@ function planRunUiEnsureRunDetailLoaded(planRunId) {
       if (planRunUiDetailContradictsFinish(result)) { planRunUiRetryUntilAuthoritative(); return; }
       planRunUiNoteDetailAgrees(planRunId);
       planRunUiState.detailByRunId[planRunId] = { phase: 'verified', run: result.run, occurrence: result.occurrence, epoch: epoch };
+      // CHOOSE SESSION (follow-up 1): re-check a chosen Session remembered on
+      // this device (read-only): an unfinished one is resumed, a finished or
+      // cancelled one is forgotten.
+      planRunUiRefreshChosen(planRunId);
     } else {
       planRunUiState.detailByRunId[planRunId] = { phase: 'unverified', outcome: result && result.outcome, epoch: epoch };
     }
@@ -1166,6 +1424,10 @@ function planRunUiToggleRunDetail(planRunId) {
       if (planRunUiDetailContradictsFinish(result)) { planRunUiRetryUntilAuthoritative(); return; }
       planRunUiNoteDetailAgrees(planRunId);
       planRunUiState.detailByRunId[planRunId] = { phase: 'verified', run: result.run, occurrence: result.occurrence, epoch: epoch };
+      // CHOOSE SESSION (follow-up 1): re-check a chosen Session remembered on
+      // this device (read-only): an unfinished one is resumed, a finished or
+      // cancelled one is forgotten.
+      planRunUiRefreshChosen(planRunId);
     } else {
       // Any non-'verified' outcome (runAbsent/runMalformed/
       // runSelfIdentityMismatch/occurrenceAbsent/occurrenceMalformed/
@@ -1442,7 +1704,12 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
   var blockedByEnd = occInProgress && typeof planRunEndBlocksNewWorkoutForRun === 'function' && planRunEndBlocksNewWorkoutForRun(run.planRunId);
   // FAILURE RECOMMENDATIONS: a series waiting for the lifter's decision
   // holds this Session until it is made.
-  var frPendingSeries = seriesValuesByRuleId ? Object.keys(seriesValuesByRuleId).map(function (k) { return seriesValuesByRuleId[k]; }).filter(function (v) { return v.pendingDecisionIds && v.pendingDecisionIds.length; }) : [];
+  planRunUiDeferReconcile(run, occurrence, seriesValuesByRuleId);
+  var frPendingAll = seriesValuesByRuleId ? Object.keys(seriesValuesByRuleId).map(function (k) { return seriesValuesByRuleId[k]; }).filter(function (v) { return v.pendingDecisionIds && v.pendingDecisionIds.length; }) : [];
+  // DEFERRED APPROVAL (follow-up 1): proposals deferred ("Not now") for
+  // THIS Session no longer hold it; the rest still do.
+  var frDeferredSeries = frPendingAll.filter(function (v) { return planRunUiDecisionsDeferred(run.planRunId, occurrence.occurrenceId, v); });
+  var frPendingSeries = frPendingAll.filter(function (v) { return frDeferredSeries.indexOf(v) === -1; });
   var canOpenLogger = occInProgress && !blockedByEnd && !frPendingSeries.length;
   var html = '<div class="page-title-zone"><div class="page-title-zone-title">' + escapeHtml(planRunUiFormatOccurrenceName(occurrence.nameSnapshot, 'Session Preview')) + '</div></div>';
   // One action row directly below the session title, above the exercise
@@ -1483,8 +1750,36 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
     } else {
       frGateHtml = '<p>Decide what to do after your last miss in “' + escapeHtml(frPendingSeries[0].seriesName) + '” before starting this Session.</p>';
     }
-    html += '<div class="fr-preview-gate" data-testid="planrun-decision-gate">' + frGateHtml +
-      '<button type="button" class="btn fr-card-btn" data-testid="planrun-review-decision-btn" data-planrun-action="failure-decisions">Review decision</button></div>';
+    // DEFERRED APPROVAL (follow-up 1): a proposed increase (not Outdated) is
+    // decided right here -- Approve, Decline, or Not now (start on the
+    // current value; the proposal stays waiting). Anything else keeps the
+    // existing "Review decision" gate.
+    // FINAL-SESSION INCREASE (revision 2): the Run's last Session has no later
+    // Session to defer to -- Approve or Decline only.
+    var frLastOfRun = (run.remainingOccurrenceIds || []).length === 1 && run.remainingOccurrenceIds[0] === occurrence.occurrenceId;
+    var frDeferrable = !!(frPd && frPd.kind === 'success' && !frOutdated && planRunUiSeriesDeferrable(frPendingSeries[0]));
+    if (frDeferrable) {
+      var frNounD = frPd.valueAtEvaluation.kind === 'trainingMax' ? 'Training Max' : 'Working Load';
+      frGateHtml = frGateHtml.replace('Approve or decline the proposed increase before starting this Session.', 'A proposed increase is waiting for your approval.') +
+        (planRunUiDecisionFromCorrectedWorkout(frPd) ? '<p class="fr-muted" data-testid="planrun-decision-gate-v1">It was worked out from version 1 (the original record) of that workout. Edits made in HISTORY don’t change it.</p>' : '');
+      html += '<div class="fr-preview-gate" data-testid="planrun-decision-gate" data-deferrable="1">' + frGateHtml +
+        '<div class="fr-actions">' +
+          '<button type="button" class="btn fr-primary" data-testid="planrun-decision-approve-btn" data-planrun-action="decision-approve" data-decision-id="' + escapeHtml(frPd.decisionId) + '">Approve increase</button>' +
+          '<button type="button" class="btn fr-secondary" data-testid="planrun-decision-decline-btn" data-planrun-action="decision-decline" data-decision-id="' + escapeHtml(frPd.decisionId) + '">Decline</button>' +
+          (frLastOfRun ? '' : '<button type="button" class="btn fr-secondary" data-testid="planrun-decision-defer-btn" data-planrun-action="decision-defer">Not now</button>') +
+        '</div>' +
+        (frLastOfRun
+          ? '<p class="fr-muted" data-testid="planrun-decision-last-note">This is the last Session of the Program Run, so the increase is decided now.</p></div>'
+          : '<p class="fr-muted" data-testid="planrun-decision-defer-note">Not now: start this Session with your current ' + frNounD + ' (' + escapeHtml(planRunFailureFormatValue(frPendingSeries[0].currentValue)) + '). The proposal stays waiting and is shown again before the next Session of this series.</p></div>');
+    } else {
+      html += '<div class="fr-preview-gate" data-testid="planrun-decision-gate">' + frGateHtml +
+        '<button type="button" class="btn fr-card-btn" data-testid="planrun-review-decision-btn" data-planrun-action="failure-decisions">Review decision</button></div>';
+    }
+  }
+  if (frDeferredSeries.length && !frPendingSeries.length) {
+    html += '<div class="rsp-note" data-testid="planrun-decision-deferred-note">' + frDeferredSeries.map(function (v) {
+      return 'Proposed increase for “' + escapeHtml(v.seriesName) + '” deferred: this Session uses your current ' + (v.valueKind === 'trainingMax' ? 'Training Max' : 'Working Load') + ' (' + escapeHtml(planRunFailureFormatValue(v.currentValue)) + '). You’ll be asked again before the next Session of this series.';
+    }).join('<br>') + '</div>';
   }
   if (blockedByEnd) {
     html += '<div data-testid="planrun-open-logger-blocked" style="padding:0 16px 8px;color:var(--text2);font-size:13px">This Program Run is being ended — the logger is unavailable until that finishes.</div>';

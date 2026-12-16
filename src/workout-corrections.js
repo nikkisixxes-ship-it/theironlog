@@ -373,12 +373,10 @@ async function wcOpenCorrection(wid) {
     wcExplain('Can’t correct right now', 'The app couldn’t read this workout’s Program Run records' + (ctx && ctx.outcome === 'error' ? ' (check your connection)' : '') + '. Nothing was changed. Try again later.');
     return;
   }
-  var pending = ctx.rules.filter(function (r) { return r.pendingDecisionIds.length > 0; });
-  if (pending.length) {
-    var names = pending.map(function (r) { return wcEsc(wcExName(r.exerciseId)); }).join(', ');
-    wcExplain('Decision waiting', 'This workout has a progression decision waiting for you (' + names + '). A workout with a waiting decision can’t be corrected yet, because the decision was worked out from this workout as it was recorded.<br><br>Decide it first (from TRAIN), then correct the workout. Nothing was changed.');
-    return;
-  }
+  // FOLLOW-UP 1: a workout with a progression decision still waiting can be
+  // edited too. The edit is saved as a new version only; the waiting
+  // decision stays as it is, worked out from version 1, and the Run is not
+  // changed.
   var current = wcCurrentRevisionNumber(wid);
   var draft = wcDraftRead(uid, wid);
   if (draft) {
@@ -694,11 +692,11 @@ function wcOpenBasisModal(idx, k) {
       '<div><b>' + wcEsc(wcBasisText(b.runRecorded)) + '</b>' + (b.seriesName ? ' <span style="color:var(--text3)">(series “' + wcEsc(b.seriesName) + '”)</span>' : '') + '</div>' +
       '<div class="wc-basis-note">' + wcEsc(src) + '. It may not be what every set used: if the ' + kind + ' changed during the workout, earlier sets used the earlier value, and the Run doesn’t record which sets used which.</div>' +
       (hints.length ? '<div class="wc-basis-note" data-testid="wc-device-hint">On this device, during this workout, the ' + kind + ' was changed to ' + hints.map(function (h) { return '<b>' + wcEsc(wcBasisText(h.value)) + '</b>' + (h.at ? ' (' + wcEsc(wcFmtDate(h.at)) + ')' : ''); }).join(', then ') + '. Use this as a reminder only.</div>' : '') +
-      (decisions.length ? '<div class="wc-basis-note">The Program decision made from this workout used this value and stays as decided (from version 1).</div>' : '') +
+      (decisions.length ? '<div class="wc-basis-note">The Program decision from this workout used this value and stays as it is (based on version 1), whether decided or still waiting.</div>' : '') +
     '</div>' +
     '<div class="wc-basis-section"><div class="wc-basis-h">Recorded for this session (this correction)</div>' +
-      '<div style="display:flex;gap:8px;margin-top:4px"><input type="number" step="any" min="0" inputmode="decimal" id="wc-basis-amount" data-testid="wc-basis-amount" placeholder="not recorded" value="' + (b.sessionValue ? wcEsc(b.sessionValue.amount) : '') + '" style="flex:1">' +
-      '<select id="wc-basis-unit" data-testid="wc-basis-unit"><option value="lb"' + (unit === 'lb' ? ' selected' : '') + '>lb</option><option value="kg"' + (unit === 'kg' ? ' selected' : '') + '>kg</option></select></div>' +
+      '<div class="wc-basis-amount-row"><input type="number" step="any" min="0" inputmode="decimal" id="wc-basis-amount" class="wc-basis-amount" data-testid="wc-basis-amount" placeholder="not recorded" value="' + (b.sessionValue ? wcEsc(b.sessionValue.amount) : '') + '">' +
+      '<select id="wc-basis-unit" class="wc-basis-unit" data-testid="wc-basis-unit" aria-label="Unit"><option value="lb"' + (unit === 'lb' ? ' selected' : '') + '>lb</option><option value="kg"' + (unit === 'kg' ? ' selected' : '') + '>kg</option></select></div>' +
       '<div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">' +
         (b.runRecorded ? '<button type="button" class="btn btn-ghost btn-sm" data-testid="wc-basis-use-run-btn" id="wc-basis-use-run">Use Run-recorded value</button>' : '') +
         '<button type="button" class="btn btn-ghost btn-sm" data-testid="wc-basis-clear-btn" id="wc-basis-clear">Not recorded</button></div>' +
@@ -951,7 +949,7 @@ function wcCardIndicatorHtml(w) {
 }
 function wcHistoryActionsHtml(w) {
   var wid = w.id;
-  var label = wcDraftExists(wid) ? 'Resume Correction' : 'Correct';
+  var label = wcDraftExists(wid) ? 'Resume Edit' : 'Edit';
   var btn = wcAvailable()
     ? '<button class="btn btn-secondary" style="flex:1;justify-content:center" data-testid="wc-correct-btn" onclick="wcOpenCorrection(\'' + wid + '\');event.stopPropagation()">' + label + '</button>'
     : '<span style="flex:1;text-align:center;font-size:12px;color:var(--text3);align-self:center">Completed via Program Run</span>';
@@ -962,7 +960,7 @@ function wcOpenDetails(wid) {
   var versions = wcVersionsOf(wid);
   if (versions.length < 2) return;
   var cur = versions[versions.length - 1];
-  var html = '<div data-testid="wc-details">This workout has ' + versions.length + ' versions. HISTORY and your stats use version ' + cur.n + '. Program decisions made at the end of the session were made from version 1 and are unchanged.</div>';
+  var html = '<div data-testid="wc-details">This workout has ' + versions.length + ' versions. HISTORY and your stats use version ' + cur.n + '. Program decisions from the end of the session (including any still waiting for you) are based on version 1 and are unchanged.</div>';
   for (var i = versions.length - 1; i >= 1; i--) {
     var changes = wcDiff(versions[i - 1], versions[i]);
     html += '<div class="wc-version" data-testid="wc-version-' + versions[i].n + '"><div class="wc-version-title">Version ' + versions[i].n + ' — corrected ' + wcEsc(wcFmtDate(versions[i].at)) + '</div>' +
@@ -999,5 +997,5 @@ function wcViewVersion(wid, n) {
 }
 // "Program details" (Run decisions) note on a corrected workout.
 function wcProgramDetailsNoteHtml(w) {
-  return wcIsCorrected(w) ? '<div class="fr-muted" data-testid="wc-decisions-note" style="margin-bottom:6px">These Program decisions were made from version 1 (the original record). Corrections don’t change them.</div>' : '';
+  return wcIsCorrected(w) ? '<div class="fr-muted" data-testid="wc-decisions-note" style="margin-bottom:6px">These Program decisions are based on version 1 (the original record), including any still waiting for you. Edits don’t change them.</div>' : '';
 }
