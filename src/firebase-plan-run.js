@@ -2695,11 +2695,11 @@
         var runRaw = await deps.getDoc(colPath(ownerUid, 'runs', planRunId));
         if (!runRaw.exists || !M('planRunDocValid')(runRaw.data) || runRaw.data.ownerUid !== ownerUid) return { outcome: 'runUnavailable' };
         var occIds = pkg.occurrenceIds.concat(runRaw.data.remainingOccurrenceIds).filter(function (o, i, arr) { return M('planRunIsId')(o) && arr.indexOf(o) === i; });
-        var targets = {}, names = {};
+        var targets = {}, names = {}, occDocs = {};
         for (var i = 0; i < occIds.length; i++) {
           var oRaw = await deps.getDoc(colPath(ownerUid, 'occurrences', occIds[i]));
           if (!oRaw.exists || !M('planRunOccurrenceDocValid')(oRaw.data) || !M('planRunOccurrenceIdentityOk')(oRaw.data, ownerUid, planRunId, occIds[i])) continue;
-          names[occIds[i]] = oRaw.data.nameSnapshot;
+          names[occIds[i]] = oRaw.data.nameSnapshot; occDocs[occIds[i]] = oRaw.data;
           oRaw.data.assignments.forEach(function (a) {
             a.rules.forEach(function (rl) {
               if (!rl.enabled || (!Object.prototype.hasOwnProperty.call(rl, 'failureRecommendation') && rl.successRequiresApproval !== true)) return;
@@ -2716,7 +2716,11 @@
           var sRaw = await deps.getDoc(frStatePath(ownerUid, planRunId, t.stateKind, t.key));
           if (!sRaw.exists || !frStateValid(t.stateKind, sRaw.data, ownerUid, planRunId, t.key)) continue;
           (sRaw.data.progressionDecisions || []).forEach(function (d) {
-            out.push({ stateKind: t.stateKind, key: t.key, exerciseId: t.stateKind === 'series' ? sRaw.data.exerciseId : t.exerciseId, seriesName: t.stateKind === 'series' ? sRaw.data.seriesName : null, decision: M('planRunDeepClone')(d), occurrenceName: names[d.occurrenceId] || null });
+            // The exercise is named only when verified against the state and
+            // the deciding Session's prescription (else the screens show
+            // "Exercise name unavailable").
+            var exv = frDecisionExercise(t.stateKind, t.key, sRaw.data, occDocs[d.occurrenceId] || null);
+            out.push({ stateKind: t.stateKind, key: t.key, exerciseId: exv.exerciseId, exerciseVerified: exv.verified, exerciseReason: exv.verified ? null : exv.reason, seriesName: t.stateKind === 'series' ? sRaw.data.seriesName : null, decision: M('planRunDeepClone')(d), occurrenceName: names[d.occurrenceId] || null });
           });
         }
         out.sort(function (a, b) { return (a.decision.status === 'pending' ? 0 : 1) - (b.decision.status === 'pending' ? 0 : 1); });
@@ -2777,10 +2781,11 @@
               statesChecked++;
               var pend = (data.progressionDecisions || []).filter(function (d) { return d && d.status === 'pending' && d.kind === 'success'; });
               for (var q = 0; q < pend.length; q++) {
-                var occName = null;
+                var occName = null, occDoc = null;
                 var oRaw = await deps.getDocFromServer(colPath(ownerUid, 'occurrences', pend[q].occurrenceId));
-                if (oRaw.exists && M('planRunOccurrenceDocValid')(oRaw.data) && M('planRunOccurrenceIdentityOk')(oRaw.data, ownerUid, data.planRunId, pend[q].occurrenceId)) occName = oRaw.data.nameSnapshot;
-                items.push({ planRunId: data.planRunId, runName: runs[data.planRunId].nameSnapshot || null, completedAt: runs[data.planRunId].completedAt || null, stateKind: stateKind, key: key, exerciseId: stateKind === 'series' ? data.exerciseId : null, seriesName: stateKind === 'series' ? data.seriesName : null, decision: M('planRunDeepClone')(pend[q]), occurrenceName: occName });
+                if (oRaw.exists && M('planRunOccurrenceDocValid')(oRaw.data) && M('planRunOccurrenceIdentityOk')(oRaw.data, ownerUid, data.planRunId, pend[q].occurrenceId)) { occDoc = oRaw.data; occName = oRaw.data.nameSnapshot; }
+                var exv = frDecisionExercise(stateKind, key, data, occDoc);
+                items.push({ planRunId: data.planRunId, runName: runs[data.planRunId].nameSnapshot || null, completedAt: runs[data.planRunId].completedAt || null, stateKind: stateKind, key: key, exerciseId: exv.exerciseId, exerciseVerified: exv.verified, exerciseReason: exv.verified ? null : exv.reason, seriesName: stateKind === 'series' ? data.seriesName : null, decision: M('planRunDeepClone')(pend[q]), occurrenceName: occName });
               }
             }
           }
@@ -2790,6 +2795,32 @@
         items.forEach(function (it) { delete it.completedAt; });
         return { outcome: 'verified', items: items, runsChecked: runIds.length, statesChecked: statesChecked };
       } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+    // THE EXERCISE OF ONE DECISION (final-session name fix). Established only
+    // when the saved progression state and the prescription of the Session
+    // that made the decision agree:
+    //   series -> the Session's assignment whose rule belongs to the series;
+    //   rule   -> the Session's assignment with the state's planAssignmentId
+    //             carrying the (non-series) rule;
+    // and that assignment's exerciseId equals the state's exerciseId.
+    // Otherwise no exercise is named (never a guess):
+    //   { verified: true, exerciseId } |
+    //   { verified: false, exerciseId: null, reason: 'occurrenceUnavailable' | 'prescriptionMissing' | 'mismatch' }
+    function frDecisionExercise(stateKind, key, state, occurrenceDoc) {
+      if (!occurrenceDoc || !Array.isArray(occurrenceDoc.assignments)) return { verified: false, exerciseId: null, reason: 'occurrenceUnavailable' };
+      var found = null;
+      occurrenceDoc.assignments.forEach(function (a) {
+        if (found || !a || !Array.isArray(a.rules)) return;
+        if (stateKind === 'rule' && a.planAssignmentId !== state.planAssignmentId) return;
+        var hit = a.rules.some(function (rl) {
+          var sid = M('planRunRuleEntrySeriesId')(rl);
+          return stateKind === 'series' ? sid === key : (sid === null && rl && rl.planRuleId === key);
+        });
+        if (hit) found = a;
+      });
+      if (!found || !M('planRunIsId')(found.exerciseId)) return { verified: false, exerciseId: null, reason: 'prescriptionMissing' };
+      if (found.exerciseId !== state.exerciseId) return { verified: false, exerciseId: null, reason: 'mismatch' };
+      return { verified: true, exerciseId: found.exerciseId };
     }
     // Shared by the context read and the decision write: loads everything
     // the planner needs for one decision.
@@ -2849,7 +2880,8 @@
       try {
         var c = await frLoadContext(deps.getDoc, pkg);
         if (c.error) return c.error;
-        return { outcome: 'verified', ctx: M('planRunDeepClone')(c.ctx), missed: M('planRunDeepClone')(c.missed) };
+        var exOcc = (c.missed && M('planRunOccurrenceIdentityOk')(c.missed, pkg.ownerUid, pkg.planRunId, c.entry.occurrenceId)) ? c.missed : null;
+        return { outcome: 'verified', ctx: M('planRunDeepClone')(c.ctx), missed: M('planRunDeepClone')(c.missed), exercise: frDecisionExercise(pkg.stateKind, pkg.key, c.state, exOcc) };
       } catch (err) { throw classifyRunTransactionFailure(err); }
     }
     // Applies the lifter's response ONCE. Retrying with the same operationId

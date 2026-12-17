@@ -137,6 +137,16 @@ function planRunFailureUiOpenForRun(planRunId) {
 // keepMessage (optional): a message to keep showing after the decision is
 // reloaded, e.g. why a save was refused -- otherwise it would be cleared and
 // the button would appear to do nothing.
+// An exercise's display name. A name is shown ONLY for an exercise the
+// server verified (saved progression state == the deciding Session's
+// prescription). Anything else -- not verified, not established, or not in
+// the catalog -- shows a plain fallback; never a guess.
+var PLAN_RUN_FR_EXERCISE_UNKNOWN = 'Exercise name unavailable';
+function planRunFailureUiExerciseName(exerciseId, verified) {
+  if (verified !== true || !exerciseId) return PLAN_RUN_FR_EXERCISE_UNKNOWN;
+  var n = (typeof planCanonicalGetExerciseName === 'function') ? planCanonicalGetExerciseName(exerciseId) : null;
+  return (!n || n === exerciseId || n === '(no exercise selected)') ? PLAN_RUN_FR_EXERCISE_UNKNOWN : n;
+}
 function planRunFailureUiOpenDecision(item, keepMessage) {
   var uid = planRunFailureUiUid();
   var epoch = ++planRunFailureUi.epoch;
@@ -147,7 +157,11 @@ function planRunFailureUiOpenDecision(item, keepMessage) {
     if (epoch !== planRunFailureUi.epoch) return;
     if (!r || r.outcome !== 'verified') { planRunFailureUi.phase = 'error'; planRunFailureUiRender(); return; }
     planRunFailureUi.ctx = r.ctx; planRunFailureUi.missed = r.missed;
-    planRunFailureUi.current = Object.assign({}, item, { decision: r.ctx.entry });
+    // The exercise shown: only the one this read verified from the saved
+    // state and the Session's prescription; otherwise none (fallback name).
+    var exr = r.exercise || null;
+    var exOk = !!(exr && exr.verified === true);
+    planRunFailureUi.current = Object.assign({}, item, { decision: r.ctx.entry, exerciseId: exOk ? exr.exerciseId : null, exerciseVerified: exOk });
     planRunFailureUi.phase = r.ctx.entry.status === 'pending' ? 'decide' : 'decided';
     var rec = r.ctx.entry.recommendation || { action: 'continue' };
     planRunFailureUi.other = { action: rec.action === 'none' ? 'continue' : rec.action, amount: rec.amount != null ? String(rec.amount) : '', unit: rec.unit || ((typeof appDb !== 'undefined' && appDb.unit === 'kg') ? 'kg' : 'lb'), duration: rec.duration || 'nextSession' };
@@ -472,7 +486,7 @@ function planRunFailureUiGateRead(uid) {
   try { var v = JSON.parse(localStorage.getItem(planRunFailureUiGateKey(uid)) || 'null'); return (v && typeof v.planRunId === 'string' && typeof v.decisionId === 'string' && (v.stateKind === 'series' || v.stateKind === 'rule') && typeof v.key === 'string') ? v : null; } catch (e) { return null; }
 }
 function planRunFailureUiGateWrite(uid, item) {
-  try { localStorage.setItem(planRunFailureUiGateKey(uid), JSON.stringify({ planRunId: item.planRunId, decisionId: item.decision.decisionId, stateKind: item.stateKind, key: item.key, exerciseId: item.exerciseId || null, seriesName: item.seriesName || null, occurrenceName: item.occurrenceName || null })); } catch (e) {}
+  try { localStorage.setItem(planRunFailureUiGateKey(uid), JSON.stringify({ planRunId: item.planRunId, decisionId: item.decision.decisionId, stateKind: item.stateKind, key: item.key, exerciseId: (item.exerciseVerified === true && item.exerciseId) || null, seriesName: item.seriesName || null, occurrenceName: item.occurrenceName || null })); } catch (e) {}
 }
 function planRunFailureUiGateForget(uid) { try { localStorage.removeItem(planRunFailureUiGateKey(uid)); } catch (e) {} }
 // Opens one waiting final-session increase, gated. Only ever called with an
@@ -736,7 +750,7 @@ function planRunFailureUiStartupCheck() {
   // A gate the server confirmed earlier on this device is reopened at once
   // (also offline); the server check below then confirms or lifts it.
   var note = planRunFailureUiGateRead(uid);
-  if (note) planRunFailureUiMandatoryOpen({ planRunId: note.planRunId, stateKind: note.stateKind, key: note.key, exerciseId: note.exerciseId, seriesName: note.seriesName, occurrenceName: note.occurrenceName, decision: { decisionId: note.decisionId, kind: 'success', status: 'pending' } });
+  if (note) planRunFailureUiMandatoryOpen({ planRunId: note.planRunId, stateKind: note.stateKind, key: note.key, exerciseId: null, exerciseVerified: false,   /* the note's exercise is never shown: the decision read verifies it again */ seriesName: note.seriesName, occurrenceName: note.occurrenceName, decision: { decisionId: note.decisionId, kind: 'success', status: 'pending' } });
   planRunFailureUiDiscover();
 }
 
@@ -806,14 +820,14 @@ function planRunFailureUiRenderScreen() {
     if (st.items.length) {
       h += '<h3 class="fr-h">Earlier decisions</h3>';
       st.items.forEach(function (it) {
-        h += '<div class="fr-hist" data-testid="fr-history">' + planRunFailureUiEsc((typeof planCanonicalGetExerciseName === 'function' ? planCanonicalGetExerciseName(it.exerciseId) : it.exerciseId) + ' · ' + planRunFailureUiSessionName(it.occurrenceName)) + planRunFailureUiDecidedHtml(it.decision) + '</div>';
+        h += '<div class="fr-hist" data-testid="fr-history">' + planRunFailureUiEsc(planRunFailureUiExerciseName(it.exerciseId, it.exerciseVerified) + ' · ' + planRunFailureUiSessionName(it.occurrenceName)) + planRunFailureUiDecidedHtml(it.decision) + '</div>';
       });
     }
     el.innerHTML = h + '<div class="fr-actions"><button type="button" class="btn fr-secondary" data-testid="fr-back" data-fr-action="back">Back to TRAIN</button></div></div>';
     return;
   }
   var cur = st.current, ctx = st.ctx, d = cur.decision;
-  var exName = (typeof planCanonicalGetExerciseName === 'function') ? planCanonicalGetExerciseName(cur.exerciseId) : cur.exerciseId;
+  var exName = planRunFailureUiExerciseName(cur.exerciseId, cur.exerciseVerified);
   h += '<div class="fr-card"><div class="fr-ex" data-testid="fr-exercise">' + planRunFailureUiEsc(exName) + '</div>' +
     '<div class="fr-sub">' + planRunFailureUiEsc(planRunFailureUiSessionName(st.missed && st.missed.nameSnapshot)) + (cur.seriesName ? ' · ' + planRunFailureUiEsc(cur.seriesName) : '') + '</div>' +
     '<div class="fr-label">' + (d.kind === 'success' ? 'Passed this prescription' : 'Missed this prescription') + '</div><ul class="fr-sets" data-testid="fr-missed">' + planRunFailureUiSetsHtml(d.evaluatedPrescription.orderedSets) + '</ul>' +
@@ -1030,6 +1044,10 @@ function planRunFailureUiHistoryHtml(r, noHeading) {
   var shown = r.items.filter(function (it) { return it.evaluation || it.decisions.length || it.governing.retried || it.adjustmentsUsed.length; });
   if (!shown.length) return h + '<div class="fr-muted" data-testid="hist-prog-empty">No progression was evaluated in this workout.</div>';
   shown.forEach(function (it) {
+    // HISTORY Program details: the exercise comes from this workout's own
+    // Run records (the HISTORY reader), not from a pending decision, so the
+    // decision-screen verification does not apply here; the plain catalog
+    // name is shown, as before the final-session name fix.
     var exName = (typeof planCanonicalGetExerciseName === 'function') ? planCanonicalGetExerciseName(it.exerciseId) : it.exerciseId;
     h += '<div class="hist-prog-ex" data-testid="hist-prog-item" data-rule-id="' + planRunFailureUiEsc(it.planRuleId) + '"><div class="hist-prog-name">' + planRunFailureUiEsc(exName) + (it.seriesName ? ' · ' + planRunFailureUiEsc(it.seriesName) : '') + '</div>';
     // PLANNED
