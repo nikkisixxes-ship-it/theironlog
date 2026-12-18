@@ -2612,3 +2612,8 @@ body > .app-update-banner { position: fixed; left: 8px; right: 8px; bottom: calc
   color: inherit; font: inherit; font-weight: 600; padding: 6px 10px; cursor: pointer;
 }
 .fr-check-notice-btn:disabled { opacity: .6; }
+
+/* PHASE 2A: what a correction does to a waiting Program decision. */
+.wc-effects { margin: 8px 0; padding-left: 18px; }
+.wc-effects li { margin-bottom: 6px; line-height: 1.4; }
+.wc-muted { color: var(--text3); font-size: 13px; }

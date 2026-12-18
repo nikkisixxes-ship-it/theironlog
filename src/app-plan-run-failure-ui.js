@@ -406,10 +406,17 @@ function planRunFailureUiOtherFormHtml() {
   return h + '</div>';
 }
 // ctx (optional): the decision context, to list the next Session's loads.
+// PHASE 2A: a waiting decision replaced when its workout was corrected
+// (its note names the version the correction saved).
+function planRunFailureUiCorrectionVersion(d) {
+  var m = d && d.status === 'superseded' && d.effects && typeof d.effects.note === 'string' ? /^Workout corrected \(version (\d+)\)/.exec(d.effects.note) : null;
+  return m ? Number(m[1]) : null;
+}
 function planRunFailureUiDecidedHtml(d, ctx) {
   var labels = d.kind === 'success'
     ? { accepted: 'Approved the increase', declined: 'Declined the increase', superseded: 'Not decided — a later Session ran first' }
     : { accepted: 'Accepted the recommendation', declined: 'Declined — continued as planned', chosen: 'Chose another response', superseded: 'Not decided — a later Session ran first' };
+  if (planRunFailureUiCorrectionVersion(d) !== null) labels.superseded = 'Replaced after a correction (version ' + planRunFailureUiCorrectionVersion(d) + ')';
   var h = '<div class="fr-done" data-testid="fr-decided" data-status="' + planRunFailureUiEsc(d.status) + '"><p><b>' + planRunFailureUiEsc(labels[d.status] || d.status) + '</b>';
   if (d.response && d.response.choice !== 'declined' && d.kind !== 'success') h += ': ' + planRunFailureUiEsc(PLAN_RUN_FAILURE_ACTION_LABELS[d.response.action]) + (d.response.amount != null ? ' (' + d.response.amount + (d.response.unit === '%' ? '%' : ' ' + d.response.unit) + (d.response.duration ? ', ' + (d.response.duration === 'carryForward' ? 'carried forward' : 'next session only') : '') + ')' : '');
   h += '</p>';
@@ -1021,7 +1028,7 @@ function planRunFailureUiHistDecisionText(d) {
     : 'Recommended after the miss: ' + PLAN_RUN_FAILURE_ACTION_LABELS[d.recommendation.action] + (d.recommendation.amount != null ? ' (' + d.recommendation.amount + (d.recommendation.unit === '%' ? '%' : ' ' + d.recommendation.unit) + ', ' + (d.recommendation.duration === 'carryForward' ? 'carried forward' : 'next session only') + ')' : '');
   var chosen;
   if (d.status === 'pending') chosen = 'Your decision: not made yet';
-  else if (d.status === 'superseded') chosen = 'Your decision: none — a later Session ran first';
+  else if (d.status === 'superseded') chosen = planRunFailureUiCorrectionVersion(d) !== null ? 'Your decision: none — replaced after a correction (version ' + planRunFailureUiCorrectionVersion(d) + ')' : 'Your decision: none — a later Session ran first';
   else if (d.status === 'declined') chosen = 'Your decision: declined';
   else if (d.status === 'accepted') chosen = 'Your decision: ' + (d.kind === 'success' ? 'approved' : 'accepted');
   else chosen = 'Your decision: chose ' + PLAN_RUN_FAILURE_ACTION_LABELS[d.response.action] + (d.response.amount != null ? ' (' + d.response.amount + (d.response.unit === '%' ? '%' : ' ' + d.response.unit) + ', ' + (d.response.duration === 'carryForward' ? 'carried forward' : 'next session only') + ')' : '');

@@ -258,6 +258,13 @@ function wcCurrentRevisionNumber(workoutId) { var h = wcStore.heads[workoutId]; 
 async function wcCommitRevision(revDoc) {
   var uid = wcUid();
   if (!uid || uid !== revDoc.ownerUid) return { outcome: 'refused', reason: 'accountChanged' };
+  // PHASE 2A: the save goes through the Run persistence layer, which writes
+  // the revision, the head and any re-checked waiting decision in ONE
+  // transaction (or nothing).
+  if (wcPhase2Available()) {
+    try { return await fsPlanRunPersistence.fsPlanRunCommitWorkoutCorrection({ ownerUid: uid, revision: revDoc }); }
+    catch (e) { throw { code: e && (e.sdkCode || e.code) }; }
+  }
   var headRef = COL_WORKOUT_REVISION_HEADS.doc(revDoc.workoutId);
   var revRef = COL_WORKOUT_REVISIONS.doc(wcRevisionId(revDoc.workoutId, revDoc.revisionNumber));
   var workoutRef = COL_WORKOUTS.doc(revDoc.workoutId);
@@ -280,6 +287,58 @@ async function wcCommitRevision(revDoc) {
     return { outcome: 'saved', revisionNumber: revDoc.revisionNumber };
   });
 }
+
+// ---- PHASE 2A: re-checking a waiting decision ------------------------------------
+// The most Program decision records one correction may change (= the most
+// enabled Rules a Session can have, PLAN_RUN_SAFETY_CAPS
+// .maxEnabledRulesPerOccurrence). Above it the correction is refused whole
+// before anything is written; it is never split or partly applied.
+var PLAN_RUN_CR_MAX_DECISION_RECORDS = 40;
+function wcTooManyHtml(r) {
+  return '<p data-testid="wc-too-many">This correction would change too many Program decisions at once (' + Number(r.count) + '; the most is ' + Number(r.limit) + '). A correction is saved as one change, so nothing was saved and no decision was skipped.</p>' +
+    '<p>Your changes are still open here. You can undo some of them, or Cancel.</p>';
+}
+function wcPhase2Available() {
+  return typeof fsPlanRunPersistence !== 'undefined' && fsPlanRunPersistence && typeof fsPlanRunPersistence.fsPlanRunCommitWorkoutCorrection === 'function' && typeof fsPlanRunPersistence.fsPlanRunPlanWorkoutCorrection === 'function';
+}
+// Does this correction have a Program decision still waiting for it?
+function wcHasWaitingDecision(s) {
+  return !!(s && s.ctx && Array.isArray(s.ctx.rules) && s.ctx.rules.some(function (r) { return r.pendingDecisionIds && r.pendingDecisionIds.length; }));
+}
+function wcFmtValue(v) { return v && typeof v.amount === 'number' ? (Math.round(v.amount * 100) / 100) + ' ' + v.unit : '—'; }
+var WC_NOT_RECALC_TEXT = {
+  runNotActive: 'This Program Run is no longer active, so the waiting decision stays as it was (made from version 1).',
+  laterSessionRecorded: 'A later Session of this series is already recorded, so the waiting decision stays as it was (made from version 1).',
+  evidenceMissing: 'The records needed to re-check it exactly aren’t available, so the waiting decision stays as it was (made from version 1).',
+  evidenceInconsistent: 'The records needed to re-check it exactly don’t match, so the waiting decision stays as it was (made from version 1).',
+  stateUnavailable: 'Its progression record couldn’t be read, so the waiting decision stays as it was (made from version 1).',
+  idTooLong: 'This workout has been corrected too many times to re-check it, so the waiting decision stays as it was.',
+  decisionLimit: 'This progression has reached its limit of recorded decisions, so the waiting decision stays as it was.',
+  noApprovalMarker: 'The waiting decision stays as it was (made from version 1).'
+};
+// One line per Rule whose waiting decision the save re-checked (or couldn't).
+function wcDecisionEffectLines(plans, future) {
+  var out = [];
+  (plans || []).forEach(function (pl) {
+    if (pl.result === 'none') return;
+    var ex = '<b>' + wcEsc(wcExName(pl.exerciseId)) + '</b>: ';
+    var will = future ? 'will be ' : 'was ';
+    if (pl.result === 'unchanged') { out.push(ex + 'checked against the corrected sets — the waiting ' + (pl.kind === 'success' ? 'proposed increase' : 'recommendation') + ' stays the same.'); return; }
+    if (pl.result === 'notRecalculated') { out.push(ex + wcEsc(WC_NOT_RECALC_TEXT[pl.reason] || WC_NOT_RECALC_TEXT.noApprovalMarker)); return; }
+    var o = pl.outcome || {};
+    var why = o.outcome === 'reviewed' ? 'the corrected sets can’t be evaluated against this prescription'
+      : o.outcome === 'notAttempted' ? 'the corrected sets show it wasn’t attempted'
+      : (o.decision === 'passed' ? 'the corrected sets are a pass' : 'the corrected sets are a miss');
+    var old = pl.kind === 'success' ? 'proposed increase' + (pl.supersededProposal ? ' (' + wcEsc(wcFmtValue(pl.supersededProposal.proposedValue)) + ')' : '') : 'recommendation';
+    var line = ex + wcEsc(why) + ', so the waiting ' + old + ' ' + will + 'withdrawn (kept in history). ';
+    if (pl.newKind === 'success' && pl.proposal) line += 'A proposed increase to ' + wcEsc(wcFmtValue(pl.proposal.proposedValue)) + ' (+' + wcEsc(wcFmtValue(pl.proposal.increase)) + ') ' + (future ? 'will replace' : 'replaces') + ' it. <b>It still needs your approval.</b>';
+    else if (pl.newKind === 'failure') line += 'A new recommendation ' + (future ? 'will replace' : 'replaces') + ' it for you to decide.';
+    else line += 'No new decision is needed.';
+    out.push(line);
+  });
+  return out;
+}
+function wcDecisionEffectHtml(lines) { return '<ul class="wc-effects" data-testid="wc-decision-effects">' + lines.map(function (l) { return '<li>' + l + '</li>'; }).join('') + '</ul>'; }
 
 // ---- drafts (bound to the revision being edited) --------------------------------
 function wcDraftKey(uid, workoutId) { return WC_DRAFT_PREFIX + uid + ':' + workoutId; }
@@ -548,7 +607,9 @@ function wcRenderBanner() {
   var ended = s.ctx.runStatus !== 'active';
   el.innerHTML = '<div class="wc-banner-title">Correcting a Program Run workout</div>' +
     '<div class="wc-banner-text">Editing version ' + s.baseRevision + '. Saving keeps every earlier version and adds version ' + (s.baseRevision + 1) + '. ' +
-    'It changes this workout’s record and your stats only' + (ended ? ' (this Run has ended)' : '') + ': Program decisions already made, your Run’s current values and later sessions stay as they are.</div>' +
+    (!ended && wcHasWaitingDecision(s)
+      ? 'A Program decision is still waiting for this workout: saving re-checks it against your corrected sets (an increase always needs your approval). Decisions already made, your Run’s current values and later sessions stay as they are.</div>'
+      : 'It changes this workout’s record and your stats only' + (ended ? ' (this Run has ended)' : '') + ': Program decisions already made, your Run’s current values and later sessions stay as they are.</div>') +
     '<div class="wc-banner-actions"><button class="btn btn-ghost btn-sm" data-testid="wc-time-btn" onclick="wcOpenTimeModal()">Date &amp; Duration</button></div>';
   if (host) parent.insertBefore(el, host); else parent.insertBefore(el, parent.firstChild);
 }
@@ -868,7 +929,8 @@ function wcBuildRevision() {
   if (Object.prototype.hasOwnProperty.call(doc, 'unit')) rev.unit = doc.unit;
   return { ok: true, revision: rev };
 }
-async function wcSaveCorrection() {
+async function wcSaveCorrection(opts) {
+  opts = opts || {};
   var s = wcSession;
   if (!wcActive() || s.saving) return;
   // An interrupted attempt is retried with the SAME operation, so a lost
@@ -878,6 +940,28 @@ async function wcSaveCorrection() {
     var b = wcBuildRevision();
     if (!b.ok) { if (b.nothingChanged) showToast(b.message, 'error'); else wcExplain('Not saved', wcEsc(b.message)); return; }
     rev = b.revision;
+    // PHASE 2A: a waiting decision is re-checked by the save. Show what it
+    // will do first (read-only; the save re-checks inside its transaction).
+    if (wcPhase2Available() && wcHasWaitingDecision(s) && !opts.confirmed) {
+      s.saving = true; wcSetSavingUi(true);
+      var pv = null;
+      try { pv = await fsPlanRunPersistence.fsPlanRunPlanWorkoutCorrection({ ownerUid: s.ownerUid, revision: rev }); } catch (e) { pv = null; }
+      s.saving = false; wcSetSavingUi(false);
+      if (wcSession !== s) return;
+      if (pv && pv.outcome === 'tooManyDecisionChanges') {
+        wcExplain('Can’t save this correction', wcTooManyHtml(pv), [{ label: 'Keep editing', cls: 'btn-primary', testid: 'wc-confirm-cancel-btn', action: function () {} }]);
+        return;
+      }
+      var lines = (pv && pv.outcome === 'verified') ? wcDecisionEffectLines(pv.plans, true) : [];
+      var msg = lines.length ? wcDecisionEffectHtml(lines)
+        : '<p>A Program decision is waiting for this workout. Saving re-checks it against your corrected sets' + (pv ? '' : ' (the app couldn’t preview the result right now)') + '.</p>';
+      wcExplain('Save correction?', '<p data-testid="wc-confirm-intro">Saving adds version ' + rev.revisionNumber + '.</p>' + msg +
+        '<p class="wc-muted">Decisions already made, your Run’s current values and later sessions stay as they are.</p>', [
+        { label: 'Save correction', cls: 'btn-primary', testid: 'wc-confirm-save-btn', action: function () { s.pendingRevision = rev; wcDraftSaveNow(); wcSaveCorrection({ confirmed: true }); } },
+        { label: 'Keep editing', cls: 'btn-ghost', testid: 'wc-confirm-cancel-btn', action: function () {} }
+      ]);
+      return;
+    }
     s.pendingRevision = rev;
     wcDraftSaveNow();
   }
@@ -887,13 +971,34 @@ async function wcSaveCorrection() {
   catch (e) { res = { outcome: 'error', code: e && e.code }; }
   s.saving = false; wcSetSavingUi(false);
   if (wcSession !== s) return;
-  if (res.outcome === 'saved' || res.outcome === 'alreadySaved') { wcFinish(s, true); showToast('Correction saved as version ' + rev.revisionNumber + '.', 'success'); return; }
+  if (res.outcome === 'saved' || res.outcome === 'alreadySaved') {
+    wcFinish(s, true);
+    // A dialog only when a waiting decision was changed or couldn't be
+    // re-checked; "re-checked, unchanged" is said in the toast.
+    var plansShown = res.outcome === 'saved' ? (res.plans || []).filter(function (p) { return p.result === 'recalculated' || p.result === 'notRecalculated'; }) : [];
+    var anyUnchanged = res.outcome === 'saved' && (res.plans || []).some(function (p) { return p.result === 'unchanged'; });
+    var done = wcDecisionEffectLines(plansShown, false);
+    if (res.outcome === 'saved' && res.decisionsError && wcHasWaitingDecision(s)) done.push('The Program Run records couldn’t be read, so the waiting decision stays as it was (made from version 1).');
+    if (done.length) wcExplain('Correction saved as version ' + rev.revisionNumber, wcDecisionEffectHtml(done), [{ label: 'OK', cls: 'btn-primary', testid: 'wc-result-ok-btn', action: function () {} }]);
+    else showToast('Correction saved as version ' + rev.revisionNumber + '.' + (anyUnchanged ? ' The waiting decision was re-checked and stays the same.' : ''), 'success');
+    return;
+  }
   if (res.outcome === 'versionAdvanced') {
     s.pendingRevision = null; wcDraftSaveNow();
     var w = (appDb.workouts || []).filter(function (x) { return x.id === s.workoutId; })[0];
     var draft = wcDraftRead(s.ownerUid, s.workoutId);
     wcFinish(s, false);
     if (w && draft) wcShowConflict(w, s.ctx, draft, res.currentRevision);
+    return;
+  }
+  if (res.outcome === 'tooManyDecisionChanges') {
+    s.pendingRevision = null; wcDraftSaveNow();
+    wcExplain('Can’t save this correction', wcTooManyHtml(res), [{ label: 'OK', cls: 'btn-primary', testid: 'wc-ok-btn', action: function () {} }]);
+    return;
+  }
+  if (res.outcome === 'integrityConflict' || res.outcome === 'budgetExceeded' || res.outcome === 'invalidInput') {
+    s.pendingRevision = null; wcDraftSaveNow();
+    wcExplain('Not saved', 'The waiting Program decision couldn’t be re-checked safely with this correction. Nothing was saved. Your changes are still open here.');
     return;
   }
   if (res.outcome === 'refused') {
@@ -960,7 +1065,7 @@ function wcOpenDetails(wid) {
   var versions = wcVersionsOf(wid);
   if (versions.length < 2) return;
   var cur = versions[versions.length - 1];
-  var html = '<div data-testid="wc-details">This workout has ' + versions.length + ' versions. HISTORY and your stats use version ' + cur.n + '. Program decisions from the end of the session (including any still waiting for you) are based on version 1 and are unchanged.</div>';
+  var html = '<div data-testid="wc-details">This workout has ' + versions.length + ' versions. HISTORY and your stats use version ' + cur.n + '. Program decisions were made from version 1 (the original record) at the end of the session. A decision still waiting when a correction was saved was re-checked against the corrected version (see Program details).</div>';
   for (var i = versions.length - 1; i >= 1; i--) {
     var changes = wcDiff(versions[i - 1], versions[i]);
     html += '<div class="wc-version" data-testid="wc-version-' + versions[i].n + '"><div class="wc-version-title">Version ' + versions[i].n + ' — corrected ' + wcEsc(wcFmtDate(versions[i].at)) + '</div>' +
@@ -997,5 +1102,5 @@ function wcViewVersion(wid, n) {
 }
 // "Program details" (Run decisions) note on a corrected workout.
 function wcProgramDetailsNoteHtml(w) {
-  return wcIsCorrected(w) ? '<div class="fr-muted" data-testid="wc-decisions-note" style="margin-bottom:6px">These Program decisions are based on version 1 (the original record), including any still waiting for you. Edits don’t change them.</div>' : '';
+  return wcIsCorrected(w) ? '<div class="fr-muted" data-testid="wc-decisions-note" style="margin-bottom:6px">These Program decisions were made from version 1 (the original record). A decision still waiting when a correction was saved was re-checked against the corrected version; one it replaced is marked “Replaced after a correction”.</div>' : '';
 }
