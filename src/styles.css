@@ -2617,3 +2617,11 @@ body > .app-update-banner { position: fixed; left: 8px; right: 8px; bottom: calc
 .wc-effects { margin: 8px 0; padding-left: 18px; }
 .wc-effects li { margin-bottom: 6px; line-height: 1.4; }
 .wc-muted { color: var(--text3); font-size: 13px; }
+
+/* Phase 2B: carrying a corrected value forward */
+.wcv-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-top: 10px; }
+.wcv-card-title { font-weight: 700; color: var(--text); margin-bottom: 2px; }
+.wcv-h { display: block; font-weight: 700; color: var(--text); margin-top: 12px; margin-bottom: 4px; }
+.wcv-sess { margin-top: 6px; }
+.wcv-sess ul, #wcv-overlay ul { margin: 2px 0 0 18px; }
+.wcv-msg { margin-top: 10px; padding: 8px 10px; border-radius: var(--radius); background: var(--surface2, rgba(255,255,255,0.06)); color: var(--text); }

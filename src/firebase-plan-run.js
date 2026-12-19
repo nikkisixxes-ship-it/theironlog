@@ -3135,6 +3135,57 @@
     // reads or writes. Returns { planRuleId, stateKind, key, decisionId,
     // result: 'none' | 'unchanged' | 'recalculated' | 'notRecalculated',
     // reason?, outcome?, newKind?, superseded?, added? , note? }.
+    // The evidence check and re-evaluation of ONE decision entry `x` of this
+    // workout against the corrected revision p.rev -- exactly Finish's
+    // inputs (governing prescription, frozen copy, provenance, value at
+    // evaluation). Shared by Phase 2A (a pending entry) and Phase 2B (a
+    // decided entry). Returns { reason } when the evidence can't be trusted,
+    // else { o, newKind, inc, value, ep, gov }.
+    function crEvaluateEvidence(p, x) {
+      var rid = p.rl.planRuleId, state = p.state, rev = p.rev;
+      if (x.occurrenceId !== p.occ.occurrenceId || x.planAssignmentId !== p.asg.planAssignmentId) return { reason: 'evidenceInconsistent' };
+      // The governing prescription, exactly as at Finish, and its frozen copy.
+      var gov = M('planRunGoverningRuleAndAssignment')(p.effectiveOcc, p.asg.planAssignmentId, rid);
+      var ep = x.evaluatedPrescription;
+      if (!gov || !ep || !Array.isArray(ep.orderedSets) || !ep.evaluation) return { reason: 'evidenceMissing' };
+      var govEv = M('planRunFailureEvaluationFromRule')(gov.ruleEntry, gov.assignment);
+      var evKeys = ['evaluationType', 'gatewaySetIndex', 'loadIncrease', 'tmIncrease', 'failureRecommendation'];
+      var evSame = evKeys.every(function (k) { return frCanonicalJson(govEv[k] === undefined ? null : govEv[k]) === frCanonicalJson(ep.evaluation[k] === undefined ? null : ep.evaluation[k]); });
+      if (!evSame || frCanonicalJson(gov.assignment.orderedSets) !== frCanonicalJson(ep.orderedSets)) return { reason: 'evidenceInconsistent' };
+      // Provenance (revision 1): the WHOLE frozen copy -- source Session,
+      // source Rule, Rule revision and Assignment as well as the values --
+      // must be exactly what its authoritative source gives.
+      if (!crProvenanceOk(p, ep)) return { reason: 'evidenceInconsistent' };
+      if (p.stateKind === 'series') {
+        if (!M('planRunSeriesMemberMatches')(state, p.occ, gov.assignment, gov.ruleEntry) || state.memberRuleRevisionIds[p.occ.occurrenceId] !== gov.ruleEntry.ruleRevisionId) return { reason: 'evidenceInconsistent' };
+        if (ep.sourceOccurrenceId !== M('planRunFailureScheduleRef')(state, p.occ.occurrenceId)) return { reason: 'evidenceInconsistent' };
+      } else if (state.planAssignmentId !== gov.assignment.planAssignmentId || state.exerciseId !== gov.assignment.exerciseId || state.ruleRevisionId !== gov.ruleEntry.ruleRevisionId) {
+        return { reason: 'evidenceInconsistent' };
+      }
+      var value = x.valueAtEvaluation;
+      if (!value || typeof value.amount !== 'number') return { reason: 'evidenceMissing' };
+      // Same evaluator calls as Finish (series: the active exercise for that
+      // Session and swapped-out sets as unperformed; standalone: as before).
+      var triple = p.stateKind === 'series'
+        ? M('planRunBuildProgressionTriple')(gov.ruleEntry, gov.assignment, p.effectiveOcc, rev, rev.workoutId, p.activeExerciseId, true)
+        : M('planRunBuildProgressionTriple')(gov.ruleEntry, gov.assignment, p.effectiveOcc, rev, rev.workoutId);
+      var o;
+      var validation = M('planValidateProgressionEvaluationInput')(triple.rule, triple.evidence, triple.basis);
+      if (!validation.ok) o = { outcome: 'reviewed', decision: null, reviewReason: 'notEvaluable' };
+      else {
+        var ev = M('planEvaluateCanonicalProgression')(triple.rule, value, triple.evidence, triple.basis);
+        if (ev.decision === 'notEvaluable') o = { outcome: 'reviewed', decision: null, reviewReason: 'notEvaluable' };
+        else if (ev.decision === 'notAttempted') o = { outcome: 'notAttempted', decision: null, reviewReason: null };
+        else o = { outcome: 'applied', decision: ev.decision, reviewReason: null };
+      }
+      var newKind = null, inc = null;
+      if (o.decision === 'failed' && Object.prototype.hasOwnProperty.call(gov.ruleEntry, 'failureRecommendation') && ep.evaluation.failureRecommendation) newKind = 'failure';
+      else if (o.decision === 'passed' && gov.ruleEntry.successRequiresApproval === true) {
+        inc = M('planRunFailureEvaluationIncrease')(ep.evaluation, value.kind);
+        if (typeof inc === 'number' && Number.isFinite(inc) && inc !== 0) newKind = 'success';
+      }
+      return { o: o, newKind: newKind, inc: inc, value: value, ep: ep, gov: gov };
+    }
     function crPlanRule(p) {
       var rid = p.rl.planRuleId, state = p.state, rev = p.rev;
       var out = { planRuleId: rid, stateKind: p.stateKind, key: p.key, planAssignmentId: p.asg.planAssignmentId, exerciseId: p.asg.exerciseId, decisionId: null, result: 'none' };
@@ -3152,48 +3203,10 @@
       if (state.successRequiresApproval !== true) return Object.assign(out, { result: 'notRecalculated', reason: 'noApprovalMarker' });
       var later = p.stateKind === 'series' ? state.lastProcessedOccurrenceId !== x.occurrenceId : state.lastProcessedWorkoutId !== rev.workoutId;
       if (later) return Object.assign(out, { result: 'notRecalculated', reason: 'laterSessionRecorded' });
-      if (x.occurrenceId !== p.occ.occurrenceId || x.planAssignmentId !== p.asg.planAssignmentId) return Object.assign(out, { result: 'notRecalculated', reason: 'evidenceInconsistent' });
-      // The governing prescription, exactly as at Finish, and its frozen copy.
-      var gov = M('planRunGoverningRuleAndAssignment')(p.effectiveOcc, p.asg.planAssignmentId, rid);
-      var ep = x.evaluatedPrescription;
-      if (!gov || !ep || !Array.isArray(ep.orderedSets) || !ep.evaluation) return Object.assign(out, { result: 'notRecalculated', reason: 'evidenceMissing' });
-      var govEv = M('planRunFailureEvaluationFromRule')(gov.ruleEntry, gov.assignment);
-      var evKeys = ['evaluationType', 'gatewaySetIndex', 'loadIncrease', 'tmIncrease', 'failureRecommendation'];
-      var evSame = evKeys.every(function (k) { return frCanonicalJson(govEv[k] === undefined ? null : govEv[k]) === frCanonicalJson(ep.evaluation[k] === undefined ? null : ep.evaluation[k]); });
-      if (!evSame || frCanonicalJson(gov.assignment.orderedSets) !== frCanonicalJson(ep.orderedSets)) return Object.assign(out, { result: 'notRecalculated', reason: 'evidenceInconsistent' });
-      // Provenance (revision 1): the WHOLE frozen copy -- source Session,
-      // source Rule, Rule revision and Assignment as well as the values --
-      // must be exactly what its authoritative source gives.
-      if (!crProvenanceOk(p, ep)) return Object.assign(out, { result: 'notRecalculated', reason: 'evidenceInconsistent' });
-      if (p.stateKind === 'series') {
-        if (!M('planRunSeriesMemberMatches')(state, p.occ, gov.assignment, gov.ruleEntry) || state.memberRuleRevisionIds[p.occ.occurrenceId] !== gov.ruleEntry.ruleRevisionId) return Object.assign(out, { result: 'notRecalculated', reason: 'evidenceInconsistent' });
-        if (ep.sourceOccurrenceId !== M('planRunFailureScheduleRef')(state, p.occ.occurrenceId)) return Object.assign(out, { result: 'notRecalculated', reason: 'evidenceInconsistent' });
-      } else if (state.planAssignmentId !== gov.assignment.planAssignmentId || state.exerciseId !== gov.assignment.exerciseId || state.ruleRevisionId !== gov.ruleEntry.ruleRevisionId) {
-        return Object.assign(out, { result: 'notRecalculated', reason: 'evidenceInconsistent' });
-      }
-      var value = x.valueAtEvaluation;
-      if (!value || typeof value.amount !== 'number') return Object.assign(out, { result: 'notRecalculated', reason: 'evidenceMissing' });
-      // Same evaluator calls as Finish (series: the active exercise for that
-      // Session and swapped-out sets as unperformed; standalone: as before).
-      var triple = p.stateKind === 'series'
-        ? M('planRunBuildProgressionTriple')(gov.ruleEntry, gov.assignment, p.effectiveOcc, rev, rev.workoutId, p.activeExerciseId, true)
-        : M('planRunBuildProgressionTriple')(gov.ruleEntry, gov.assignment, p.effectiveOcc, rev, rev.workoutId);
-      var o;
-      var validation = M('planValidateProgressionEvaluationInput')(triple.rule, triple.evidence, triple.basis);
-      if (!validation.ok) o = { outcome: 'reviewed', decision: null, reviewReason: 'notEvaluable' };
-      else {
-        var ev = M('planEvaluateCanonicalProgression')(triple.rule, value, triple.evidence, triple.basis);
-        if (ev.decision === 'notEvaluable') o = { outcome: 'reviewed', decision: null, reviewReason: 'notEvaluable' };
-        else if (ev.decision === 'notAttempted') o = { outcome: 'notAttempted', decision: null, reviewReason: null };
-        else o = { outcome: 'applied', decision: ev.decision, reviewReason: null };
-      }
+      var evx = crEvaluateEvidence(p, x);
+      if (evx.reason) return Object.assign(out, { result: 'notRecalculated', reason: evx.reason });
+      var o = evx.o, newKind = evx.newKind, inc = evx.inc, value = evx.value, ep = evx.ep;
       out.outcome = o;
-      var newKind = null, inc = null;
-      if (o.decision === 'failed' && Object.prototype.hasOwnProperty.call(gov.ruleEntry, 'failureRecommendation') && ep.evaluation.failureRecommendation) newKind = 'failure';
-      else if (o.decision === 'passed' && gov.ruleEntry.successRequiresApproval === true) {
-        inc = M('planRunFailureEvaluationIncrease')(ep.evaluation, value.kind);
-        if (typeof inc === 'number' && Number.isFinite(inc) && inc !== 0) newKind = 'success';
-      }
       out.newKind = newKind;
       if (newKind === x.kind) return Object.assign(out, { result: 'unchanged' });
       var n = rev.revisionNumber;
@@ -3418,6 +3431,392 @@
           tx.set(P.head, { ownerUid: ownerUid, workoutId: rev.workoutId, currentRevision: rev.revisionNumber, changeCount: rev.revisionNumber - 1, lastOperationId: rev.operationId, updatedAt: sts });
           stateWrites.forEach(function (w) { tx.update(w.path, w.patch); });
           return { outcome: 'saved', revisionNumber: rev.revisionNumber, runStatus: c.runStatus, decisionsError: c.error || null, plans: plans.map(crPublicPlan) };
+        });
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+
+    // =========================================================================
+    // RUN WORKOUT CORRECTIONS -- PHASE 2B: carrying a corrected value forward.
+    //
+    // After a correction, a Progression SERIES whose Working Load / Training
+    // Max this workout informed may deserve a different approved value for
+    // its future Sessions. Nothing changes automatically: this offers ONE
+    // explicit decision per (correction version, series reference):
+    //   carriedForward -- a reference edit (the published edit package,
+    //                     receipt and head, unchanged) PLUS, in the SAME
+    //                     transaction, a correction link record;
+    //   kept           -- a correction link record only (nothing else changes).
+    // The link record (planProgramRunCorrectionLinks/{workoutId}_r{n}_{kind}_
+    // {stateId}) is create-only and deterministically addressed, so a
+    // decision can be recorded once per correction version and reference;
+    // retries reuse the attempt's operation id (published model).
+    //
+    // What the offer is based on (never the per-set values alone):
+    //   basis     the Session's Working Load / Training Max: what the Run's
+    //             records established for it (or what the last decided
+    //             correction aligned the Run to), vs. the value the latest
+    //             correction records for the Session;
+    //   evidence  each DECIDED decision of this workout (approved, declined,
+    //             chosen) re-evaluated on the corrected sets with Finish's
+    //             own inputs (crEvaluateEvidence): when the corrected outcome
+    //             differs, the value effect it would have had vs. the effect
+    //             the decision actually had (an approved increase, a
+    //             carried-forward reduction).
+    // suggested = current approved value + basis change + evidence changes;
+    // the lifter may enter another value. Only Sessions not yet started
+    // (occurrence status 'pending') are affected; started, finished and
+    // skipped Sessions are listed as unchanged.
+    // =========================================================================
+    var CV_COLLECTION = 'planProgramRunCorrectionLinks';
+    function cvLinkPath(ownerUid, linkId) { return 'users/' + ownerUid + '/' + CV_COLLECTION + '/' + linkId; }
+    function cvLinkId(workoutId, n, stateKind, stateId) { return workoutId + '_r' + n + '_' + stateKind + '_' + stateId; }
+    function cvR6(n) { return Math.round(n * 1000000) / 1000000; }
+    function cvSame(a, b) { return !!a && !!b && typeof a.amount === 'number' && typeof b.amount === 'number' && a.unit === b.unit && cvR6(a.amount) === cvR6(b.amount); }
+    function cvAmountUnit(v) { return v && typeof v.amount === 'number' && (v.unit === 'lb' || v.unit === 'kg') ? { amount: v.amount, unit: v.unit } : null; }
+    var CV_LINK_KEYS = ['ownerUid', 'linkId', 'kind', 'workoutId', 'revisionNumber', 'planRunId', 'stateKind', 'stateId', 'ruleOrSeriesId', 'valueKind', 'previousValue', 'newValue', 'suggestedValue', 'operationId', 'reasons', 'aligned', 'createdAt'];
+    var CV_REASONS = ['basisChanged', 'basisUnknown', 'evidenceChanged', 'lifterValue'];
+    function cvValueOk(v, kind) { return M('planRunIsPlainObject')(v) && M('planRunExactKeys')(v, ['amount', 'kind', 'unit']) && v.kind === kind && M('planRunReferenceValueOk')(v, kind); }
+    function cvBasisOk(b) { return b === null || (M('planRunIsPlainObject')(b) && M('planRunExactKeys')(b, ['amount', 'unit']) && typeof b.amount === 'number' && Number.isFinite(b.amount) && b.amount > 0 && (b.unit === 'lb' || b.unit === 'kg')); }
+    function cvAlignedOk(a) {
+      if (!M('planRunIsPlainObject')(a) || !M('planRunExactKeys')(a, ['basis', 'evidence'])) return false;
+      if (!cvBasisOk(a.basis) || !M('planRunIsPlainObject')(a.evidence)) return false;
+      var ks = Object.keys(a.evidence);
+      return ks.length <= 40 && ks.every(function (k) { return M('planRunIsId')(k) && (a.evidence[k] === 'passed' || a.evidence[k] === 'failed'); });
+    }
+    // The link fields the app supplies (no createdAt / operationId / kind).
+    function cvSpecOk(sp) {
+      return M('planRunIsPlainObject')(sp) && M('planRunIsId')(sp.ownerUid) && M('planRunIsId')(sp.workoutId) && Number.isInteger(sp.revisionNumber) && sp.revisionNumber >= 2
+        && M('planRunIsId')(sp.planRunId) && sp.stateKind === 'series' && M('planRunIsId')(sp.stateId) && M('planRunIsId')(sp.ruleOrSeriesId)
+        && (sp.valueKind === 'workingLoad' || sp.valueKind === 'trainingMax') && cvValueOk(sp.previousValue, sp.valueKind)
+        && (sp.suggestedValue === null || cvValueOk(sp.suggestedValue, sp.valueKind))
+        && Array.isArray(sp.reasons) && sp.reasons.length >= 1 && sp.reasons.length <= 4 && sp.reasons.every(function (r) { return CV_REASONS.indexOf(r) !== -1; })
+        && cvAlignedOk(sp.aligned) && cvAlignedOk(sp.keptAligned)
+        && Array.isArray(sp.expectedFuture) && sp.expectedFuture.length <= 200 && sp.expectedFuture.every(function (x) { return Array.isArray(x) && x.length === 2 && M('planRunIsId')(x[0]) && typeof x[1] === 'string'; })
+        && M('planRunIsId')(cvLinkId(sp.workoutId, sp.revisionNumber, sp.stateKind, sp.stateId));
+    }
+    function cvBuildLink(sp, kind, newValue, operationId, ts) {
+      return { ownerUid: sp.ownerUid, linkId: cvLinkId(sp.workoutId, sp.revisionNumber, sp.stateKind, sp.stateId), kind: kind,
+        workoutId: sp.workoutId, revisionNumber: sp.revisionNumber, planRunId: sp.planRunId, stateKind: sp.stateKind, stateId: sp.stateId,
+        ruleOrSeriesId: sp.ruleOrSeriesId, valueKind: sp.valueKind, previousValue: M('planRunDeepClone')(sp.previousValue),
+        newValue: newValue ? M('planRunDeepClone')(newValue) : null, suggestedValue: sp.suggestedValue ? M('planRunDeepClone')(sp.suggestedValue) : null,
+        operationId: operationId || null, reasons: sp.reasons.slice(), aligned: M('planRunDeepClone')(kind === 'kept' ? sp.keptAligned : sp.aligned), createdAt: ts };
+    }
+    function cvLinkDocValid(d) {
+      d = M('planRunPlainData')(d);
+      return M('planRunIsPlainObject')(d) && M('planRunExactKeys')(d, CV_LINK_KEYS) && (d.kind === 'carriedForward' || d.kind === 'kept')
+        && d.linkId === cvLinkId(d.workoutId, d.revisionNumber, d.stateKind, d.stateId) && cvAlignedOk(d.aligned)
+        && cvValueOk(d.previousValue, d.valueKind) && (d.kind === 'kept' ? d.newValue === null && d.operationId === null : cvValueOk(d.newValue, d.valueKind) && M('planRunIsId')(d.operationId));
+    }
+    function cvPublicLink(d) {
+      d = M('planRunPlainData')(d);
+      return { linkId: d.linkId, kind: d.kind, revisionNumber: d.revisionNumber, stateKind: d.stateKind, stateId: d.stateId, ruleOrSeriesId: d.ruleOrSeriesId, valueKind: d.valueKind,
+        previousValue: d.previousValue, newValue: d.newValue, suggestedValue: d.suggestedValue, operationId: d.operationId, reasons: d.reasons, aligned: d.aligned,
+        createdAt: d.createdAt && typeof d.createdAt.seconds === 'number' ? d.createdAt.seconds * 1000 + Math.floor((d.createdAt.nanoseconds || 0) / 1e6) : null };
+    }
+
+    // One series reference of the corrected workout: its decided links and,
+    // when applicable, the current offer. p: as for crEvaluateEvidence plus
+    // { stateId, head (reference head), links: {n: doc}, n, revDoc, v1, app,
+    //   memberOccs: {occId: doc|null} }.
+    function cvPlanItem(p) {
+      var state = p.state, rid = p.rl.planRuleId, n = p.n;
+      var out = { planRuleId: rid, stateKind: p.stateKind, ruleOrSeriesId: p.key, stateId: p.stateId, planAssignmentId: p.asg.planAssignmentId,
+        exerciseId: p.activeExerciseId || p.asg.exerciseId, plannedExerciseId: p.asg.exerciseId, seriesName: state && state.seriesName || null,
+        valueKind: p.rl.adjustmentType === 'increaseTM' ? 'trainingMax' : 'workingLoad', adjustmentType: p.rl.adjustmentType, revisionNumber: n, links: [], status: null, reason: null, offer: null };
+      Object.keys(p.links).map(Number).sort(function (a, b) { return a - b; }).forEach(function (k) { out.links.push(cvPublicLink(p.links[k])); });
+      if (p.links[n]) { out.status = 'decided'; return out; }
+      var na = function (r) { out.status = 'notOffered'; out.reason = r; return out; };
+      if (!state) return na('stateUnavailable');
+      if (p.stateKind !== 'series') return na('noLaterSession');
+      if (p.runDoc.status !== 'active') return na('runNotActive');
+      if (state.successRequiresApproval !== true) return na('automaticRun');
+      var cur = state.currentValue;
+      if (state.isCurrentValueUnresolved === true || !cur || typeof cur.amount !== 'number') return na('valueNotSet');
+      if (state.status !== 'active') return na('runNotActive');
+      // REVISION 1: the corrected Session's own snapshot Assignment and Rule
+      // must be a complete member of this series (planned exercise -- a Run
+      // replacement changes only activeExerciseId --, Run, owner, Program
+      // Template, head revision, manifest, series, member Assignment / Rule
+      // ids) and its Rule revision the one the series froze, BEFORE any offer
+      // is calculated (basis-only offers included).
+      if (!M('planRunSeriesMemberMatches')(state, p.occ, p.asg, p.rl) || (state.memberRuleRevisionIds || {})[p.occ.occurrenceId] !== p.rl.ruleRevisionId) return na('evidenceInconsistent');
+      // What the Run is aligned to: the latest decided link before n, else the
+      // Run's own records for this Session.
+      var prior = null;
+      for (var k = n - 1; k >= 2; k--) if (p.links[k]) { prior = M('planRunPlainData')(p.links[k]); break; }
+      var mine = (state.progressionDecisions || []).filter(function (d) { return d.workoutId === p.rev.workoutId && d.planRuleId === rid; });
+      var unit = M('planRunWorkoutRecordedUnit')(p.v1);
+      var tracking = M('planRunExerciseTrackingOf')(deps.exerciseTracking, p.activeExerciseId || p.asg.exerciseId);
+      var gov = M('planRunGoverningRuleAndAssignment')(p.effectiveOcc, p.asg.planAssignmentId, rid);
+      var established = p.app && p.app.outcome === 'established';
+      var estOpts = { evaluatedExerciseId: p.activeExerciseId, tracking: tracking };
+      var original = null, originalSource = 'notRecorded';
+      var withValue = mine.filter(function (d) { return d.valueAtEvaluation && typeof d.valueAtEvaluation.amount === 'number'; })[0];
+      var repl = M('planRunSeriesReplacementForOccurrence')(state, p.occ.occurrenceId, p.rev.workoutId);
+      if (withValue) { original = cvAmountUnit(withValue.valueAtEvaluation); originalSource = 'runDecision'; }
+      else if (repl && repl.previousValue && typeof repl.previousValue.amount === 'number') { original = cvAmountUnit(repl.previousValue); originalSource = 'runReplacement'; }
+      else if (established && gov && unit && out.valueKind === 'workingLoad') {
+        var b0 = M('planRunWorkingLoadBasis')(gov.ruleEntry, gov.assignment, p.v1, estOpts);
+        if (b0.basis) { original = cvAmountUnit(b0.basis); originalSource = 'establishedByThisWorkout'; }
+      }
+      var oldBasis = prior ? prior.aligned.basis : original;
+      var oldSource = prior ? 'earlierCorrection' : originalSource;
+      var row = (p.revDoc.sessionBasis || []).filter(function (b) { return b && b.planRuleId === rid; })[0];
+      // REVISION 1: only a session value the correction RECORDS counts. With
+      // no recorded session value there is no basis change -- corrected set
+      // weights and per-set values are never turned into one (also for a
+      // first-workout-established Working Load). Changed pass/miss evidence
+      // is assessed separately below.
+      var newBasis = row && row.sessionValue ? cvAmountUnit(row.sessionValue) : null, newSource = newBasis ? 'thisCorrection' : 'notRecorded';
+      var basis = { old: oldBasis, oldSource: oldSource, new: newBasis, newSource: newSource, changed: false, delta: null };
+      if (newBasis && !cvSame(oldBasis, newBasis)) {
+        basis.changed = true;
+        if (oldBasis && oldBasis.unit === newBasis.unit && newBasis.unit === cur.unit) basis.delta = cvR6(newBasis.amount - oldBasis.amount);
+      }
+      // Evidence: every DECIDED decision of this workout, re-evaluated.
+      var alignedEv = prior ? prior.aligned.evidence : {};
+      var evidence = [], evidenceDelta = 0, evidenceKnown = true, nextAlignedEv = {};
+      mine.forEach(function (x) {
+        if (['accepted', 'declined', 'chosen'].indexOf(x.status) === -1) return;
+        var origCls = x.kind === 'success' ? 'passed' : 'failed';
+        var e = { decisionId: x.decisionId, kind: x.kind, status: x.status, originalClass: origCls, alignedClass: alignedEv[x.decisionId] || origCls, correctedClass: null, delta: 0, reason: null, applied: null, increase: null };
+        var ex = crEvaluateEvidence(p, x);
+        if (ex.reason) { e.reason = ex.reason; nextAlignedEv[x.decisionId] = e.alignedClass; evidence.push(e); return; }
+        e.correctedClass = ex.o.outcome === 'applied' && (ex.o.decision === 'passed' || ex.o.decision === 'failed') ? ex.o.decision : null;
+        if (!e.correctedClass) { e.reason = 'notEvaluable'; nextAlignedEv[x.decisionId] = e.alignedClass; evidence.push(e); return; }
+        nextAlignedEv[x.decisionId] = e.correctedClass;
+        var eff = x.effects && x.effects.kind === 'valueChange' && x.effects.previousValue && x.effects.newValue ? x.effects : null;
+        var applied = eff ? (eff.newValue.unit === cur.unit && eff.previousValue.unit === cur.unit ? cvR6(eff.newValue.amount - eff.previousValue.amount) : null) : 0;
+        var inc = M('planRunFailureEvaluationIncrease')(ex.ep.evaluation, cur.kind);
+        var incOk = typeof inc === 'number' && Number.isFinite(inc) && (ex.value.unit === cur.unit);
+        e.applied = applied; e.increase = incOk ? inc : null;
+        var E = function (cls) {
+          if (cls === origCls) return 0;
+          if (applied === null) return null;
+          if (cls === 'passed') return incOk && ex.gov.ruleEntry.successRequiresApproval === true ? cvR6(inc - applied) : null;
+          return cvR6(0 - applied);
+        };
+        var a = E(e.alignedClass), c = E(e.correctedClass);
+        e.delta = (a === null || c === null) ? null : cvR6(c - a);
+        if (e.correctedClass !== e.alignedClass) { if (e.delta === null) evidenceKnown = false; else evidenceDelta = cvR6(evidenceDelta + e.delta); }
+        evidence.push(e);
+      });
+      // An outcome change with no effect on the value (e.g. a declined increase
+      // whose corrected sets now miss) doesn't call for a new value.
+      var evidenceChanged = evidence.some(function (e) { return e.correctedClass && e.correctedClass !== e.alignedClass && e.delta !== 0; });
+      if (!basis.changed && !evidenceChanged) { out.status = 'noChange'; out.basis = basis; out.evidence = evidence; return out; }
+      if ((state.progressionDecisions || []).some(function (d) { return d.status === 'pending'; })) return na('pendingDecision');
+      // Future Sessions of the series after this one.
+      var members = state.memberOccurrenceIds || [], idx = members.indexOf(p.occ.occurrenceId);
+      if (idx === -1) return na('stateUnavailable');
+      // REVISION 1: a temporary (next-Session-only) adjustment is used by the
+      // next Session to FINISH. If a later Session is already started, it will
+      // use it, so no not-yet-started Session's preview includes it.
+      var anyStarted = members.slice(idx + 1).some(function (o) { return p.memberOccs[o] && p.memberOccs[o].status === 'inProgress'; });
+      var affected = [], unchanged = [], expectedFuture = [], first = !anyStarted;
+      members.slice(idx + 1).forEach(function (o) {
+        var od = p.memberOccs[o];
+        var st = od ? od.status : 'unreadable';
+        expectedFuture.push([o, st]);
+        if (!od) { unchanged.push({ occurrenceId: o, name: null, status: 'unreadable' }); return; }
+        if (st !== 'pending') { unchanged.push({ occurrenceId: o, name: od.nameSnapshot || null, status: st }); return; }
+        var pres = M('planRunFailureEffectivePrescription')(state, od, p.key);
+        affected.push({ occurrenceId: o, name: od.nameSnapshot || null, exerciseId: M('planRunSeriesActiveExerciseForOccurrence')(state, o) || state.exerciseId,
+          orderedSets: M('planRunDeepClone')((pres && pres.orderedSets) || []), temporaryAdjustments: first ? M('planRunDeepClone')(state.temporaryAdjustments || []) : [], loadAdjustments: M('planRunDeepClone')(state.loadAdjustments || []) });
+        first = false;
+      });
+      if (expectedFuture.some(function (x) { return x[1] === 'unreadable'; })) return na('stateUnavailable');
+      if (!affected.length) return na('noFutureSession');
+      var total = basis.delta === null && basis.changed ? null : cvR6((basis.delta || 0) + evidenceDelta);
+      if (!evidenceKnown) total = null;
+      var suggested = null;
+      if (total !== null && total !== 0) {
+        var amt = cvR6(cur.amount + total);
+        var sv = { amount: amt, kind: cur.kind, unit: cur.unit };
+        if (M('planRunReferenceValueOk')(sv, cur.kind)) suggested = sv;
+      }
+      var reasons = [];
+      if (basis.changed) reasons.push(basis.delta === null ? 'basisUnknown' : 'basisChanged');
+      if (evidenceChanged) reasons.push('evidenceChanged');
+      out.status = 'offered';
+      out.offer = {
+        current: { amount: cur.amount, kind: cur.kind, unit: cur.unit }, suggested: suggested, totalDelta: total, basis: basis, evidence: evidence,
+        affected: affected, unchanged: unchanged,
+        spec: { ownerUid: p.ownerUid, workoutId: p.rev.workoutId, revisionNumber: n, planRunId: p.rev.planRunId, stateKind: 'series', stateId: p.stateId, ruleOrSeriesId: p.key,
+          valueKind: cur.kind, previousValue: { amount: cur.amount, kind: cur.kind, unit: cur.unit }, suggestedValue: suggested, reasons: reasons,
+          // What the Run is aligned to after this decision: carried -> the
+          // corrected basis and outcomes; kept -> unchanged (as before).
+          aligned: { basis: newBasis || oldBasis || null, evidence: nextAlignedEv },
+          keptAligned: { basis: oldBasis || null, evidence: (function () { var o = {}; evidence.forEach(function (e) { o[e.decisionId] = e.alignedClass; }); return o; })() },
+          expectedFuture: expectedFuture },
+        expectedBefore: M('planRunExpectedBefore')('series', M('planRunPlainData')(state), p.head ? M('planRunPlainData')(p.head) : null)
+      };
+      return out;
+    }
+
+    // Reads everything for the offers of the LATEST version of a corrected
+    // Run workout. get(path) -> { exists, data }.
+    async function cvPlanAll(get, ownerUid, workoutId) {
+      var W = await get('users/' + ownerUid + '/workouts/' + workoutId);
+      if (!W.exists || !W.data || W.data.recordKind !== 'canonicalWorkout' || W.data.ownerUid !== ownerUid) return { error: 'workoutUnavailable' };
+      var v1 = W.data;
+      var H = await get('users/' + ownerUid + '/workoutRevisionHeads/' + workoutId);
+      if (!H.exists) return { error: 'notCorrected' };
+      var n = H.data.currentRevision;
+      if (!Number.isInteger(n) || n < 2) return { error: 'notCorrected' };
+      var R = await get('users/' + ownerUid + '/workoutRevisions/' + workoutId + '_r' + n);
+      if (!R.exists || !R.data || R.data.revisionNumber !== n || R.data.workoutId !== workoutId || R.data.planRunId !== v1.planRunId || R.data.planOccurrenceId !== v1.planOccurrenceId || !Array.isArray(R.data.sessionBasis)) return { error: 'revisionUnavailable' };
+      var rev = Object.assign({}, R.data, { workoutId: workoutId });
+      var runRaw = await get(colPath(ownerUid, 'runs', v1.planRunId));
+      if (!runRaw.exists || !M('planRunDocValid')(runRaw.data) || runRaw.data.ownerUid !== ownerUid) return { error: 'runUnavailable' };
+      var occRaw = await get(colPath(ownerUid, 'occurrences', v1.planOccurrenceId));
+      if (!occRaw.exists || !M('planRunOccurrenceDocValid')(occRaw.data) || !M('planRunOccurrenceIdentityOk')(occRaw.data, ownerUid, v1.planRunId, v1.planOccurrenceId) || occRaw.data.workoutId !== workoutId) return { error: 'occurrenceUnavailable' };
+      var occ = occRaw.data, items = [], seriesDocs = {};
+      for (var ai = 0; ai < occ.assignments.length; ai++) {
+        var a = occ.assignments[ai];
+        for (var ri = 0; ri < a.rules.length; ri++) {
+          var rl = a.rules[ri];
+          if (!rl.enabled) continue;
+          var sid = M('planRunRuleEntrySeriesId')(rl);
+          var stateKind = sid !== null ? 'series' : 'rule', key = sid !== null ? sid : rl.planRuleId;
+          var path = frStatePath(ownerUid, v1.planRunId, stateKind, key);
+          var sRaw = await get(path);
+          var state = (sRaw.exists && frStateValid(stateKind, sRaw.data, ownerUid, v1.planRunId, key)) ? sRaw.data : null;
+          if (state && stateKind === 'series') seriesDocs[sid] = state;
+          items.push({ rl: rl, asg: a, stateKind: stateKind, key: key, stateId: path.split('/').pop(), state: state });
+        }
+      }
+      var effectiveOcc = M('planRunFailureEffectiveOccurrence')(occ, seriesDocs);
+      var occCache = {};
+      var occOf = async function (o) {
+        if (occCache[o] !== undefined) return occCache[o];
+        var r = await get(colPath(ownerUid, 'occurrences', o));
+        occCache[o] = (r.exists && M('planRunOccurrenceDocValid')(r.data) && M('planRunOccurrenceIdentityOk')(r.data, ownerUid, v1.planRunId, o)) ? r.data : null;
+        return occCache[o];
+      };
+      var srcOccs = {};
+      for (var i = 0; i < items.length; i++) {
+        var st = items[i].state;
+        if (!st || items[i].stateKind !== 'series') continue;
+        var ref = M('planRunFailureScheduleRef')(st, occ.occurrenceId);
+        if (ref !== occ.occurrenceId && M('planRunIsId')(ref)) srcOccs[ref] = await occOf(ref);
+      }
+      var out = [];
+      for (var j = 0; j < items.length; j++) {
+        var it = items[j];
+        var act = it.state && it.stateKind === 'series' ? M('planRunSeriesActiveExerciseForOccurrence')(it.state, occ.occurrenceId) : undefined;
+        var links = {};
+        if (it.state && it.stateKind === 'series') {
+          for (var k = 2; k <= n; k++) {
+            var L = await get(cvLinkPath(ownerUid, cvLinkId(workoutId, k, 'series', it.stateId)));
+            if (L.exists && cvLinkDocValid(L.data) && L.data.ownerUid === ownerUid && L.data.planRunId === v1.planRunId) links[k] = L.data;
+          }
+        }
+        var head = null, memberOccs = {}, app = null;
+        if (it.state && it.stateKind === 'series' && !links[n]) {
+          var hr = await get(headPath(ownerUid, 'series', it.stateId));
+          head = hr.exists ? hr.data : null;
+          var mem = it.state.memberOccurrenceIds || [], mi = mem.indexOf(occ.occurrenceId);
+          if (mi !== -1) for (var m = mi + 1; m < mem.length; m++) memberOccs[mem[m]] = await occOf(mem[m]);
+          var ar = await get(colPath(ownerUid, 'applications', M('planRunBuildApplicationId')(v1.planRunId, it.rl.planRuleId, workoutId)));
+          app = (ar.exists && M('planRunApplicationDocValid')(ar.data)) ? ar.data : null;
+        }
+        out.push(cvPlanItem({ ownerUid: ownerUid, rl: it.rl, asg: it.asg, stateKind: it.stateKind, key: it.key, stateId: it.stateId, state: it.state, rev: rev, revDoc: R.data, v1: v1, n: n,
+          runDoc: runRaw.data, occ: occ, effectiveOcc: effectiveOcc, activeExerciseId: act, srcOccs: srcOccs, links: links, head: head, memberOccs: memberOccs, app: app }));
+      }
+      return { revisionNumber: n, runStatus: runRaw.data.status, items: out };
+    }
+    function cvInputOk(input) { return M('planRunIsPlainObject')(input) && M('planRunIsId')(input.ownerUid) && M('planRunIsId')(input.workoutId); }
+
+    // Read-only: the decided links and current offers for a corrected workout.
+    // Plain reads (like fsPlanRunReadCorrectionContext): what is shown is a
+    // preview; carry and keep re-check everything in their own transaction.
+    // { outcome: 'verified', revisionNumber, runStatus, items } | { outcome: <error> }
+    async function fsPlanRunPlanCorrectionValues(input) {
+      disabledGate();
+      if (!cvInputOk(input)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (input.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      try {
+        var c = await cvPlanAll(async function (p) { var sn = await deps.getDoc(p); return { exists: !!sn.exists, data: sn.exists ? sn.data : null }; }, input.ownerUid, input.workoutId);
+        if (c.error) return { outcome: c.error };
+        return { outcome: 'verified', revisionNumber: c.revisionNumber, runStatus: c.runStatus, items: M('planRunPlainData')(c.items) };
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+
+    // The re-checks shared by carry and keep, inside a transaction: the
+    // correction version is still the workout's latest, the link isn't
+    // there yet, the value is still the one the offer was built on, and
+    // the future Sessions haven't changed (a Session started, finished or
+    // skipped since the offer was shown).
+    async function cvRecheck(tx, sp, state) {
+      var h = await tx.get('users/' + sp.ownerUid + '/workoutRevisionHeads/' + sp.workoutId);
+      if (!h.exists || h.data.currentRevision !== sp.revisionNumber) return { fence: 'conflict', reason: 'newerCorrection' };
+      var r = await tx.get('users/' + sp.ownerUid + '/workoutRevisions/' + sp.workoutId + '_r' + sp.revisionNumber);
+      if (!r.exists || r.data.planRunId !== sp.planRunId) return { fence: 'notEligible', reason: 'revisionUnavailable' };
+      var l = await tx.get(cvLinkPath(sp.ownerUid, cvLinkId(sp.workoutId, sp.revisionNumber, sp.stateKind, sp.stateId)));
+      if (l.exists) return { fence: 'conflict', reason: 'alreadyDecided' };
+      if (!state || !cvSame(state.currentValue, sp.previousValue) || state.currentValue.kind !== sp.valueKind) return { fence: 'conflict', reason: 'valueChanged' };
+      for (var i = 0; i < sp.expectedFuture.length; i++) {
+        var o = await tx.get(colPath(sp.ownerUid, 'occurrences', sp.expectedFuture[i][0]));
+        if (!o.exists || o.data.status !== sp.expectedFuture[i][1]) return { fence: 'conflict', reason: 'sessionsChanged' };
+      }
+      if ((state.progressionDecisions || []).some(function (d) { return d.status === 'pending'; })) return { fence: 'conflict', reason: 'pendingDecision' };
+      return null;
+    }
+    // Carry forward: the published reference edit + the link, one transaction.
+    // Called by the attempt controller with the attempt's immutable request.
+    async function fsPlanRunCarryCorrectionValue(pkg, spec) {
+      if (!cvSpecOk(spec) || !M('planRunIsPlainObject')(pkg) || spec.ownerUid !== pkg.ownerUid || spec.planRunId !== pkg.planRunId || spec.stateKind !== pkg.stateKind
+        || spec.stateId !== pkg.stateId || spec.ruleOrSeriesId !== pkg.ruleOrSeriesId || !cvValueOk(pkg.newValue, spec.valueKind) || cvSame(pkg.newValue, spec.previousValue)) return { outcome: 'invalidInput', reason: 'malformedLink' };
+      var reasons = spec.reasons.slice();
+      if (!spec.suggestedValue || !cvSame(pkg.newValue, spec.suggestedValue)) { if (reasons.indexOf('lifterValue') === -1) reasons.push('lifterValue'); }
+      var sp = Object.assign({}, spec, { reasons: reasons });
+      return editReferenceTx(pkg, {
+        check: function (tx, ctx) { return cvRecheck(tx, sp, ctx.state); },
+        write: function (tx, ctx, refs) { tx.set(cvLinkPath(sp.ownerUid, cvLinkId(sp.workoutId, sp.revisionNumber, sp.stateKind, sp.stateId)), cvBuildLink(sp, 'carriedForward', pkg.newValue, pkg.operationId, serverTs())); }
+      });
+    }
+    // Keep the current value: the link only. Idempotent for the same decision.
+    async function fsPlanRunKeepCorrectionValue(spec) {
+      disabledGate();
+      if (!cvSpecOk(spec)) return { outcome: 'invalidInput', reason: 'malformedLink' };
+      if (spec.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      try {
+        return await deps.transaction(async function (tx) {
+          var lp = cvLinkPath(spec.ownerUid, cvLinkId(spec.workoutId, spec.revisionNumber, spec.stateKind, spec.stateId));
+          var l = await tx.get(lp);
+          if (l.exists) return cvLinkDocValid(l.data) && l.data.kind === 'kept' && cvSame(l.data.previousValue, spec.previousValue) ? { outcome: 'alreadySaved', link: cvPublicLink(l.data) } : { outcome: 'alreadyDecided', link: cvLinkDocValid(l.data) ? cvPublicLink(l.data) : null };
+          var run = await tx.get(colPath(spec.ownerUid, 'runs', spec.planRunId));
+          var s = await tx.get(refStatePath(spec.ownerUid, spec.stateKind, spec.stateId));
+          if (!run.exists || run.data.status !== 'active' || !s.exists || s.data.planRunId !== spec.planRunId || M('planRunReferenceIdOf')(spec.stateKind, s.data) !== spec.ruleOrSeriesId) return { outcome: 'notEligible', reason: 'runNotActive' };
+          var why = await cvRecheck(tx, spec, M('planRunPlainData')(s.data));
+          if (why) return { outcome: why.fence === 'conflict' ? 'conflict' : 'notEligible', reason: why.reason };
+          var doc = cvBuildLink(spec, 'kept', null, null, serverTs());
+          tx.set(lp, doc);
+          return { outcome: 'saved' };
+        });
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+    }
+    // Repair: a carry-forward attempt confirmed committed (receipt) whose link
+    // is missing -- possible only if an older build retried the attempt
+    // without its link. Creates the link from the receipt (the rules check it
+    // against the receipt). Never changes the Run.
+    async function fsPlanRunEnsureCorrectionLink(pkg, spec) {
+      disabledGate();
+      if (!cvSpecOk(spec) || !M('planRunIsPlainObject')(pkg) || !M('planRunIsId')(pkg.operationId) || spec.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'malformedLink' };
+      var attempt = attemptOf(M('PLAN_RUN_NEW_OPERATION_TYPES').edit, pkg);
+      try {
+        return await deps.transaction(async function (tx) {
+          var lp = cvLinkPath(spec.ownerUid, cvLinkId(spec.workoutId, spec.revisionNumber, spec.stateKind, spec.stateId));
+          var l = await tx.get(lp);
+          if (l.exists) return { outcome: cvLinkDocValid(l.data) && l.data.operationId === pkg.operationId ? 'present' : 'otherDecision' };
+          var op = await tx.get(colPath(spec.ownerUid, 'operations', pkg.operationId));
+          var c = op.exists ? M('planRunClassifyAttemptEvidence')(op.data, attempt) : null;
+          if (!c || c.outcome !== 'committed') return { outcome: 'notCommitted' };
+          var reasons = spec.reasons.slice();
+          if (!spec.suggestedValue || !cvSame(pkg.newValue, spec.suggestedValue)) { if (reasons.indexOf('lifterValue') === -1) reasons.push('lifterValue'); }
+          tx.set(lp, cvBuildLink(Object.assign({}, spec, { reasons: reasons }), 'carriedForward', pkg.newValue, pkg.operationId, serverTs()));
+          return { outcome: 'repaired' };
         });
       } catch (err) { throw classifyRunTransactionFailure(err); }
     }
@@ -3710,7 +4109,15 @@
     }
 
     // Set / edit the Training Max or Working Load (spec 5.2).
-    async function fsPlanRunEditReference(pkg) {
+    async function fsPlanRunEditReference(pkg) { return editReferenceTx(pkg, null); }
+    // The edit transaction. PHASE 2B: `hook` (optional) adds the checks and
+    // the one extra write of a correction carry-forward INSIDE the same
+    // transaction: hook.check(tx, ctx) runs after the published checks and
+    // returns null or { fence: 'conflict' | 'notEligible', reason }; a fence
+    // is written exactly as for the published refusals. hook.write(tx, ctx,
+    // refs) adds its document after the published writes. Without a hook
+    // this is the published edit, unchanged.
+    async function editReferenceTx(pkg, hook) {
       disabledGate();
       if (!M('planRunIsPlainObject')(pkg)) return { outcome: 'invalidInput', reason: 'malformedInput' };
       if (pkg.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
@@ -3735,6 +4142,14 @@
             writeFence(tx, attempt, 'conflict');
             return { outcome: 'conflict', reason: 'changedSinceOpened', current: s.currentValue };
           }
+          var ctx = { run: run, state: s, head: h, statePath: sPath };
+          if (hook) {
+            var refusal = await hook.check(tx, ctx);
+            if (refusal) {
+              writeFence(tx, attempt, refusal.fence);
+              return { outcome: refusal.fence === 'conflict' ? 'conflict' : 'notEligible', reason: refusal.reason, current: s.currentValue };
+            }
+          }
           var count = (h ? h.changeCount : 0) + 1;
           var refs = M('planRunEditResultRefs')(pkg, count);
           refs.expectedUpdatedAt = exactTimestamp(refs.expectedUpdatedAt);
@@ -3742,6 +4157,7 @@
             initializationSource: s.isCurrentValueUnresolved === true ? 'manual' : s.initializationSource, updatedAt: serverTs() });
           tx.set(colPath(pkg.ownerUid, 'operations', pkg.operationId), M('planRunBuildNewOperationReceipt')(pkg.ownerUid, pkg.operationId, attempt.type, attempt.hash, refs, serverTs()));
           tx.set(hPath, M('planRunBuildHead')(pkg.ownerUid, pkg.planRunId, pkg.stateKind, pkg.stateId, count, pkg.operationId, attempt.type, serverTs()));
+          if (hook) hook.write(tx, ctx, M('planRunEditResultRefs')(pkg, count));
           return { outcome: 'committed', resultRefs: M('planRunEditResultRefs')(pkg, count) };
         });
       } catch (err) { throw classifyRunTransactionFailure(err); }
@@ -3927,6 +4343,10 @@
       fsPlanRunReadCorrectionContext: fsPlanRunReadCorrectionContext,
       fsPlanRunPlanWorkoutCorrection: fsPlanRunPlanWorkoutCorrection,
       fsPlanRunCommitWorkoutCorrection: fsPlanRunCommitWorkoutCorrection,
+      fsPlanRunPlanCorrectionValues: fsPlanRunPlanCorrectionValues,
+      fsPlanRunCarryCorrectionValue: fsPlanRunCarryCorrectionValue,
+      fsPlanRunKeepCorrectionValue: fsPlanRunKeepCorrectionValue,
+      fsPlanRunEnsureCorrectionLink: fsPlanRunEnsureCorrectionLink,
       CanonicalPlanRunWriterDisabledError: CanonicalPlanRunWriterDisabledError,
       CanonicalPlanRunAuthorizationError: CanonicalPlanRunAuthorizationError,
       CanonicalPlanRunUnavailableError: CanonicalPlanRunUnavailableError,

@@ -217,10 +217,15 @@
       var open = (await s.unresolved()).filter(function (x) { return x.type === type && keyOf(x.type, x.pkg) === key; });
       if (open.length) { var e = new Error('unresolvedAttemptExists: ' + open[0].operationId + ' is ' + open[0].phase); e.code = 'unresolvedAttemptExists'; e.attempt = open[0]; throw e; }
     }
-    async function prepare(type, pkg, extra) {
+    // PHASE 2B: `request` (optional) is kept in the attempt's IMMUTABLE part
+    // (the store's merge refuses any change to it), so a Retry sends exactly
+    // the same companion data as the first send. Used only for a correction
+    // carry-forward: { correctionLink: <link spec> }.
+    async function prepare(type, pkg, extra, request) {
       await guardNoUnresolved(pkg.ownerUid, type, keyOf(type, pkg));
       var a = Object.assign({ ownerUid: pkg.ownerUid, operationId: pkg.operationId, type: type, pkg: pkg,
         hash: P.fsPlanRunAttemptPackageHash(pkg), phase: 'prepared', createdAt: now() }, extra || {});
+      if (request) a.request = request;
       return (await storeFor(pkg.ownerUid)).put(a); // resolves only once the record is committed
     }
     // The operation id is created here, when the person taps the button, and is
@@ -233,12 +238,12 @@
     // RELEASE C: `extra` -- the workout, row and refill facts of the logger
     // control -- is kept in the attempt record beside (never inside) the
     // exact server package, so it is not hashed or sent.
-    function prepareEdit(p, extra) {
+    function prepareEdit(p, extra, request) {
       var uid = opts.uid();
       var c = root.planRunCanonicalJson || (typeof planRunCanonicalJson !== 'undefined' ? planRunCanonicalJson : null);
       if (c && c(p.newValue) === c(p.expectedBefore.currentValue)) return Promise.resolve({ unchanged: true });
       return prepare(TYPES.edit, { operationId: opts.newOperationId(), ownerUid: uid, planRunId: p.planRunId, stateKind: p.stateKind, stateId: p.stateId,
-        ruleOrSeriesId: p.ruleOrSeriesId, newValue: p.newValue, expectedBefore: p.expectedBefore }, extra);
+        ruleOrSeriesId: p.ruleOrSeriesId, newValue: p.newValue, expectedBefore: p.expectedBefore }, extra, request);
     }
     // Finish: the real Finish package (it already carries its operation id).
     function prepareFinish(finishPkg, extra) { return prepare(TYPES.finish, finishPkg, extra); }
@@ -252,8 +257,9 @@
       if (o === 'integrityConflict' && type !== TYPES.finish) return { phase: 'integrityConflict', reason: res.reason };
       return null; // anything else: ask the server (a Finish may have met a fence)
     }
-    function call(type, pkg) {
+    function call(type, pkg, request) {
       if (type === TYPES.choice) return P.fsPlanRunChooseWorkingLoad(pkg);
+      if (type === TYPES.edit && request && request.correctionLink) return P.fsPlanRunCarryCorrectionValue(pkg, request.correctionLink);
       if (type === TYPES.edit) return P.fsPlanRunEditReference(pkg);
       return P.fsPlanRunFinish(pkg);
     }
@@ -269,7 +275,7 @@
       try { a = await record(a, { phase: 'sending', lastSendAt: now() }); }
       catch (e) { return { phase: 'blocked', reason: 'storeUnavailable', error: e.code || String(e), operationId: a.operationId }; }
       var o, res;
-      try { res = await call(a.type, a.pkg); }
+      try { res = await call(a.type, a.pkg, a.request); }
       catch (e) {
         // A refusal, timeout or lost acknowledgement proves nothing (spec 9.4).
         return recordOrReport(a, { phase: 'unconfirmed', reason: 'sendError', lastError: (e && (e.sdkCode || e.code)) || String(e), lastCheckedAt: now() });

@@ -981,6 +981,8 @@ async function wcSaveCorrection(opts) {
     if (res.outcome === 'saved' && res.decisionsError && wcHasWaitingDecision(s)) done.push('The Program Run records couldn’t be read, so the waiting decision stays as it was (made from version 1).');
     if (done.length) wcExplain('Correction saved as version ' + rev.revisionNumber, wcDecisionEffectHtml(done), [{ label: 'OK', cls: 'btn-primary', testid: 'wc-result-ok-btn', action: function () {} }]);
     else showToast('Correction saved as version ' + rev.revisionNumber + '.' + (anyUnchanged ? ' The waiting decision was re-checked and stays the same.' : ''), 'success');
+    // PHASE 2B: offer (never apply) a value for future Sessions.
+    if (typeof wcvAfterSave === 'function') wcvAfterSave(s.workoutId);
     return;
   }
   if (res.outcome === 'versionAdvanced') {
@@ -1072,7 +1074,8 @@ function wcOpenDetails(wid) {
       (changes.length ? '<ul style="margin:4px 0 0 18px">' + changes.map(function (c) { return '<li>' + wcEsc(c) + '</li>'; }).join('') + '</ul>' : '<div style="color:var(--text3)">No recorded differences.</div>') +
       '<button class="btn btn-ghost btn-sm" style="margin-top:6px" data-testid="wc-view-version-' + versions[i - 1].n + '" onclick="wcViewVersion(\'' + wid + '\',' + versions[i - 1].n + ')">View version ' + versions[i - 1].n + (versions[i - 1].n === 1 ? ' (original)' : '') + '</button></div>';
   }
-  wcExplain('Correction details', html);
+  wcExplain('Correction details', html + (typeof wcvDetailsHtml === 'function' ? wcvDetailsHtml(wid) : ''));
+  if (typeof wcvFillDetails === 'function') wcvFillDetails(wid);
 }
 function wcViewVersion(wid, n) {
   var v = wcVersionsOf(wid).filter(function (x) { return x.n === n; })[0];
