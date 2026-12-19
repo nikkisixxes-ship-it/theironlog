@@ -3686,7 +3686,8 @@ function sanitizeSetPRFlags(s) {
 // same Run row/set rules (supplemental sets, 'added' rows, no + PR Set). Every
 // Run-STATE path (Finish, references, replacements, drafts) still checks
 // currentWorkout.canonicalRun itself, which a correction never has.
-function planRunLoggerIsCanonicalRunSession() { return !!(currentWorkout && (currentWorkout.canonicalRun || currentWorkout._correction)); }
+// PHASE 2C: an individual-workout correction uses the ordinary Logger paths.
+function planRunLoggerIsCanonicalRunSession() { return !!(currentWorkout && (currentWorkout.canonicalRun || (currentWorkout._correction && currentWorkout._correction.kind !== 'individual'))); }
 function addSet(idx) {
   const sets = currentWorkout.exercises[idx].sets; const last = sets.length > 0 ? sets[sets.length-1] : null;
   if (planRunLoggerIsCanonicalRunSession()) {
@@ -4783,8 +4784,12 @@ function buildRecentExpandedHtml(wid) {
   const isCanonical = w.recordKind === 'canonicalWorkout';
   // RUN WORKOUT CORRECTIONS: a Run workout offers Correct (a new version)
   // and, once corrected, its correction details. Never an in-place Edit.
+  // PHASE 2C: an individually logged workout offers Correct (a new version)
+  // in place of the in-place Edit.
+  const isIndividual = !isCanonical && typeof wcIsIndividualWorkout === 'function' && wcIsIndividualWorkout(typeof wcBaseOf === 'function' ? wcBaseOf(w) : w);
   const editOrNotice = isCanonical
     ? (typeof wcHistoryActionsHtml === 'function' ? wcHistoryActionsHtml(w) : `<span style="flex:1;text-align:center;font-size:12px;color:var(--text3);align-self:center">Completed via Program Run — not editable here</span>`)
+    : isIndividual && typeof wcHistoryActionsHtml === 'function' ? wcHistoryActionsHtml(w)
     : `<button class="btn btn-secondary" style="flex:1;justify-content:center" onclick="editHistoricalWorkout('${wid}');event.stopPropagation()">Edit</button>`;
   // FAILURE RECOMMENDATIONS / SUCCESS APPROVAL (release-gated): a Program
   // Run workout gets a "Program details" section, filled from the persisted
@@ -4830,6 +4835,9 @@ function editHistoricalWorkout(wid) {
   // RUN WORKOUT CORRECTIONS: a Run workout is never edited in place; it is
   // corrected as a new version (workout-corrections.js).
   if (w.recordKind === 'canonicalWorkout') { if (typeof wcOpenCorrection === 'function') wcOpenCorrection(wid); else showToast('This session was completed through a Program Run and cannot be edited here.', 'error'); return; }
+  // PHASE 2C: an individually logged workout is corrected as a new version;
+  // its saved record (version 1) is never overwritten.
+  if (typeof wcIsIndividualWorkout === 'function' && wcIsIndividualWorkout(typeof wcBaseOf === 'function' ? wcBaseOf(w) : w)) { wcOpenCorrection(wid); return; }
   // STALE-TIMER / OWNERSHIP-TRANSITION DEFENSE (this round, Round 8): see
   // finalizeStartActiveWorkout's own comment above -- same real gap, same
   // fix, cleared before the replacement just below.

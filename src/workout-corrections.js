@@ -37,6 +37,11 @@
 // =============================================================================
 
 var WC_REVISION_KIND = 'canonicalWorkoutRevision';
+// PHASE 2C: individually logged workouts (no recordKind) are corrected the
+// same way -- the saved record stays VERSION 1, each correction is a
+// create-only revision of this kind, plus the same current-version head. No
+// Program Run record is read or written for them.
+var WC_IND_REVISION_KIND = 'individualWorkoutRevision';
 var WC_IDENTITY_KEYS = ['planRunId', 'planOccurrenceId', 'planTemplateId', 'headRevisionId', 'planMicrocycleId', 'planSessionId', 'completionState'];
 var WC_DRAFT_SCHEMA = 'ironlog.workoutCorrectionDraft';
 var WC_DRAFT_VERSION = 1;
@@ -51,6 +56,12 @@ function wcUid() { return (typeof auth !== 'undefined' && auth.currentUser && au
 function wcClone(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
 function wcEsc(t) { return (typeof escapeHtml === 'function') ? escapeHtml(String(t == null ? '' : t)) : String(t); }
 function wcIsRunWorkout(w) { return !!w && w.recordKind === 'canonicalWorkout'; }
+// An individually logged workout: saved by the ordinary Logger (no recordKind
+// at all). Imported data is never a workout record (it lives in importedSets).
+function wcIsIndividualWorkout(w) {
+  return !!w && typeof w === 'object' && !Object.prototype.hasOwnProperty.call(w, 'recordKind') && typeof w.id === 'string' && w.id.length > 0 && w.id.length <= 200 && w.id.indexOf('/') === -1 && Array.isArray(w.exercises);
+}
+function wcIsCorrectable(w) { return wcIsRunWorkout(w) || wcIsIndividualWorkout(w); }
 function wcRevisionId(workoutId, n) { return workoutId + '_r' + n; }
 function wcMillis(t) {
   if (t == null) return null;
@@ -62,7 +73,7 @@ function wcMillis(t) {
 
 // ---- pure model --------------------------------------------------------------
 function wcRevisionDocValid(r) {
-  if (!r || typeof r !== 'object' || r.recordKind !== WC_REVISION_KIND) return false;
+  if (!r || typeof r !== 'object' || (r.recordKind !== WC_REVISION_KIND && r.recordKind !== WC_IND_REVISION_KIND)) return false;
   if (typeof r.workoutId !== 'string' || !r.workoutId) return false;
   if (typeof r.revisionNumber !== 'number' || r.revisionNumber < 2 || Math.floor(r.revisionNumber) !== r.revisionNumber) return false;
   if (r.supersedesRevision !== r.revisionNumber - 1) return false;
@@ -73,7 +84,13 @@ function wcRevisionDocValid(r) {
   return true;
 }
 function wcIdentityMatches(rev, base) {
-  if (!rev || !base || rev.workoutId !== base.id || rev.ownerUid !== base.ownerUid) return false;
+  if (!rev || !base || rev.workoutId !== base.id) return false;
+  // PHASE 2C: an individual revision applies only to an individual workout
+  // (whose record may predate ownerUid), a Run revision only to a Run workout.
+  // REVISION 1: an individual version must keep version 1's unit exactly.
+  if (wcIsIndividualWorkout(base)) return rev.recordKind === WC_IND_REVISION_KIND && (!base.ownerUid || rev.ownerUid === base.ownerUid) &&
+    (Object.prototype.hasOwnProperty.call(base, 'unit') ? base.unit : null) === (Object.prototype.hasOwnProperty.call(rev, 'unit') ? rev.unit : null);
+  if (rev.recordKind !== WC_REVISION_KIND || rev.ownerUid !== base.ownerUid) return false;
   return WC_IDENTITY_KEYS.every(function (k) { return rev[k] === base[k]; });
 }
 // The highest complete revision at or below the head (a head that arrives
@@ -89,7 +106,7 @@ function wcLatestRevision(workoutId, base) {
   return null;
 }
 function wcEffective(base) {
-  if (!wcIsRunWorkout(base)) return base;
+  if (!wcIsCorrectable(base)) return base;
   var rev = wcLatestRevision(base.id, base);
   if (!rev) return base;
   var eff = Object.assign({}, base, {
@@ -155,7 +172,7 @@ function wcDiff(a, b) {
   if (A.name !== B.name) out.push('Name: “' + A.name + '” → “' + B.name + '”');
   if (A.date !== B.date) out.push('Date: ' + wcFmtDate(A.date) + ' → ' + wcFmtDate(B.date));
   if ((A.duration || null) !== (B.duration || null)) out.push('Duration: ' + wcFmtDur(A.duration) + ' → ' + wcFmtDur(B.duration));
-  if ((A.bodyweight || null) !== (B.bodyweight || null)) out.push('Bodyweight: ' + (A.bodyweight || '—') + ' → ' + (B.bodyweight || '—'));
+  if (String(A.bodyweight == null ? '' : A.bodyweight) !== String(B.bodyweight == null ? '' : B.bodyweight)) out.push('Bodyweight: ' + (A.bodyweight || '—') + ' → ' + (B.bodyweight || '—'));
   var usedB = {};
   function findRow(ra, i) {
     if (ra.rowId) { for (var j = 0; j < B.exercises.length; j++) if (!usedB[j] && B.exercises[j].rowId === ra.rowId) return j; }
@@ -258,6 +275,7 @@ function wcCurrentRevisionNumber(workoutId) { var h = wcStore.heads[workoutId]; 
 async function wcCommitRevision(revDoc) {
   var uid = wcUid();
   if (!uid || uid !== revDoc.ownerUid) return { outcome: 'refused', reason: 'accountChanged' };
+  if (revDoc.recordKind === WC_IND_REVISION_KIND) return wcCommitIndividualRevision(revDoc, uid);
   // PHASE 2A: the save goes through the Run persistence layer, which writes
   // the revision, the head and any re-checked waiting decision in ONE
   // transaction (or nothing).
@@ -361,6 +379,9 @@ function wcDraftSaveNow() {
   (s.basis || []).forEach(function (b0) { wcNormalizeSetValues(currentWorkout.exercises, b0); });
   var body = { schema: WC_DRAFT_SCHEMA, version: WC_DRAFT_VERSION, ownerUid: s.ownerUid, workoutId: s.workoutId, baseRevision: s.baseRevision,
     workout: wcEditorSnapshot(), basis: wcClone(s.basis), pendingRevision: s.pendingRevision ? wcClone(s.pendingRevision) : null };
+  // REVISION 1: the editor as it was when the waiting attempt was made.
+  if (s.pendingRevision && !s.pendingSnapKey) s.pendingSnapKey = wcDraftSnapKey(body.workout, body.basis);
+  body.pendingSnapKey = s.pendingRevision ? s.pendingSnapKey : null;
   var text = JSON.stringify(body);
   if (text === wcDraftLast) return;
   try { ls.setItem(wcDraftKey(s.ownerUid, s.workoutId), JSON.stringify(Object.assign({ savedAt: Date.now() }, body))); wcDraftLast = text; }
@@ -388,6 +409,11 @@ function wcAvailable() {
   return !wcStore.unavailable && typeof COL_WORKOUT_REVISIONS !== 'undefined' && !!COL_WORKOUT_REVISIONS &&
     typeof fsPlanRunPersistence !== 'undefined' && !!fsPlanRunPersistence.fsPlanRunReadCorrectionContext;
 }
+// PHASE 2C: an individual correction needs only the correction records.
+function wcAvailableIndividual() {
+  return !wcStore.unavailable && wcStore.revReady && wcStore.headReady && typeof COL_WORKOUT_REVISIONS !== 'undefined' && !!COL_WORKOUT_REVISIONS && !!COL_WORKOUT_REVISION_HEADS && typeof fsDb !== 'undefined' && !!fsDb;
+}
+function wcIsIndividualSession(s) { return !!(s && s.kind === 'individual'); }
 function wcExplain(title, html, buttons) {
   var old = document.getElementById('wc-overlay'); if (old && old.parentNode) old.remove();
   var el = document.createElement('div');
@@ -415,17 +441,23 @@ var wcOpening = false;
 async function wcOpenCorrection(wid) {
   if (wcOpening) return;
   var w = (appDb.workouts || []).filter(function (x) { return x.id === wid; })[0];
-  if (!wcIsRunWorkout(w)) return;
+  var individual = wcIsIndividualWorkout(wcBaseOf(w));
+  if (!wcIsRunWorkout(w) && !individual) return;
   var uid = wcUid();
-  if (!uid || w.ownerUid !== uid) return;
-  if (!wcAvailable()) { wcExplain('Corrections unavailable', 'Corrections can’t be saved right now (the app couldn’t read correction records). Your workout is unchanged.'); return; }
+  if (!uid || (!individual && w.ownerUid !== uid)) return;
+  if (individual ? !wcAvailableIndividual() : !wcAvailable()) { wcExplain('Corrections unavailable', 'Corrections can’t be saved right now (the app couldn’t read correction records). Your workout is unchanged.'); return; }
   if (currentWorkout) { showToast('Finish or cancel the open workout before correcting another one.', 'error'); return; }
   if (typeof awDraftBlocksOpeningWorkout === 'function' && awDraftBlocksOpeningWorkout({ historyEdit: true })) return;
   wcOpening = true;
   var ctx;
-  try {
-    ctx = await fsPlanRunPersistence.fsPlanRunReadCorrectionContext({ ownerUid: uid, planRunId: w.planRunId, occurrenceId: w.planOccurrenceId, workoutId: w.id });
-  } catch (e) { ctx = { outcome: 'error' }; }
+  if (individual) {
+    // PHASE 2C: no Program Run records exist for (or are read for) it.
+    ctx = { outcome: 'verified', individual: true, rules: [], runStatus: null };
+  } else {
+    try {
+      ctx = await fsPlanRunPersistence.fsPlanRunReadCorrectionContext({ ownerUid: uid, planRunId: w.planRunId, occurrenceId: w.planOccurrenceId, workoutId: w.id });
+    } catch (e) { ctx = { outcome: 'error' }; }
+  }
   wcOpening = false;
   if (wcUid() !== uid) return;
   if (!ctx || ctx.outcome !== 'verified') {
@@ -441,7 +473,19 @@ async function wcOpenCorrection(wid) {
   if (draft) {
     // Our own interrupted save may already have committed.
     var latest = wcLatestRevision(wid, wcBaseOf(w));
-    if (draft.pendingRevision && latest && latest.operationId === draft.pendingRevision.operationId) { wcDraftClear(uid, wid); draft = null; showToast('Your earlier correction was saved.', 'success'); }
+    // REVISION 1: look at that version number itself (a later save elsewhere
+    // doesn't hide it), and keep any edits made after the attempt.
+    var pend = draft.pendingRevision;
+    var mine = pend ? (wcStore.revisions[wid] || {})[pend.revisionNumber] : null;
+    if (pend && mine && mine.operationId === pend.operationId) {
+      var untouched = typeof draft.pendingSnapKey === 'string' && wcDraftSnapKey(draft.workout, draft.basis) === draft.pendingSnapKey;
+      if (untouched) { wcDraftClear(uid, wid); draft = null; showToast('Your earlier correction was saved.', 'success'); }
+      else {
+        draft.baseRevision = pend.revisionNumber; draft.pendingRevision = null; draft.pendingSnapKey = null;
+        var ls0 = wcLocal(); if (ls0) try { ls0.setItem(wcDraftKey(uid, wid), JSON.stringify(draft)); } catch (e) {}
+        showToast('Your earlier correction was saved as version ' + pend.revisionNumber + '. Changes you made after it aren’t saved yet.', 'success');
+      }
+    }
   }
   if (draft && draft.baseRevision === current) {
     wcExplain('Unsaved correction', 'You have an unsaved correction of this workout from ' + wcFmtDate(draft.savedAt) + '. Restore it, or discard it and start again from version ' + current + '?', [
@@ -561,9 +605,10 @@ function wcStartEditor(w, ctx, draft) {
   var base = wcBaseOf(w);
   var current = wcCurrentRevisionNumber(w.id);
   wcSession = {
-    ownerUid: uid, workoutId: w.id, baseRevision: current, base: base, ctx: ctx,
+    ownerUid: uid, workoutId: w.id, baseRevision: current, base: base, ctx: ctx, kind: ctx.individual ? 'individual' : 'run',
     basis: draft ? draft.basis : wcInitialBasis(w, ctx),
     pendingRevision: draft && draft.pendingRevision && draft.pendingRevision.supersedesRevision === current ? draft.pendingRevision : null,
+    pendingSnapKey: draft && draft.pendingRevision && draft.pendingRevision.supersedesRevision === current && typeof draft.pendingSnapKey === 'string' ? draft.pendingSnapKey : null,
     saving: false
   };
   if (typeof clearAllPRDebounceTimers === 'function') clearAllPRDebounceTimers();
@@ -605,6 +650,13 @@ function wcRenderBanner() {
   el.setAttribute('data-testid', 'wc-banner');
   el.className = 'wc-banner';
   var ended = s.ctx.runStatus !== 'active';
+  if (wcIsIndividualSession(s)) {
+    el.innerHTML = '<div class="wc-banner-title">Correcting a workout</div>' +
+      '<div class="wc-banner-text">Editing version ' + s.baseRevision + '. Saving keeps every earlier version and adds version ' + (s.baseRevision + 1) + '. It changes this workout’s record and your stats only.</div>' +
+      '<div class="wc-banner-actions"><button class="btn btn-ghost btn-sm" data-testid="wc-time-btn" onclick="wcOpenTimeModal()">Date &amp; Duration</button></div>';
+    if (host) parent.insertBefore(el, host); else parent.insertBefore(el, parent.firstChild);
+    return;
+  }
   el.innerHTML = '<div class="wc-banner-title">Correcting a Program Run workout</div>' +
     '<div class="wc-banner-text">Editing version ' + s.baseRevision + '. Saving keeps every earlier version and adds version ' + (s.baseRevision + 1) + '. ' +
     (!ended && wcHasWaitingDecision(s)
@@ -637,7 +689,7 @@ function wcChangeExerciseApply(idx, newExId) {
   if (!ex || newExId === ex.exerciseId) return;
   var oldName = wcExName(ex.exerciseId);
   ex.exerciseId = newExId;
-  if (ex.origin !== 'added') ex.origin = wcResolveOrigin(ex, newExId);
+  if (ex.origin !== 'added' && !wcIsIndividualSession(wcSession)) ex.origin = wcResolveOrigin(ex, newExId);
   renderWorkoutExercises();
   if (typeof refreshCurrentWorkoutPRBadges === 'function') refreshCurrentWorkoutPRBadges();
   showToast('Corrected: ' + oldName + ' → ' + wcExName(newExId) + '. Its sets are kept.', 'success');
@@ -885,6 +937,40 @@ function wcOpenTimeModal() {
 }
 
 // ---- building and saving the revision -----------------------------------------------
+// ---- REVISION 1: an unconfirmed attempt and later edits ----------------------------
+// Sorted-key JSON: the same content always gives the same text.
+function wcCanon(v) {
+  if (Array.isArray(v)) return '[' + v.map(wcCanon).join(',') + ']';
+  if (v && typeof v === 'object') return '{' + Object.keys(v).filter(function (k) { return v[k] !== undefined; }).sort().map(function (k) { return JSON.stringify(k) + ':' + wcCanon(v[k]); }).join(',') + '}';
+  return JSON.stringify(v === undefined ? null : v);
+}
+// What a revision records, without its attempt id and save time.
+function wcRevContentKey(rev) { var c = Object.assign({}, rev); delete c.operationId; delete c.createdAt; return wcCanon(c); }
+// The attempt waiting for confirmation (or none). Its editor fingerprint is
+// taken by the next draft write, so a reload can tell later edits apart.
+function wcSetPending(s, rev) { s.pendingRevision = rev || null; s.pendingSnapKey = null; }
+function wcDraftSnapKey(workout, basis) { return wcCanon({ workout: workout, basis: basis || null }); }
+// Would saving now send exactly the waiting attempt's content?
+function wcPendingMatchesEditor(s, rev) {
+  var b = wcBuildRevision();
+  return !!(b && b.ok && wcRevContentKey(b.revision) === wcRevContentKey(rev));
+}
+// Read on the server (a read-only transaction) what became of the waiting
+// attempt: 'saved' (this exact attempt is its version), 'notSaved' (nothing
+// took its place), 'other' (another save did), or 'unknown' (couldn't read).
+async function wcResolvePriorAttempt(s, rev) {
+  try {
+    var revRef = COL_WORKOUT_REVISIONS.doc(wcRevisionId(rev.workoutId, rev.revisionNumber));
+    var headRef = COL_WORKOUT_REVISION_HEADS.doc(rev.workoutId);
+    return await fsDb.runTransaction(async function (tx) {
+      var r = await tx.get(revRef);
+      if (r.exists) return { state: r.data().operationId === rev.operationId ? 'saved' : 'other' };
+      var h = await tx.get(headRef);
+      var cur = h.exists ? h.data().currentRevision : 1;
+      return { state: cur === rev.supersedesRevision ? 'notSaved' : 'other' };
+    });
+  } catch (e) { return { state: 'unknown' }; }
+}
 function wcNewOperationId() { return 'wcop_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10); }
 function wcContentKey(doc, rowNotes, basis) {
   return JSON.stringify({ name: doc.name, date: doc.date, duration: doc.duration, bodyweight: doc.bodyweight, unit: doc.unit, exercises: doc.exercises, rowNotes: rowNotes, basis: (basis || []).map(function (b) { return [b.planRuleId, b.sessionValue, (b.setValues || []).map(function (x) { return [x.exerciseIndex, x.setIndex, x.value]; })]; }) });
@@ -892,15 +978,19 @@ function wcContentKey(doc, rowNotes, basis) {
 function wcBuildRevision() {
   var s = wcSession, uid = wcUid();
   if (!s || !uid || uid !== s.ownerUid) return { ok: false, message: 'The signed-in account changed. Nothing was saved.' };
-  if (typeof recordEnsureIds === 'function') recordEnsureIds(currentWorkout);
+  // PHASE 2C: an individual workout's rows and sets keep their own shape (no ids are added).
+  if (typeof recordEnsureIds === 'function' && !wcIsIndividualSession(s)) recordEnsureIds(currentWorkout);
   var nameDisplay = document.getElementById('log-session-name-display'); var nm = nameDisplay ? nameDisplay.textContent.trim() : '';
-  if (nm) currentWorkout.name = nm;
+  // PHASE 2C: the heading shows the name in capitals; for an individual
+  // workout an untouched heading keeps the name exactly as it was saved.
+  if (nm && !(wcIsIndividualSession(s) && typeof currentWorkout.name === 'string' && nm === currentWorkout.name.toUpperCase())) currentWorkout.name = nm;
   if (typeof recomputeAllSetPRFlags === 'function') recomputeAllSetPRFlags(currentWorkout);
   if (typeof sanitizeSetPRFlags === 'function') currentWorkout.exercises.forEach(function (e) { e.sets.forEach(sanitizeSetPRFlags); });
   var editor = wcEditorSnapshot();
   var rowNotes = editor.exercises.map(function (e) { return typeof e.workoutNote === 'string' ? e.workoutNote.trim().slice(0, 4000) : ''; });
   editor.exercises.forEach(function (e) { delete e.workoutNote; });
   var base = s.base;
+  if (wcIsIndividualSession(s)) return wcBuildIndividualRevision(s, uid, editor, rowNotes);
   var shim = Object.assign({}, editor, { canonicalRun: { planRunId: base.planRunId, occurrenceId: base.planOccurrenceId, planTemplateId: base.planTemplateId, headRevisionId: base.headRevisionId, planMicrocycleId: base.planMicrocycleId, planSessionId: base.planSessionId } });
   var built = planRunLoggerBuildWorkoutDoc(shim, uid, base.createdAt);
   if (!built.ok) return { ok: false, message: 'This correction has a row or set the app can’t record (' + built.reason + '). Nothing was saved.' };
@@ -929,6 +1019,82 @@ function wcBuildRevision() {
   if (Object.prototype.hasOwnProperty.call(doc, 'unit')) rev.unit = doc.unit;
   return { ok: true, revision: rev };
 }
+// ---- PHASE 2C: individual workouts -------------------------------------------------
+// Editor-only fields (leading "_") are never saved; undefined values vanish.
+function wcStripPrivate(v) {
+  if (Array.isArray(v)) return v.map(wcStripPrivate);
+  if (v && typeof v === 'object') { var o = {}; Object.keys(v).forEach(function (k) { if (k.charAt(0) !== '_' && v[k] !== undefined) o[k] = wcStripPrivate(v[k]); }); return o; }
+  return v;
+}
+function wcNumOrNull(x) { if (x === '' || x == null) return null; var n = Number(x); return Number.isFinite(n) ? n : null; }
+// PR / E1RM flags are recomputed on save; they are never a change by themselves.
+function wcIndividualContentKey(doc, rowNotes) {
+  var ex = wcStripPrivate(doc.exercises || []).map(function (e) { return Object.assign({}, e, { sets: (e.sets || []).map(function (st) { var c = Object.assign({}, st); delete c.isPR; delete c.isNew1RM; return c; }) }); });
+  return JSON.stringify({ name: doc.name, date: doc.date, duration: wcNumOrNull(doc.duration), bodyweight: wcNumOrNull(doc.bodyweight), exercises: ex, rowNotes: rowNotes });
+}
+function wcBuildIndividualRevision(s, uid, editor, rowNotes) {
+  var exercises = wcStripPrivate(editor.exercises || []);
+  // Same as the ordinary Logger's save: blank set rows (no weight, reps or
+  // time) are left out, and an exercise left with no rows is left out with
+  // its note.
+  var keptNotes = [];
+  exercises = exercises.filter(function (e, i) {
+    if (e && Array.isArray(e.sets)) e.sets = e.sets.filter(function (st) { return st && (st.weight || st.reps || st.time); });
+    var keep = !(e && Array.isArray(e.sets) && e.sets.length === 0);
+    if (keep) keptNotes.push(rowNotes[i] || '');
+    return keep;
+  });
+  rowNotes.length = 0; Array.prototype.push.apply(rowNotes, keptNotes);
+  if (!exercises.length) return { ok: false, message: 'A workout needs at least one exercise. Nothing was saved.' };
+  for (var i = 0; i < exercises.length; i++) {
+    var e = exercises[i];
+    if (!e || typeof e.exerciseId !== 'string' || !e.exerciseId || !Array.isArray(e.sets)) return { ok: false, message: 'This correction has a row the app can’t record. Nothing was saved.' };
+  }
+  if (!exercises.some(function (e) { return e.sets.some(function (st) { return typeof planRunSetHasRecordedPerformance === 'function' ? planRunSetHasRecordedPerformance(st) : !!st.completed; }); })) {
+    return { ok: false, message: 'A correction must keep at least one completed set. Nothing was saved.' };
+  }
+  var name = (typeof editor.name === 'string' && editor.name.trim()) ? editor.name.trim() : ((s.base.name && String(s.base.name).trim()) || 'Workout');
+  if (typeof editor.date !== 'number' || !Number.isFinite(editor.date)) return { ok: false, message: 'This correction has no valid date. Nothing was saved.' };
+  var doc = { name: name, date: editor.date, duration: wcNumOrNull(editor.duration), bodyweight: wcNumOrNull(editor.bodyweight), exercises: exercises };
+  var cur = (appDb.workouts || []).filter(function (x) { return x.id === s.workoutId; })[0];
+  var curNotes = cur && cur._wcInfo ? cur._wcInfo.rowNotes : (cur ? cur.exercises.map(function () { return ''; }) : []);
+  if (cur && wcCurrentRevisionNumber(s.workoutId) === s.baseRevision && wcIndividualContentKey(doc, rowNotes) === wcIndividualContentKey(cur, curNotes)) return { ok: false, nothingChanged: true, message: 'Nothing has changed yet.' };
+  var rev = {
+    ownerUid: uid, workoutId: s.workoutId, revisionNumber: s.baseRevision + 1, supersedesRevision: s.baseRevision,
+    recordKind: WC_IND_REVISION_KIND, operationId: wcNewOperationId(),
+    name: doc.name, date: doc.date, duration: doc.duration, bodyweight: doc.bodyweight, exercises: doc.exercises,
+    rowNotes: rowNotes, sessionBasis: []
+  };
+  // REVISION 1: the weight unit the workout was recorded in is kept exactly
+  // as version 1 has it (a record with no unit stays without one; C1 reads
+  // it as pounds). The unit can't be changed by a correction.
+  if (s.base && Object.prototype.hasOwnProperty.call(s.base, 'unit')) rev.unit = s.base.unit;
+  return { ok: true, revision: rev };
+}
+// One transaction: the revision and the head, or nothing. The same operation
+// retried after an unconfirmed attempt is recognised (never a second version).
+async function wcCommitIndividualRevision(revDoc, uid) {
+  var headRef = COL_WORKOUT_REVISION_HEADS.doc(revDoc.workoutId);
+  var revRef = COL_WORKOUT_REVISIONS.doc(wcRevisionId(revDoc.workoutId, revDoc.revisionNumber));
+  var workoutRef = COL_WORKOUTS.doc(revDoc.workoutId);
+  return fsDb.runTransaction(async function (tx) {
+    var rSnap = await tx.get(revRef);
+    if (rSnap.exists) {
+      if (rSnap.data().operationId === revDoc.operationId) return { outcome: 'alreadySaved', revisionNumber: revDoc.revisionNumber };
+      var h0 = await tx.get(headRef);
+      return { outcome: 'versionAdvanced', currentRevision: h0.exists ? h0.data().currentRevision : revDoc.revisionNumber };
+    }
+    var hSnap = await tx.get(headRef);
+    var cur = hSnap.exists ? hSnap.data().currentRevision : 1;
+    if (cur !== revDoc.supersedesRevision) return { outcome: 'versionAdvanced', currentRevision: cur };
+    var wSnap = await tx.get(workoutRef);
+    if (!wSnap.exists || !wcIsIndividualWorkout(wSnap.data()) || wSnap.data().id !== revDoc.workoutId) return { outcome: 'refused', reason: 'originalMismatch' };
+    var ts = firebase.firestore.FieldValue.serverTimestamp();
+    tx.set(revRef, Object.assign({}, revDoc, { createdAt: ts }));
+    tx.set(headRef, { ownerUid: uid, workoutId: revDoc.workoutId, currentRevision: revDoc.revisionNumber, changeCount: revDoc.revisionNumber - 1, lastOperationId: revDoc.operationId, updatedAt: ts });
+    return { outcome: 'saved', revisionNumber: revDoc.revisionNumber };
+  });
+}
 async function wcSaveCorrection(opts) {
   opts = opts || {};
   var s = wcSession;
@@ -936,6 +1102,40 @@ async function wcSaveCorrection(opts) {
   // An interrupted attempt is retried with the SAME operation, so a lost
   // reply can never create a second version.
   var rev = s.pendingRevision;
+  // REVISION 1: edits made after an unconfirmed attempt ("Keep editing") are
+  // never dropped by re-sending the old attempt. When the editor no longer
+  // matches it, the earlier attempt is resolved on the server first.
+  if (rev && !wcPendingMatchesEditor(s, rev)) {
+    s.saving = true; wcSetSavingUi(true);
+    var pr = await wcResolvePriorAttempt(s, rev);
+    s.saving = false; wcSetSavingUi(false);
+    if (wcSession !== s) return;
+    if (pr.state === 'unknown') {
+      wcExplain('Not confirmed', 'The app couldn’t check whether your earlier save went through (check your connection). Nothing new was sent. Your newer changes are kept here.', [
+        { label: 'Try again', cls: 'btn-primary', testid: 'wc-retry-btn', action: function () { wcSaveCorrection(); } },
+        { label: 'Keep editing', cls: 'btn-ghost', testid: 'wc-keep-btn', action: function () {} }
+      ]);
+      return;
+    }
+    wcSetPending(s, null);
+    if (pr.state === 'saved') {
+      // Our earlier attempt is version N. The newer edits build on it.
+      s.baseRevision = rev.revisionNumber;
+      wcDraftSaveNow();
+      if (typeof wcRenderBanner === 'function') wcRenderBanner();
+      wcExplain('Your earlier save went through', 'It was saved as version ' + rev.revisionNumber + '. The changes you made after it aren’t saved yet. Save them as version ' + (rev.revisionNumber + 1) + '?', [
+        { label: 'Save as version ' + (rev.revisionNumber + 1), cls: 'btn-primary', testid: 'wc-save-newer-btn', action: function () { wcSaveCorrection(); } },
+        { label: 'Keep editing', cls: 'btn-ghost', testid: 'wc-keep-btn', action: function () {} }
+      ]);
+      return;
+    }
+    // Never saved (or another device moved on): the old attempt is dropped
+    // and the editor's CURRENT content is saved the usual way below. The
+    // revision id is create-only, so the old attempt and this one can never
+    // both become a version.
+    wcDraftSaveNow();
+    rev = null;
+  }
   if (!rev) {
     var b = wcBuildRevision();
     if (!b.ok) { if (b.nothingChanged) showToast(b.message, 'error'); else wcExplain('Not saved', wcEsc(b.message)); return; }
@@ -957,12 +1157,12 @@ async function wcSaveCorrection(opts) {
         : '<p>A Program decision is waiting for this workout. Saving re-checks it against your corrected sets' + (pv ? '' : ' (the app couldn’t preview the result right now)') + '.</p>';
       wcExplain('Save correction?', '<p data-testid="wc-confirm-intro">Saving adds version ' + rev.revisionNumber + '.</p>' + msg +
         '<p class="wc-muted">Decisions already made, your Run’s current values and later sessions stay as they are.</p>', [
-        { label: 'Save correction', cls: 'btn-primary', testid: 'wc-confirm-save-btn', action: function () { s.pendingRevision = rev; wcDraftSaveNow(); wcSaveCorrection({ confirmed: true }); } },
+        { label: 'Save correction', cls: 'btn-primary', testid: 'wc-confirm-save-btn', action: function () { wcSetPending(s, rev); wcDraftSaveNow(); wcSaveCorrection({ confirmed: true }); } },
         { label: 'Keep editing', cls: 'btn-ghost', testid: 'wc-confirm-cancel-btn', action: function () {} }
       ]);
       return;
     }
-    s.pendingRevision = rev;
+    wcSetPending(s, rev);
     wcDraftSaveNow();
   }
   s.saving = true; wcSetSavingUi(true);
@@ -982,11 +1182,11 @@ async function wcSaveCorrection(opts) {
     if (done.length) wcExplain('Correction saved as version ' + rev.revisionNumber, wcDecisionEffectHtml(done), [{ label: 'OK', cls: 'btn-primary', testid: 'wc-result-ok-btn', action: function () {} }]);
     else showToast('Correction saved as version ' + rev.revisionNumber + '.' + (anyUnchanged ? ' The waiting decision was re-checked and stays the same.' : ''), 'success');
     // PHASE 2B: offer (never apply) a value for future Sessions.
-    if (typeof wcvAfterSave === 'function') wcvAfterSave(s.workoutId);
+    if (typeof wcvAfterSave === 'function' && !wcIsIndividualSession(s)) wcvAfterSave(s.workoutId);
     return;
   }
   if (res.outcome === 'versionAdvanced') {
-    s.pendingRevision = null; wcDraftSaveNow();
+    wcSetPending(s, null); wcDraftSaveNow();
     var w = (appDb.workouts || []).filter(function (x) { return x.id === s.workoutId; })[0];
     var draft = wcDraftRead(s.ownerUid, s.workoutId);
     wcFinish(s, false);
@@ -994,23 +1194,23 @@ async function wcSaveCorrection(opts) {
     return;
   }
   if (res.outcome === 'tooManyDecisionChanges') {
-    s.pendingRevision = null; wcDraftSaveNow();
+    wcSetPending(s, null); wcDraftSaveNow();
     wcExplain('Can’t save this correction', wcTooManyHtml(res), [{ label: 'OK', cls: 'btn-primary', testid: 'wc-ok-btn', action: function () {} }]);
     return;
   }
   if (res.outcome === 'integrityConflict' || res.outcome === 'budgetExceeded' || res.outcome === 'invalidInput') {
-    s.pendingRevision = null; wcDraftSaveNow();
+    wcSetPending(s, null); wcDraftSaveNow();
     wcExplain('Not saved', 'The waiting Program decision couldn’t be re-checked safely with this correction. Nothing was saved. Your changes are still open here.');
     return;
   }
   if (res.outcome === 'refused') {
-    s.pendingRevision = null; wcDraftSaveNow();
+    wcSetPending(s, null); wcDraftSaveNow();
     wcExplain('Not saved', res.reason === 'accountChanged' ? 'The signed-in account changed. Nothing was saved.' : 'The original workout record couldn’t be confirmed. Nothing was saved.');
     return;
   }
   // Unknown: maybe saved, maybe not. The draft keeps this exact attempt.
   var denied = res.code === 'permission-denied';
-  if (denied) { s.pendingRevision = null; wcDraftSaveNow(); }
+  if (denied) { wcSetPending(s, null); wcDraftSaveNow(); }
   wcExplain(denied ? 'Not saved' : 'Not confirmed', denied
     ? 'The database refused this correction. Nothing was saved. Your changes are still open here.'
     : 'The app couldn’t confirm the save (check your connection). Your changes are kept. “Try again” checks whether it was saved and never creates a second version.', [
@@ -1056,6 +1256,14 @@ function wcCardIndicatorHtml(w) {
 }
 function wcHistoryActionsHtml(w) {
   var wid = w.id;
+  if (wcIsIndividualWorkout(wcBaseOf(w))) {
+    // PHASE 2C: Correct replaces the ordinary in-place Edit.
+    var ibtn = wcAvailableIndividual()
+      ? '<button class="btn btn-secondary" style="flex:1;justify-content:center" data-testid="wc-correct-btn" onclick="wcOpenCorrection(\'' + wid + '\');event.stopPropagation()">' + (wcDraftExists(wid) ? 'Resume correction' : 'Correct') + '</button>'
+      : '<span style="flex:1;text-align:center;font-size:12px;color:var(--text3);align-self:center" data-testid="wc-correct-unavailable">Corrections unavailable right now</span>';
+    var idet = wcIsCorrected(w) ? '<button class="btn btn-ghost" style="flex:1;justify-content:center" data-testid="wc-details-btn" onclick="wcOpenDetails(\'' + wid + '\');event.stopPropagation()">Correction details</button>' : '';
+    return ibtn + idet;
+  }
   var label = wcDraftExists(wid) ? 'Resume Edit' : 'Edit';
   var btn = wcAvailable()
     ? '<button class="btn btn-secondary" style="flex:1;justify-content:center" data-testid="wc-correct-btn" onclick="wcOpenCorrection(\'' + wid + '\');event.stopPropagation()">' + label + '</button>'
@@ -1067,15 +1275,18 @@ function wcOpenDetails(wid) {
   var versions = wcVersionsOf(wid);
   if (versions.length < 2) return;
   var cur = versions[versions.length - 1];
-  var html = '<div data-testid="wc-details">This workout has ' + versions.length + ' versions. HISTORY and your stats use version ' + cur.n + '. Program decisions were made from version 1 (the original record) at the end of the session. A decision still waiting when a correction was saved was re-checked against the corrected version (see Program details).</div>';
+  var indiv = wcIsIndividualWorkout(versions[0].doc);
+  var html = indiv
+    ? '<div data-testid="wc-details">This workout has ' + versions.length + ' versions. HISTORY and your stats use version ' + cur.n + '. Earlier versions are kept for review and never counted.</div>'
+    : '<div data-testid="wc-details">This workout has ' + versions.length + ' versions. HISTORY and your stats use version ' + cur.n + '. Program decisions were made from version 1 (the original record) at the end of the session. A decision still waiting when a correction was saved was re-checked against the corrected version (see Program details).</div>';
   for (var i = versions.length - 1; i >= 1; i--) {
     var changes = wcDiff(versions[i - 1], versions[i]);
     html += '<div class="wc-version" data-testid="wc-version-' + versions[i].n + '"><div class="wc-version-title">Version ' + versions[i].n + ' — corrected ' + wcEsc(wcFmtDate(versions[i].at)) + '</div>' +
       (changes.length ? '<ul style="margin:4px 0 0 18px">' + changes.map(function (c) { return '<li>' + wcEsc(c) + '</li>'; }).join('') + '</ul>' : '<div style="color:var(--text3)">No recorded differences.</div>') +
       '<button class="btn btn-ghost btn-sm" style="margin-top:6px" data-testid="wc-view-version-' + versions[i - 1].n + '" onclick="wcViewVersion(\'' + wid + '\',' + versions[i - 1].n + ')">View version ' + versions[i - 1].n + (versions[i - 1].n === 1 ? ' (original)' : '') + '</button></div>';
   }
-  wcExplain('Correction details', html + (typeof wcvDetailsHtml === 'function' ? wcvDetailsHtml(wid) : ''));
-  if (typeof wcvFillDetails === 'function') wcvFillDetails(wid);
+  wcExplain('Correction details', html + (!indiv && typeof wcvDetailsHtml === 'function' ? wcvDetailsHtml(wid) : ''));
+  if (!indiv && typeof wcvFillDetails === 'function') wcvFillDetails(wid);
 }
 function wcViewVersion(wid, n) {
   var v = wcVersionsOf(wid).filter(function (x) { return x.n === n; })[0];
@@ -1099,7 +1310,9 @@ function wcViewVersion(wid, n) {
     return '<li>' + wcEsc(wcExName(b.exerciseId)) + ' ' + noun + ' — recorded by the Run: ' + wcEsc(wcBasisText(b.runRecorded)) + '; recorded for this session: ' + wcEsc(wcBasisText(b.sessionValue)) + (per ? '; sets that used a different value: ' + per : '') + '</li>';
   }).join('');
   wcExplain('Version ' + n + (n === 1 ? ' (original)' : ''), '<div data-testid="wc-version-view">' + wcEsc(v.doc.name) + ' · ' + wcEsc(wcFmtDate(v.doc.date)) + (v.doc.duration ? ' · ' + wcEsc(wcFmtDur(v.doc.duration)) : '') +
-    (v.doc.bodyweight ? ' · BW ' + wcEsc(v.doc.bodyweight) : '') + '</div>' + rows + (basis ? '<div style="margin-top:8px">Session basis:<ul style="margin:2px 0 0 18px">' + basis + '</ul></div>' : '') +
+    (v.doc.bodyweight ? ' · BW ' + wcEsc(v.doc.bodyweight) : '') + '</div>' +
+    // REVISION 1: the unit this version's weights are in (no unit recorded = pounds, C1).
+    (typeof workoutUnitLabel === 'function' ? '<div data-testid="wc-version-unit" style="font-size:12px;color:var(--text3)">Weights in ' + wcEsc(workoutUnitLabel(v.doc)) + (workoutUnitState(v.doc) === 'none' ? ' (no unit recorded)' : '') + '</div>' : '') + rows + (basis ? '<div style="margin-top:8px">Session basis:<ul style="margin:2px 0 0 18px">' + basis + '</ul></div>' : '') +
     (v.at ? '<div style="margin-top:8px;font-size:12px;color:var(--text3)">' + (n === 1 ? 'Recorded ' : 'Corrected ') + wcEsc(wcFmtDate(v.at)) + '</div>' : ''),
     [{ label: 'Back', cls: 'btn-secondary', testid: 'wc-version-back-btn', action: function () { wcOpenDetails(wid); } }, { label: 'Close', cls: 'btn-ghost', testid: 'wc-version-close-btn', action: function () {} }]);
 }
