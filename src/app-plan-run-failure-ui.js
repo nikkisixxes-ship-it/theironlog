@@ -44,7 +44,8 @@ function planRunFailureUiContainer() { return document.getElementById('page-run-
 // (each records its Session) -- the Run's remaining list is added by the read.
 function planRunFailureUiKnownOccurrenceIds(planRunId) {
   var ids = [];
-  ((typeof appDb !== 'undefined' && appDb && appDb.workouts) || []).forEach(function (w) {
+  // WORKOUT DELETION: every record, deleted ones too (deleting never changes the Run).
+  ((typeof appDb !== 'undefined' && appDb && (appDb.workoutRecords || appDb.workouts)) || []).forEach(function (w) {
     if (w && w.planRunId === planRunId && typeof w.planOccurrenceId === 'string' && ids.indexOf(w.planOccurrenceId) === -1) ids.push(w.planOccurrenceId);
   });
   return ids;
@@ -1001,7 +1002,7 @@ function planRunFailureUiHistoryEnabled() {
 var planRunFailureUiHistoryEpoch = {};
 function planRunFailureUiHistoryFill(wid, containerEl) {
   if (!planRunFailureUiHistoryEnabled()) return;
-  var w = ((typeof appDb !== 'undefined' && appDb.workouts) || []).filter(function (x) { return x.id === wid; })[0];
+  var w = ((typeof appDb !== 'undefined' && (appDb.workoutRecords || appDb.workouts)) || []).filter(function (x) { return x.id === wid; })[0];
   var box = containerEl && containerEl.querySelector('[data-hist-prog]');
   if (!w || !box || !w.planRunId || !w.planOccurrenceId) return;
   // Fill only the section's body: the "Program details" toggle (and so

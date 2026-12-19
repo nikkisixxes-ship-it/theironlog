@@ -28,7 +28,8 @@ const persistenceReady = fsDb.enablePersistence({ synchronizeTabs: true })
 let COL_WORKOUTS, COL_PROGRAMS, COL_CUSTOM_EX, COL_META, COL_EX_NOTES,
     COL_IMPORTED_SETS, COL_EX_VIDEOS, COL_EX_OVERRIDES,
     COL_EX_COLLECTIONS, COL_EX_COLLECTION_MEMBERSHIP,
-    COL_WORKOUT_REVISIONS, COL_WORKOUT_REVISION_HEADS;
+    COL_WORKOUT_REVISIONS, COL_WORKOUT_REVISION_HEADS,
+    COL_WORKOUT_DELETION_EVENTS, COL_WORKOUT_DELETION_HEADS;
 let firestoreListeners = [];
 
 function initCollections(uid) {
@@ -54,6 +55,11 @@ function initCollections(uid) {
   // head. Written only together, in one transaction (wcCommitRevision).
   COL_WORKOUT_REVISIONS      = base.collection('workoutRevisions');
   COL_WORKOUT_REVISION_HEADS = base.collection('workoutRevisionHeads');
+  // WORKOUT DELETION (workout-deletions.js): create-only delete/restore events
+  // and each workout's current deletion state. Written only together, in one
+  // transaction. The workout record and its versions are never removed.
+  COL_WORKOUT_DELETION_EVENTS = base.collection('workoutDeletionEvents');
+  COL_WORKOUT_DELETION_HEADS  = base.collection('workoutDeletionHeads');
 
   // Slice 2 (Canonical PLAN Persistence Handles and Disabled Writer Gate,
   // Draft 0.1, §9): initialize the canonical reference registry from this
@@ -67,7 +73,9 @@ function initCollections(uid) {
 function fsSet(col, id, data)   { col.doc(id).set(data).catch(e => console.error(e)); }
 function fsDel(col, id)         { col.doc(id).delete().catch(e => console.error(e)); }
 function fsSaveWorkout(w)       { fsSet(COL_WORKOUTS,  w.id, w); }
-function fsDelWorkout(id)       { fsDel(COL_WORKOUTS,  id); }
+// WORKOUT DELETION: workouts are never permanently deleted any more (a
+// workout is marked deleted and can be restored; workout-deletions.js).
+function fsDelWorkout(id)       { console.warn('[IRON LOG] permanent workout deletion is retired; use wdDeleteWorkout'); }
 function fsSaveProgram(p)       { fsSet(COL_PROGRAMS,  p.id, p); }
 function fsDelProgram(id)       { fsDel(COL_PROGRAMS,  id); }
 function fsSaveCustomEx(ex)     { fsSet(COL_CUSTOM_EX, ex.id, ex); }

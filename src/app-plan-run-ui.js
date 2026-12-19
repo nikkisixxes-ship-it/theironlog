@@ -272,7 +272,8 @@ function planRunUiDeferForPreview(last) {
 // Was the workout a decision came from edited in HISTORY (a later version)?
 function planRunUiDecisionFromCorrectedWorkout(d) {
   if (!d || !d.workoutId || typeof appDb === 'undefined' || !appDb || !Array.isArray(appDb.workouts) || typeof wcIsCorrected !== 'function') return false;
-  var w = appDb.workouts.filter(function (x) { return x && x.id === d.workoutId; })[0];
+  // WORKOUT DELETION: every record, deleted ones too.
+  var w = (appDb.workoutRecords || appDb.workouts).filter(function (x) { return x && x.id === d.workoutId; })[0];
   return !!(w && wcIsCorrected(w));
 }
 
@@ -2094,7 +2095,7 @@ function planRunChoiceUiHistoryFill(wid, containerEl) {
   if (!planRunChoiceUiAvailable() || !containerEl) return;
   var origin = planRunChoiceUiOriginOf(containerEl);
   if (!origin) return;
-  var w = ((typeof appDb !== 'undefined' && appDb.workouts) || []).filter(function (x) { return x.id === wid; })[0];
+  var w = ((typeof appDb !== 'undefined' && (appDb.workoutRecords || appDb.workouts)) || []).filter(function (x) { return x.id === wid; })[0];
   var box = containerEl.querySelector('[data-hist-prog]');
   if (!w || !w.planRunId || !w.planOccurrenceId || !box) return;
   var uidNow = planRunUiCurrentUid(), tries = 0;

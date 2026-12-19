@@ -392,6 +392,9 @@ auth.onAuthStateChanged(async user => {
   // silently inherit the previous account's in-memory unit/formula.
   appDb.unit = 'lbs';
   appDb.e1rmFormula = 'epley';
+  // WORKOUT DELETION: workoutListsRebuild merges appDb.workouts into the
+  // records, so neither list may carry the previous account's workouts.
+  appDb.workouts = []; appDb.workoutRecords = [];
 
   if (!user) {
     document.getElementById('loading-screen').style.display = 'none';
@@ -468,10 +471,27 @@ auth.onAuthStateChanged(async user => {
 // the caller shows the existing load-error screen) if any listener's very first
 // snapshot fails. A later error, for a dataset that already loaded successfully
 // once, is logged but never discards the already-loaded data.
+// WORKOUT DELETION + CORRECTIONS: re-derive both workout lists. A workout
+// this device just saved can be in appDb.workouts before the listener has
+// delivered it; it is kept (merged into the records), never dropped.
+function workoutListsRebuild() {
+  const recs = (appDb.workoutRecords || []).slice(), have = new Set(recs.map(w => w.id));
+  (appDb.workouts || []).forEach(w => { if (w && !have.has(w.id)) { recs.push(w); have.add(w.id); } });
+  appDb.workoutRecords = (typeof wcApplyToList === 'function' ? wcApplyToList(recs) : recs).sort((a,b) => b.date - a.date);
+  appDb.workouts = typeof wdVisibleList === 'function' ? wdVisibleList(appDb.workoutRecords) : appDb.workoutRecords.slice();
+  statsInvalidate();
+  // R2: an open Deleted workouts screen follows the same change.
+  if (typeof wdRefreshDeletedList === 'function') wdRefreshDeletedList();
+  if (appReady) {
+    const pg = activePage();
+    if (pg === 'page-home') renderHome();
+    if (pg === 'page-history' && importedSetsLoaded) renderHistory();
+  }
+}
 function setupListeners(mySession) {
   // RUN WORKOUT CORRECTIONS: 'workoutCorrections' (revisions + heads) settles
   // on its first snapshots, or at once if unavailable -- it never fails the load.
-  const datasetKeys = ['workouts','programs','customExercises','exerciseCollections','exerciseNotes','exerciseVideos','exOverrides','workoutCorrections'];
+  const datasetKeys = ['workouts','programs','customExercises','exerciseCollections','exerciseNotes','exerciseVideos','exOverrides','workoutCorrections','workoutDeletions'];
   const settled  = {};
   const resolvers = {};
   const firstSnapshotPromises = datasetKeys.map(key => new Promise((resolve, reject) => { resolvers[key] = { resolve, reject }; }));
@@ -493,7 +513,11 @@ function setupListeners(mySession) {
     // RUN WORKOUT CORRECTIONS: each Run workout is shown as its latest
     // complete version (workout-corrections.js); every reader of
     // appDb.workouts follows it.
-    appDb.workouts = (typeof wcApplyToList === 'function' ? wcApplyToList(snap.docs.map(d => d.data())) : snap.docs.map(d => d.data())).sort((a,b) => b.date - a.date);
+    // WORKOUT DELETION: every record is kept in appDb.workoutRecords;
+    // appDb.workouts (what HISTORY, stats, PRs and exports read) leaves out
+    // the deleted ones (workout-deletions.js).
+    appDb.workoutRecords = (typeof wcApplyToList === 'function' ? wcApplyToList(snap.docs.map(d => d.data())) : snap.docs.map(d => d.data())).sort((a,b) => b.date - a.date);
+    appDb.workouts = typeof wdVisibleList === 'function' ? wdVisibleList(appDb.workoutRecords) : appDb.workoutRecords.slice();
     const isFirst = !settled.workouts;
     if (isFirst) firstSuccess('workouts', snap.docs.length, snap.metadata.fromCache);
     if (appReady) {
@@ -515,14 +539,22 @@ function setupListeners(mySession) {
   if (typeof wcAttachListeners !== 'function') firstSuccess('workoutCorrections', 0, false);
   else wcAttachListeners(mySession, () => firstSuccess('workoutCorrections', 0, false), () => {
     if (mySession !== initSession) return;
-    appDb.workouts = wcApplyToList(appDb.workouts).sort((a,b) => b.date - a.date);
-    statsInvalidate();
-    if (appReady) {
-      const pg = activePage();
-      if (pg === 'page-home') renderHome();
-      if (pg === 'page-history' && importedSetsLoaded) renderHistory();
-    }
+    workoutListsRebuild();
   }).forEach(u => firestoreListeners.push(u));
+
+  // WORKOUT DELETION: each workout's deletion state. A change re-derives
+  // appDb.workouts from appDb.workoutRecords and refreshes what is showing.
+  // R1: start-up doesn't wait for it. Until the server confirms the state,
+  // every workout is shown with a warning and Delete/Restore are off
+  // (Decision 3), so there is nothing to wait for; the lists update when the
+  // state arrives (and a stalled listener can't hold the app at loading).
+  if (typeof wdAttachListeners === 'function') wdAttachListeners(mySession, () => {
+    if (mySession === initSession) workoutListsRebuild();
+  }, () => {
+    if (mySession !== initSession) return;
+    workoutListsRebuild();
+  }).forEach(u => firestoreListeners.push(u));
+  firstSuccess('workoutDeletions', 0, false);
 
   // PHASE A CORRECTION, FINDING 3 -- legacy `programs` snapshot listener.
   firestoreListeners.push(COL_PROGRAMS.onSnapshot(snap => {
@@ -4570,10 +4602,10 @@ function renderHistory() { statsInvalidate(); renderHistoryStats(); historyShown
 function renderHistoryList() {
   statsInvalidate();
   const wks = [...appDb.workouts]; const list = document.getElementById('history-list');
-  if (!wks.length) { list.innerHTML = '<div class="empty-state"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><polyline points="12 8 12 12 14 14"/><path d="M3.05 11a9 9 0 1 0 .5-4"/></svg><h3>No Workouts Found</h3><p>Start logging to see history here</p></div>'; return; }
+  if (!wks.length) { list.innerHTML = '<div class="empty-state"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><polyline points="12 8 12 12 14 14"/><path d="M3.05 11a9 9 0 1 0 .5-4"/></svg><h3>No Workouts Found</h3><p>Start logging to see history here</p></div>' + (typeof wdHistoryFooterHtml === 'function' ? wdHistoryFooterHtml() : ''); return; }
   const visible = wks.slice(0, historyShown);
   const showMoreBtn = wks.length > historyShown ? `<div style="padding:16px;text-align:center"><button class="btn btn-secondary" onclick="showMoreHistory()">Show More</button></div>` : '';
-  list.innerHTML = visible.map(w => workoutHistoryCard(w)).join('') + showMoreBtn;
+  list.innerHTML = visible.map(w => workoutHistoryCard(w)).join('') + showMoreBtn + (typeof wdHistoryFooterHtml === 'function' ? wdHistoryFooterHtml() : '');
 }
 function showMoreHistory() { historyShown += historyPageSize; renderHistoryList(); }
 
@@ -4802,7 +4834,7 @@ function buildRecentExpandedHtml(wid) {
       + `<button type="button" class="hist-prog-toggle" data-testid="hist-prog-toggle" aria-expanded="false" aria-controls="hist-prog-body-${wid}" onclick="histProgToggle(this, event)">`
       + `<span class="hist-prog-toggle-label">Program details</span><span class="hist-prog-chev" aria-hidden="true">&rsaquo;</span></button>`
       + `<div class="hist-prog-body" id="hist-prog-body-${wid}" data-hist-prog-body data-testid="hist-prog-body" hidden><div class="fr-muted">Loading…</div></div></div>` : '';
-  return `<div class="recent-expanded-inner"><div class="recent-ex-list">${exercisesHtml}</div>${progPanel}<div class="recent-expanded-actions">${editOrNotice}<button class="btn btn-secondary" style="flex:1;justify-content:center" onclick="openCopyModal('${wid}');event.stopPropagation()">Export</button></div></div>`;
+  return `<div class="recent-expanded-inner"><div class="recent-ex-list">${exercisesHtml}</div>${progPanel}<div class="recent-expanded-actions">${editOrNotice}<button class="btn btn-secondary" style="flex:1;justify-content:center" onclick="openCopyModal('${wid}');event.stopPropagation()">Export</button>${typeof wdDeleteButtonHtml === 'function' ? wdDeleteButtonHtml(w) : ''}</div></div>`;
 }
 function openExpandedVideosModal(wid, exIdx) {
   const w = appDb.workouts.find(x => x.id === wid); if (!w) return;
@@ -4848,11 +4880,9 @@ function editHistoricalWorkout(wid) {
   const timerEl = document.getElementById('log-timer-display'); if (timerEl) { timerEl.textContent = w.duration ? fmtDuration(w.duration) : '0:00'; timerEl.style.opacity = '0.5'; timerEl.style.pointerEvents = 'none'; }
   document.getElementById('active-bar').classList.remove('visible'); renderWorkoutExercises(); showPage('page-log');
 }
-function deleteWorkout(id) {
-  const w = appDb.workouts.find(x => x.id === id);
-  if (w && w.recordKind === 'canonicalWorkout') { showToast('This session was completed through a Program Run and cannot be deleted here.', 'error'); return; }
-  confirm2('Delete Workout','Permanently delete this workout log?', () => { appDb.workouts = appDb.workouts.filter(w=>w.id!==id); fsDelWorkout(id); renderHistory(); showToast('Workout deleted'); });
-}
+// WORKOUT DELETION: the old permanent delete (no button has called it since
+// June 2026) is replaced by the reversible workflow in workout-deletions.js.
+function deleteWorkout(id) { if (typeof wdStartDelete === 'function') wdStartDelete(id); }
 
 // ==================== ADD EXERCISE TO WORKOUT ====================
 function addExToWorkout(exId) {

@@ -3110,7 +3110,9 @@
       return {
         workout: 'users/' + ownerUid + '/workouts/' + workoutId,
         head: 'users/' + ownerUid + '/workoutRevisionHeads/' + workoutId,
-        revision: 'users/' + ownerUid + '/workoutRevisions/' + workoutId + '_r' + n
+        revision: 'users/' + ownerUid + '/workoutRevisions/' + workoutId + '_r' + n,
+        // WORKOUT DELETION: a deleted workout takes no new version.
+        deletion: 'users/' + ownerUid + '/workoutDeletionHeads/' + workoutId
       };
     }
     var CR_IDENTITY_KEYS = ['planRunId', 'planOccurrenceId', 'planTemplateId', 'headRevisionId', 'planMicrocycleId', 'planSessionId', 'completionState'];
@@ -3396,6 +3398,8 @@
           var hSnap = await get(P.head);
           var cur = hSnap.exists ? hSnap.data.currentRevision : 1;
           if (cur !== rev.supersedesRevision) return { outcome: 'versionAdvanced', currentRevision: cur };
+          var dSnap = await get(P.deletion);
+          if (dSnap.exists && dSnap.data && dSnap.data.deleted === true) return { outcome: 'workoutDeleted' };
           var wSnap = await get(P.workout);
           if (!wSnap.exists || !crIdentityMatches(rev, wSnap.data)) return { outcome: 'refused', reason: 'originalMismatch' };
           // Decisions: re-planned here, on what this transaction read.

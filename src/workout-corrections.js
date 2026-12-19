@@ -297,6 +297,7 @@ async function wcCommitRevision(revDoc) {
     var hSnap = await tx.get(headRef);
     var cur = hSnap.exists ? hSnap.data().currentRevision : 1;
     if (cur !== revDoc.supersedesRevision) return { outcome: 'versionAdvanced', currentRevision: cur };
+    if (typeof COL_WORKOUT_DELETION_HEADS !== 'undefined' && COL_WORKOUT_DELETION_HEADS) { var dSnap = await tx.get(COL_WORKOUT_DELETION_HEADS.doc(revDoc.workoutId)); if (dSnap.exists && dSnap.data().deleted === true) return { outcome: 'workoutDeleted' }; }
     var wSnap = await tx.get(workoutRef);
     if (!wSnap.exists || !wcIsRunWorkout(wSnap.data()) || !wcIdentityMatches(revDoc, wSnap.data())) return { outcome: 'refused', reason: 'originalMismatch' };
     var ts = firebase.firestore.FieldValue.serverTimestamp();
@@ -440,7 +441,10 @@ function wcCloseOverlay() { var old = document.getElementById('wc-overlay'); if 
 var wcOpening = false;
 async function wcOpenCorrection(wid) {
   if (wcOpening) return;
+  // WORKOUT DELETION: a deleted workout can't be corrected until it is restored.
+  if (typeof wdIsDeleted === 'function' && wdIsDeleted(wid)) { wcExplain('Workout deleted', 'This workout is deleted. Restore it from Deleted workouts in HISTORY before correcting it.'); return; }
   var w = (appDb.workouts || []).filter(function (x) { return x.id === wid; })[0];
+  if (!w) return;
   var individual = wcIsIndividualWorkout(wcBaseOf(w));
   if (!wcIsRunWorkout(w) && !individual) return;
   var uid = wcUid();
@@ -1087,6 +1091,7 @@ async function wcCommitIndividualRevision(revDoc, uid) {
     var hSnap = await tx.get(headRef);
     var cur = hSnap.exists ? hSnap.data().currentRevision : 1;
     if (cur !== revDoc.supersedesRevision) return { outcome: 'versionAdvanced', currentRevision: cur };
+    if (typeof COL_WORKOUT_DELETION_HEADS !== 'undefined' && COL_WORKOUT_DELETION_HEADS) { var dSnap = await tx.get(COL_WORKOUT_DELETION_HEADS.doc(revDoc.workoutId)); if (dSnap.exists && dSnap.data().deleted === true) return { outcome: 'workoutDeleted' }; }
     var wSnap = await tx.get(workoutRef);
     if (!wSnap.exists || !wcIsIndividualWorkout(wSnap.data()) || wSnap.data().id !== revDoc.workoutId) return { outcome: 'refused', reason: 'originalMismatch' };
     var ts = firebase.firestore.FieldValue.serverTimestamp();
@@ -1165,6 +1170,7 @@ async function wcSaveCorrection(opts) {
     wcSetPending(s, rev);
     wcDraftSaveNow();
   }
+  if (typeof wdIsDeleted === 'function' && wdIsDeleted(s.workoutId)) { wcDeletedDuringCorrection(s); return; }
   s.saving = true; wcSetSavingUi(true);
   var res;
   try { res = await wcCommitRevision(rev); }
@@ -1185,6 +1191,7 @@ async function wcSaveCorrection(opts) {
     if (typeof wcvAfterSave === 'function' && !wcIsIndividualSession(s)) wcvAfterSave(s.workoutId);
     return;
   }
+  if (res.outcome === 'workoutDeleted') { wcDeletedDuringCorrection(s); return; }
   if (res.outcome === 'versionAdvanced') {
     wcSetPending(s, null); wcDraftSaveNow();
     var w = (appDb.workouts || []).filter(function (x) { return x.id === s.workoutId; })[0];
@@ -1217,6 +1224,14 @@ async function wcSaveCorrection(opts) {
     { label: denied ? 'OK' : 'Try again', cls: 'btn-primary', testid: denied ? 'wc-ok-btn' : 'wc-retry-btn', action: function () { if (!denied) wcSaveCorrection(); } },
     { label: 'Keep editing', cls: 'btn-ghost', testid: 'wc-keep-btn', action: function () {} }
   ]);
+}
+// WORKOUT DELETION: the workout was deleted (on another device) while this
+// correction was open. Nothing is saved; the draft keeps the changes (and any
+// unconfirmed attempt) for "Resume correction" after the workout is restored.
+function wcDeletedDuringCorrection(s) {
+  wcDraftSaveNow();
+  wcFinish(s, false);
+  wcExplain('Workout deleted', 'This workout was deleted (on another device) while you were correcting it, so the correction wasn’t saved. Your changes are kept: restore the workout from Deleted workouts in HISTORY, then choose Resume correction.');
 }
 function wcSetSavingUi(on) { var b = document.getElementById('log-finish-btn'); if (b) { b.disabled = !!on; b.textContent = on ? 'Saving…' : (wcActive() ? 'Save Correction' : 'Finish Workout'); } }
 // Leaves correction mode: after a save (draft cleared) or a confirmed Cancel.
