@@ -29,7 +29,8 @@ let COL_WORKOUTS, COL_PROGRAMS, COL_CUSTOM_EX, COL_META, COL_EX_NOTES,
     COL_IMPORTED_SETS, COL_EX_VIDEOS, COL_EX_OVERRIDES,
     COL_EX_COLLECTIONS, COL_EX_COLLECTION_MEMBERSHIP,
     COL_WORKOUT_REVISIONS, COL_WORKOUT_REVISION_HEADS,
-    COL_WORKOUT_DELETION_EVENTS, COL_WORKOUT_DELETION_HEADS;
+    COL_WORKOUT_DELETION_EVENTS, COL_WORKOUT_DELETION_HEADS,
+    COL_TEMPLATE_ARCHIVE_EVENTS, COL_TEMPLATE_ARCHIVE_HEADS;
 let firestoreListeners = [];
 
 function initCollections(uid) {
@@ -60,6 +61,12 @@ function initCollections(uid) {
   // transaction. The workout record and its versions are never removed.
   COL_WORKOUT_DELETION_EVENTS = base.collection('workoutDeletionEvents');
   COL_WORKOUT_DELETION_HEADS  = base.collection('workoutDeletionHeads');
+  // TEMPLATE ARCHIVAL (template-archive.js): create-only archive/unarchive
+  // events and each Program Template's current archive state. Written only
+  // together, in one transaction. The Template and its revisions are never
+  // changed by archiving.
+  COL_TEMPLATE_ARCHIVE_EVENTS = base.collection('planTemplateArchiveEvents');
+  COL_TEMPLATE_ARCHIVE_HEADS  = base.collection('planTemplateArchiveHeads');
 
   // Slice 2 (Canonical PLAN Persistence Handles and Disabled Writer Gate,
   // Draft 0.1, §9): initialize the canonical reference registry from this
@@ -1364,7 +1371,7 @@ const fsPlanPersistence = (function () {
     return freezeDocsContainer(docsAccumulator);
   }
 
-  async function runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn) {
+  async function runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn, archiveHeadRefFn) {
     var docs = await readPlannedDocs(function (ref) { return transaction.get(ref); }, plan);
 
     var writePlanResult;
@@ -1390,6 +1397,21 @@ const fsPlanPersistence = (function () {
 
     if (writePlanResult.result !== 'committed') {
       throw new CanonicalPlanCommitIntegrityError('planBuildTemplateCommitWrites returned an unrecognized result kind: ' + writePlanResult.result);
+    }
+
+    // TEMPLATE ARCHIVAL: an archived Template takes no new revision. Read in
+    // THIS transaction (so an Archive committed meanwhile makes it re-run and
+    // see it), and only for a save that would write: a retry of a save that
+    // already landed before the Template was archived still reports it saved.
+    if (typeof archiveHeadRefFn === 'function' && !plan.pkg.readPlan.templateSubjectRef.expectedAbsent) {
+      var archiveRef = archiveHeadRefFn(plan.ownerUid, plan.pkg.intent.templateId);
+      if (archiveRef) {
+        var archiveSnap = await transaction.get(archiveRef);
+        var archiveData = archiveSnap && archiveSnap.exists ? (typeof archiveSnap.data === 'function' ? archiveSnap.data() : archiveSnap.data) : null;
+        if (archiveData && archiveData.archived === true) {
+          throw new CanonicalPlanCommitBlockedError('templateArchived', { templateId: plan.pkg.intent.templateId, archiveStateNumber: archiveData.stateNumber });
+        }
+      }
     }
 
     var releasedWrites = writePlanResult.writes;
@@ -1482,6 +1504,7 @@ const fsPlanPersistence = (function () {
     var isPlanCommitBlockedErrorFn = deps.isPlanCommitBlockedError;
     var afterSuccessObserverFn = deps.afterSuccessObserver;
     var getDocumentFn = deps.getDocument;   // R2 (C6), optional
+    var archiveHeadRefFn = deps.getArchiveHeadRef;   // TEMPLATE ARCHIVAL, optional
 
     if (typeof runTransactionFn !== 'function') throw new Error('buildCanonicalCommitExecutor: deps.runTransaction must be a function');
     if (typeof serverTimestampFn !== 'function') throw new Error('buildCanonicalCommitExecutor: deps.serverTimestamp must be a function');
@@ -1578,10 +1601,27 @@ const fsPlanPersistence = (function () {
       var outcome;
       try {
         outcome = await runTransactionFn(function (transaction) {
-          return runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn);
+          return runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn, archiveHeadRefFn);
         });
       } catch (err) {
         var classified = classifyTransactionFailure(err);
+        // TEMPLATE ARCHIVAL: a rules refusal because the Template is archived
+        // (archived between this save's read and its commit) is reported as
+        // that conflict, from the server's own archive state.
+        if (classified instanceof CanonicalPlanCommitAuthorizationError && classified.sdkCode === 'permission-denied' &&
+            !classified.accountChangedBeforeWrite && typeof archiveHeadRefFn === 'function' && typeof getDocumentFn === 'function' &&
+            !plan.pkg.readPlan.templateSubjectRef.expectedAbsent && getCurrentUidFn() === plan.ownerUid) {
+          var archivedNow = null, archivedStateNow = null;
+          try {
+            var aSnap = await getDocumentFn(archiveHeadRefFn(plan.ownerUid, plan.pkg.intent.templateId));
+            var aData = aSnap && aSnap.exists ? (typeof aSnap.data === 'function' ? aSnap.data() : aSnap.data) : null;
+            archivedNow = !!(aData && aData.archived === true);
+            archivedStateNow = (aData && typeof aData.stateNumber === 'number') ? aData.stateNumber : null;
+          } catch (aErr) { archivedNow = null; }
+          // The archive state the server holds now (it refused this save): its
+          // number lets the editor tell a LATER unarchive from an older report.
+          if (archivedNow === true) throw new CanonicalPlanCommitBlockedError('templateArchived', { templateId: plan.pkg.intent.templateId, evidence: 'afterPermissionDenied', archiveStateNumber: archivedStateNow });
+        }
         // R2: with the counter rule, a save that lost a race to another save
         // can be refused by the rules (permission-denied) instead of making
         // the SDK re-run the transaction. That refusal alone does not say
@@ -2931,6 +2971,8 @@ const fsPlanPersistence = (function () {
       getCurrentUid: function () { return (auth.currentUser && auth.currentUser.uid) || null; },
       // R2 (C6): the one post-acknowledgement gateway read, from the server.
       getDocument: function (ref) { return ref.get({ source: 'server' }); },
+      // TEMPLATE ARCHIVAL: the Template's archive state, read in the save.
+      getArchiveHeadRef: function (ownerUid, templateId) { return fsDb.collection('users').doc(ownerUid).collection('planTemplateArchiveHeads').doc(templateId); },
       planBuildTemplateCommitWrites: planBuildTemplateCommitWrites,
       isPlanCommitBlockedError: function (e) { return e instanceof PlanCommitBlockedError; }
     };

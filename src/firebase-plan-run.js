@@ -391,6 +391,16 @@
             }
           }
 
+          // TEMPLATE ARCHIVAL: an archived Template starts no new Run, whether
+          // the screen opened the current version or a pinned one. Read in
+          // THIS transaction, so an Archive that commits first is always seen
+          // (the transaction re-runs). Checked only for a genuinely new Start:
+          // a retry of a Start that already committed is reported above.
+          var archiveSnap = await tx.get('users/' + pkg.ownerUid + '/planTemplateArchiveHeads/' + pkg.planTemplateId);
+          if (archiveSnap.exists && archiveSnap.data && archiveSnap.data.archived === true) {
+            return { outcome: 'templateArchived', archiveStateNumber: archiveSnap.data.stateNumber };
+          }
+
           // Legal, genuinely new Start. Build every write BEFORE issuing any
           // of them (no partial-write risk on a later, hypothetical check).
           var now = deps.timestamp();

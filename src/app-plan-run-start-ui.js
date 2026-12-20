@@ -453,6 +453,7 @@ function planRunStartHandleClick(event) {
   var action = btn.getAttribute('data-planrun-start-action');
   var ruleId = btn.getAttribute('data-planrun-start-rule-id');
   if (action === 'close') planRunStartClose();
+  else if (action === 'back-to-programs') { planRunStartClose(); if (typeof showPage === 'function') showPage('page-programs'); }
   else if (action === 'use-suggestion') planRunStartHandleUseSuggestion(ruleId);
   else if (action === 'submit') planRunStartSubmit();
   else if (action === 'retry') planRunStartRetry();
@@ -511,6 +512,13 @@ function planRunStartOpen(templateId, ctxOverride) {
     return Promise.resolve({ outcome: 'error', reason: 'noAuthenticatedUser' });
   }
   var expectedUid = ctx.ownerUid;
+  // TEMPLATE ARCHIVAL: a Template this device knows is archived opens no
+  // Start screen (the Start transaction checks the server's state too).
+  if (typeof taIsArchived === 'function' && taIsArchived(templateId)) {
+    planRunStartState = { phase: 'archived', epoch: epoch, ctx: ctx, templateId: templateId, ownerUid: ctx.ownerUid };
+    planRunStartRender();
+    return Promise.resolve({ outcome: 'templateArchived' });
+  }
   planRunStartState = { phase: 'loadingProfile', epoch: epoch, ctx: ctx, templateId: templateId, ownerUid: ctx.ownerUid };
   planRunStartRender();
 
@@ -972,6 +980,14 @@ function planRunStartApplyStartOutcome(st, pkg, planRunId, operationId, epoch, e
     planRunStartGoToTrainAndRefresh();
     return;
   }
+  if (result && result.outcome === 'templateArchived') {
+    // TEMPLATE ARCHIVAL: the server says this Template is archived. Nothing
+    // was created, so this is a final answer for this screen (no Retry).
+    st.submitting = false;
+    st.phase = 'archived';
+    planRunStartRender();
+    return;
+  }
   if (result && result.outcome === 'alreadyRunning') {
     st.submitting = false;
     st.phase = 'alreadyRunning';
@@ -992,6 +1008,21 @@ function planRunStartApplyStartOutcome(st, pkg, planRunId, operationId, epoch, e
   // Any other/malformed shape from the persistence layer is treated exactly
   // like a thrown failure -- uncertain, never a false success.
   planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid, startContext);
+}
+
+// TEMPLATE ARCHIVAL: called when the archive state changes. An open Start
+// screen that is not sending anything moves to the archived message as soon
+// as this device learns (from the server) that the Template was archived.
+// A Start already being sent is decided by its own transaction.
+function planRunStartOnArchiveChange() {
+  var st = planRunStartState;
+  if (!st || st.submitting || !st.templateId) return;
+  if (st.phase !== 'confirmingValues' && st.phase !== 'changedOnAnotherDevice' && st.phase !== 'loadingProfile') return;
+  if (typeof taIsArchived !== 'function' || typeof taConfirmed !== 'function' || !taConfirmed() || !taIsArchived(st.templateId)) return;
+  if (st.readTimeoutHandle) clearTimeout(st.readTimeoutHandle);
+  planRunStartEpoch++;
+  planRunStartState = { phase: 'archived', epoch: planRunStartEpoch, ctx: st.ctx, templateId: st.templateId, ownerUid: st.ownerUid };
+  planRunStartRender();
 }
 
 function planRunStartEnterUncertain(st, pkg, planRunId, operationId, epoch, expectedUid, startContext) {
@@ -1272,6 +1303,10 @@ function planRunStartRender() {
     // and-reopen recovery readError relies on.
     html += '<div data-testid="start-read-timed-out" style="padding:8px;border-radius:6px;background:#ffe;color:#740">This is taking longer than expected. We couldn’t confirm this Program’s details. Nothing was started.</div>';
     html += '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-start" data-testid="start-retry-read-btn" data-planrun-start-action="retry-read">Retry</button></div>';
+  } else if (st.phase === 'archived') {
+    // TEMPLATE ARCHIVAL
+    html += '<div data-testid="start-archived" style="padding:8px;border-radius:6px;background:#ffe;color:#740">This Program Template is archived, so a new Run can’t be started from it. Nothing was started. To use it again, unarchive it from Archived Templates in PLAN. Runs already started from it continue in TRAIN.</div>';
+    html += '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="start-close-btn" data-planrun-start-action="back-to-programs">Back to Programs</button></div>';
   } else if (st.phase === 'ineligible') {
     html += '<div data-testid="start-ineligible" style="color:var(--text2)">' + escapeHtml(planRunStartIneligibleMessage(st)) + '</div>';
   } else if (st.phase === 'changedOnAnotherDevice') {

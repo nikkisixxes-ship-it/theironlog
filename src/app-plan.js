@@ -14266,6 +14266,11 @@ async function planCanonicalEditorHandleStagedRefresh() {
 
 // R2: plain-language refusals for the save conflicts a person can meet.
 function planCanonicalEditorConflictMessage(blockReason) {
+  // TEMPLATE ARCHIVAL: the Template was archived (here or on another device)
+  // after it was opened. Nothing is written; the draft stays on screen.
+  if (blockReason === 'templateArchived') {
+    return 'Not saved: this Program Template was archived after you opened it, and an archived Template can’t be changed. Nothing was saved, and your changes are still here. Unarchive it to save them (Unarchive Template, below), or leave without saving.';
+  }
   if (blockReason === 'staleTemplateHead' || blockReason === 'staleTemplateSequence') {
     return 'Not saved: this program was changed on another device after you opened it. Nothing was saved, and your changes are still here. Use Open the Latest Version to see the other change (it replaces your unsaved changes, after asking).';
   }
@@ -15789,6 +15794,12 @@ function planCanonicalEditorRender() {
   // UNSAVED-CHANGES PROMPT: a newly opened/replaced draft becomes the
   // clean baseline the first time it is shown.
   planUiDraftSyncBaseline(planCanonicalEditorState);
+  // TEMPLATE ARCHIVAL (revision 2): a "Not saved ... archived" conflict is
+  // cleared only once this Template is known to have been unarchived AFTER
+  // the archive state that refused the save (template-archive.js). Checked
+  // on every draw, so a save reply that arrives after an Unarchive is also
+  // reconciled. The draft is never touched.
+  if (typeof taReconcileEditorConflict === 'function') taReconcileEditorConflict(planCanonicalEditorState);
   var root = document.getElementById(PLAN_CANONICAL_EDITOR_CONTAINER_ID);
   if (!root) {
     root = document.createElement('div');
@@ -15853,9 +15864,31 @@ function planCanonicalEditorRender() {
       var alreadyExplained = st.outcome && (st.outcome.savedButReopenFailed || st.outcome.needsReopen);
       recoveryActionsHtml = (alreadyExplained ? '' : '<div class="pl-status pl-status-warn" data-testid="reopen-needed-notice">This program was saved, but this device could not refresh it. Reopen the last saved version before saving again.</div>') +
         '<div class="pl-actions"><button type="button" class="pl-btn' + (stagedOfferHtml ? '' : ' pl-btn-accent') + '" data-testid="reopen-last-saved-btn" onclick="planUiReopenLastSaved()">Reopen Last Saved</button></div>';
+    } else if (st.outcome && st.outcome.status === 'conflict' && st.outcome.error && st.outcome.error.blockReason === 'templateArchived') {
+      recoveryActionsHtml = '';   // TEMPLATE ARCHIVAL: the archived notice below offers Unarchive Template
     } else if (st.outcome && st.outcome.status === 'conflict' && st.outcome.error && planCanonicalEditorConflictMessage(st.outcome.error.blockReason)) {
       recoveryActionsHtml = '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="open-latest-btn" onclick="planUiOpenLatestVersion()">Open the Latest Version</button></div>';
     }
+  }
+  // TEMPLATE ARCHIVAL: while the Template being edited is archived (as this
+  // device knows it), or its last save was refused because it was, say so
+  // and offer Unarchive Template. The draft is never touched.
+  var archTid = st.lastSavedTemplateId || null;
+  var archRefused = !!(st.outcome && st.outcome.status === 'conflict' && st.outcome.error && st.outcome.error.blockReason === 'templateArchived');
+  var archKnown = !!(archTid && typeof taIsArchived === 'function' && taIsArchived(archTid));
+  // What this editor last showed (its own Template id and archived state):
+  // template-archive.js redraws an open editor only when that differs.
+  st._taArchivedShown = { tid: archTid, archived: archKnown };
+  if (st._taUnarchivedNotice && (st.outcome || archKnown)) st._taUnarchivedNotice = false;
+  if (archTid && st._taUnarchivedNotice) {
+    recoveryActionsHtml += '<div class="pl-status" data-testid="editor-unarchived-notice">This Program Template is unarchived again. Your changes are still here, and Save will save them.</div>';
+  }
+  if (archTid && (archKnown || archRefused) && !st.recoveryChecking) {
+    var canUnarchive = archKnown && typeof taAvailable === 'function' && taAvailable() && !(typeof taBusy !== 'undefined' && taBusy) && !st.busy;
+    recoveryActionsHtml += '<div class="pl-status pl-status-warn" data-testid="editor-archived-notice">' +
+      (archKnown ? 'This Program Template is archived, so changes to it can’t be saved. Your changes stay here until you leave. Unarchive it to save them.'
+                 : 'This Program Template was archived when you tried to save. Your changes stay here until you leave.') + '</div>' +
+      (archKnown ? '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-accent" data-testid="editor-unarchive-btn" ' + (canUnarchive ? '' : 'disabled') + ' onclick="taStartUnarchive(\'' + escapeHtml(archTid).replace(/'/g, "\\'") + '\')">Unarchive Template</button></div>' : '');
   }
   var staleNoticeHtml = nav.staleNotice
     ? '<div class="pl-status" data-testid="nav-stale-notice">' + escapeHtml(nav.staleNotice) + '</div>'
@@ -16511,11 +16544,61 @@ function planCanonicalLibraryMenuAvailable(st) {
 function planCanonicalLibraryOpenMenu(btn) {
   var st = planCanonicalLibraryState;
   if (!st || typeof showDropdown !== 'function' || !planCanonicalLibraryMenuAvailable(st)) return;
-  showDropdown(btn, [
+  // TEMPLATE ARCHIVAL: Archived Templates is always offered (also when every
+  // Template is archived and the normal library is empty); search and sort
+  // only when the normal library has Templates to search and sort.
+  var items = planCanonicalLibraryActiveItems(st).length ? [
     { label: 'Search Programs', icon: '', action: 'planCanonicalLibraryOpenSearch()' },
     { label: 'Sort Recently Edited', icon: st.sort !== 'az' ? '✓' : '', action: 'planCanonicalLibrarySetSort(\'recent\')' },
-    { label: 'Sort A–Z', icon: st.sort === 'az' ? '✓' : '', action: 'planCanonicalLibrarySetSort(\'az\')' }
-  ]);
+    { label: 'Sort A–Z', icon: st.sort === 'az' ? '✓' : '', action: 'planCanonicalLibrarySetSort(\'az\')' },
+    { divider: true }
+  ] : [];
+  var n = planCanonicalLibraryArchivedItems(st).length;
+  items.push({ label: 'Archived Templates' + (n ? ' (' + n + ')' : ''), icon: '', action: 'planCanonicalLibraryOpenArchived()' });
+  showDropdown(btn, items);
+}
+// ---- TEMPLATE ARCHIVAL: which Templates each list shows ----
+// The normal library leaves out archived Templates; Archived Templates shows
+// only them. Both come from the same loaded summaries, and the archive state
+// from template-archive.js (the best state this device knows).
+function planCanonicalLibraryIsArchived(templateId) { return typeof taIsArchived === 'function' && taIsArchived(templateId); }
+function planCanonicalLibraryActiveItems(st) { return st.items.filter(function (it) { return !planCanonicalLibraryIsArchived(it.templateId); }); }
+function planCanonicalLibraryArchivedItems(st) { return st.items.filter(function (it) { return planCanonicalLibraryIsArchived(it.templateId); }); }
+function planCanonicalLibraryOpenArchived() {
+  planCanonicalLibraryRequireBooted('planCanonicalLibraryOpenArchived');
+  var st = planCanonicalLibraryState;
+  planCanonicalLibraryCancelPendingOpen(st);
+  st.view = 'archived';
+  st.profile = null;
+  st.openError = null;
+  st.scrollTarget = { top: true };
+  planCanonicalLibraryRender();
+}
+function planCanonicalLibraryArchivedHtml(st) {
+  var head = '<div class="pl-screen" data-testid="plan-archived">' + planCanonicalLibraryBarHtml('planCanonicalLibraryBackToList()', 'archived-back-btn', 'Archived Templates') + '<div class="pl-main">';
+  var tail = '</div></div>';
+  var noteHtml = '<p class="pl-note" data-testid="archived-intro">Archived Templates are read-only and can’t start new Runs. Runs already started from them continue in TRAIN. Open one to view it, duplicate it, or unarchive it.</p>';
+  var stateNote = '';
+  if (typeof taStore !== 'undefined' && taStore.unavailable) {
+    stateNote = '<div class="pl-status pl-status-warn" data-testid="archived-unavailable">The app couldn’t check which Templates are archived, so every Template is showing in your Program Library right now. Archiving and unarchiving are unavailable until it can.</div>';
+  } else if (typeof taConfirmed === 'function' && !taConfirmed()) {
+    stateNote = '<div class="pl-status pl-status-warn" data-testid="archived-unconfirmed">The app couldn’t confirm with the server which Templates are archived (check your connection). This list may be out of date, and unarchiving is unavailable until it can.</div>';
+  }
+  var incompleteNote = (!st.complete || st.moreError) ? '<p class="pl-note" data-testid="archived-incomplete">Not every Template has loaded yet, so this list may be incomplete.</p>' : '';
+  var list = planCanonicalLibraryArchivedItems(st).slice().sort(function (a, b) {
+    var c = String(a.name || 'Untitled Program').localeCompare(String(b.name || 'Untitled Program'), undefined, { sensitivity: 'base', numeric: true });
+    return c || (String(a.templateId) < String(b.templateId) ? -1 : 1);
+  });
+  var rows = list.map(function (item) {
+    var safeTemplateId = escapeHtml(item.templateId).replace(/'/g, "\\'");
+    var detailBits = [item.description, item.structureLabel].filter(function (x) { return x && String(x).trim(); }).map(function (x) { return escapeHtml(String(x).trim()); });
+    return '<div class="pl-entry" data-testid="archived-card" data-template-id="' + escapeHtml(item.templateId) + '">' +
+      planUiRow(' data-testid="archived-open-btn" data-template-id="' + escapeHtml(item.templateId) + '" onclick="planCanonicalLibraryOpenProfile(\'' + safeTemplateId + '\', { fromArchived: true })"', item.name || 'Untitled Program', detailBits.join(' · ')) +
+      '</div>';
+  }).join('');
+  return head + noteHtml + stateNote +
+    (rows ? '<div data-testid="archived-cards"><div class="pl-rows">' + rows + '</div></div>' : '<p class="pl-note" data-testid="archived-empty">No archived Templates.</p>') +
+    incompleteNote + tail;
 }
 function planCanonicalLibraryOpenSearch() {
   var st = planCanonicalLibraryState; if (!st) return;
@@ -16553,7 +16636,8 @@ function planCanonicalLibraryFreshnessMs(item) {
 // accent-insensitive, numbers in natural order), ties by template id.
 function planCanonicalLibraryVisibleItems(st) {
   var terms = planCanonicalLibrarySearchText(st.query).split(' ').filter(Boolean);
-  var items = st.items.map(function (it, idx) { return { it: it, idx: idx }; });
+  // TEMPLATE ARCHIVAL: archived Templates are not in the normal library.
+  var items = st.items.map(function (it, idx) { return { it: it, idx: idx }; }).filter(function (x) { return !planCanonicalLibraryIsArchived(x.it.templateId); });
   if (terms.length) {
     items = items.filter(function (x) {
       var name = planCanonicalLibrarySearchText(x.it.name || 'Untitled Program');
@@ -16598,7 +16682,7 @@ function planCanonicalLibraryRenderResults() {
   if (typeof document === 'undefined' || !planCanonicalLibraryState || planCanonicalEditorState) return;
   var st = planCanonicalLibraryState;
   var box = document.getElementById('pl-lib-results');
-  if (!box || st.view === 'profile' || st.view === 'review') { planCanonicalLibraryRender(); return; }
+  if (!box || st.view === 'profile' || st.view === 'review' || st.view === 'archived') { planCanonicalLibraryRender(); return; }
   box.innerHTML = planCanonicalLibraryResultsHtml(st);
 }
 
@@ -16773,6 +16857,7 @@ function planCanonicalLibraryRender() {
   st.scrollTarget = null;
   if (st.view === 'profile' && st.profile) { root.innerHTML = planCanonicalLibraryProfileHtml(st); planUiApplyScrollTarget(root, target); return; }
   if (st.view === 'review' && st.profile && st.profile.program) { root.innerHTML = planCanonicalLibraryReviewHtml(st); planUiApplyScrollTarget(root, target); return; }
+  if (st.view === 'archived') { root.innerHTML = planCanonicalLibraryArchivedHtml(st); planUiApplyScrollTarget(root, target); return; }
   // While the person is typing in the search box, a later page arriving
   // redraws only the results, so the box keeps focus and the keyboard.
   var activeSearch = document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-testid') === 'library-search' && root.contains(document.activeElement);
@@ -16819,7 +16904,7 @@ function planCanonicalLibraryListHtml(st) {
     : '';
   // The search field is shown only after Search Programs (or while a search
   // is active); its ✕ clears the filter and closes it. Sort is in the menu.
-  var toolsHtml = (st.items.length && (st.searchOpen || (st.query || '').trim()))
+  var toolsHtml = (planCanonicalLibraryActiveItems(st).length && (st.searchOpen || (st.query || '').trim()))
     ? '<div class="pl-lib-tools" data-testid="library-tools">' +
       '<label class="pl-field pl-lib-search"><span class="pl-sr">Search programs</span><input type="search" data-testid="library-search" placeholder="Search programs" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" value="' + escapeHtml(st.query || '') + '" oninput="planCanonicalLibrarySetQuery(this.value)"></label>' +
       '<button type="button" class="pl-icon-btn" data-testid="library-search-close" aria-label="Close search" title="Close search" onclick="planCanonicalLibraryCloseSearch()">&#x2715;</button>' +
@@ -16838,9 +16923,20 @@ function planCanonicalLibraryResultsHtml(st) {
     statusHtml = '<div class="pl-status pl-status-warn" data-testid="library-incomplete">Could not load all programs -- showing the ' + st.items.length + ' loaded so far. Search and sort cover only these.' +
       '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="library-load-rest-btn" onclick="planCanonicalLibraryHandleLoadMore()">Load the rest</button></div></div>';
   }
+  var activeCount = planCanonicalLibraryActiveItems(st).length;
+  // TEMPLATE ARCHIVAL: where archive states can't be checked, say so (every
+  // Template is then shown; none is hidden by a guess).
+  var archiveNote = (typeof taStore !== 'undefined' && taStore.unavailable && st.items.length)
+    ? '<p class="pl-note" data-testid="library-archive-unavailable">The app couldn’t check which Templates are archived, so archived ones may be showing here.</p>' : '';
   if (!st.items.length) {
     if (incomplete) return statusHtml;
     return '<div data-testid="library-cards"><p class="pl-note" data-testid="library-empty">No Programs yet. Use New Program to create one.</p></div>';
+  }
+  if (!activeCount) {
+    // Every loaded Template is archived: the normal library is empty, and the
+    // ••• menu still leads to Archived Templates.
+    var nArch = planCanonicalLibraryArchivedItems(st).length;
+    return statusHtml + '<div data-testid="library-cards"><p class="pl-note" data-testid="library-empty-archived">No Programs in your library. ' + nArch + ' archived Template' + (nArch === 1 ? ' is' : 's are') + ' in Archived Templates (••• menu).</p></div>';
   }
   var visible = planCanonicalLibraryVisibleItems(st);
   var q = (st.query || '').trim();
@@ -16859,14 +16955,14 @@ function planCanonicalLibraryResultsHtml(st) {
       '</div>';
   }).join('');
   var countHtml = q
-    ? '<p class="pl-note" data-testid="library-count">' + visible.length + ' of ' + st.items.length + (incomplete ? ' loaded' : '') + ' programs match “' + escapeHtml(q) + '”</p>'
+    ? '<p class="pl-note" data-testid="library-count">' + visible.length + ' of ' + activeCount + (incomplete ? ' loaded' : '') + ' programs match “' + escapeHtml(q) + '”</p>'
     : '';
   var noMatchHtml = (q && !visible.length)
     ? '<div data-testid="library-no-match"><p class="pl-note">No programs match “' + escapeHtml(q) + '”' + (incomplete ? ' among those loaded so far' : '') + '.</p>' +
       '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="library-clear-search-btn" onclick="planCanonicalLibraryClearQuery()">Clear Search</button></div></div>'
     : '';
   return statusHtml + countHtml + noMatchHtml +
-    '<div data-testid="library-cards">' + (rows ? '<div class="pl-rows">' + rows + '</div>' : '') + '</div>';
+    '<div data-testid="library-cards">' + (rows ? '<div class="pl-rows">' + rows + '</div>' : '') + '</div>' + archiveNote;
 }
 
 // ---- Program Profile ----
@@ -16879,7 +16975,7 @@ async function planCanonicalLibraryOpenProfile(templateId, opts) {
   opts = opts || {};
   var st = planCanonicalLibraryState;
   planCanonicalLibraryCancelPendingOpen(st);
-  var prof = { templateId: templateId, status: 'loading', program: null, error: null, expanded: (typeof opts.expanded === 'number') ? opts.expanded : -1, reviewMi: -1, reviewSi: -1 };
+  var prof = { templateId: templateId, status: 'loading', program: null, error: null, expanded: (typeof opts.expanded === 'number') ? opts.expanded : -1, reviewMi: -1, reviewSi: -1, fromArchived: !!opts.fromArchived };
   st.view = 'profile';
   st.profile = prof;
   st.openError = null;
@@ -16920,6 +17016,16 @@ function planCanonicalLibraryBackToList() {
   var st = planCanonicalLibraryState;
   planCanonicalLibraryCancelPendingOpen(st);
   var tid = st.profile ? st.profile.templateId : null;
+  // TEMPLATE ARCHIVAL: a Profile opened from Archived Templates goes back
+  // there while the Template is still archived.
+  if (st.view === 'profile' && st.profile && st.profile.fromArchived && planCanonicalLibraryIsArchived(tid)) {
+    st.view = 'archived';
+    st.profile = null;
+    st.openError = null;
+    st.scrollTarget = { selector: '[data-testid="archived-open-btn"][data-template-id="' + String(tid).replace(/"/g, '\\"') + '"]', block: 'center', focus: true };
+    planCanonicalLibraryRender();
+    return;
+  }
   st.view = 'list';
   st.profile = null;
   st.openError = null;
@@ -17061,6 +17167,8 @@ async function planCanonicalLibraryEditFromProfile() {
   if (!prof) return { status: 'ignored', reason: 'noProfile' };
   var templateId = prof.templateId;
   var expanded = prof.expanded;
+  // TEMPLATE ARCHIVAL: an archived Template is unarchived before editing.
+  if (planCanonicalLibraryIsArchived(templateId)) { planCanonicalLibraryRender(); return { status: 'ignored', reason: 'templateArchived' }; }
   var result = await planCanonicalLibraryHandleOpen(templateId);
   if (result && result.status === 'success' && planCanonicalEditorState && !planCanonicalEditorState.recoveryChecking) {
     planCanonicalEditorState.returnTo = { view: 'profile', templateId: templateId, expanded: expanded };
@@ -17073,6 +17181,9 @@ function planCanonicalLibraryStartFromProfile() {
   if (!prof) return;
   planCanonicalLibraryCancelPendingOpen(planCanonicalLibraryState);
   planCanonicalLibraryRender();
+  // TEMPLATE ARCHIVAL: never from an archived Template (the Start screen
+  // and its transaction check too).
+  if (planCanonicalLibraryIsArchived(prof.templateId)) { planCanonicalLibraryRender(); return; }
   return planRunStartOpen(prof.templateId);
 }
 function planCanonicalLibraryRetryProfile() {
@@ -17083,7 +17194,13 @@ function planCanonicalLibraryRetryProfile() {
 
 function planCanonicalLibraryProfileHtml(st) {
   var prof = st.profile;
-  var head = '<div class="pl-screen" data-testid="plan-profile">' + planCanonicalLibraryBarHtml('planCanonicalLibraryBackToList()', 'profile-back-btn', 'Program Profile') + '<div class="pl-main">';
+  // TEMPLATE ARCHIVAL: a ready Profile of a Template that is not archived has
+  // a ••• menu with Archive Template; an archived one is read-only.
+  var archived = planCanonicalLibraryIsArchived(prof.templateId);
+  var profMenuHtml = (prof.status === 'ready' && !archived)
+    ? '<button type="button" class="pl-bar-menu" data-testid="profile-menu-btn" aria-label="Template options" title="Template options" onclick="planCanonicalLibraryOpenProfileMenu(this)">•••</button>'
+    : '';
+  var head = '<div class="pl-screen" data-testid="plan-profile">' + planCanonicalLibraryBarHtml('planCanonicalLibraryBackToList()', 'profile-back-btn', archived ? 'Archived Template' : 'Program Profile', profMenuHtml) + '<div class="pl-main">';
   var tail = '</div></div>';
   if (prof.status === 'loading') return head + '<p class="pl-note" data-testid="profile-loading">Loading program...</p>' + tail;
   if (prof.status === 'error') {
@@ -17120,15 +17237,48 @@ function planCanonicalLibraryProfileHtml(st) {
     '<p class="pl-note" data-testid="profile-meta">' + escapeHtml(planUiProgramMeta(p)) + '</p>' +
     // Start on Train full width; Edit Template | Duplicate Template below
     // (equal widths), both disabled while an open is in progress.
+    // TEMPLATE ARCHIVAL: an archived Template shows Duplicate Template and
+    // Unarchive Template only (no Start, no Edit).
+    (archived ? planCanonicalLibraryArchivedActionsHtml(st, opening, duplicating) :
     '<div class="pl-profile-actions">' +
     '<button type="button" class="pl-btn pl-btn-start pl-profile-start" data-testid="profile-start-btn" onclick="planCanonicalLibraryStartFromProfile()">Start on Train</button>' +
     '<button type="button" class="pl-btn" data-testid="profile-edit-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryEditFromProfile()">' + (opening && !duplicating ? 'Opening...' : 'Edit Template') + '</button>' +
     '<button type="button" class="pl-btn" data-testid="profile-duplicate-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryDuplicateFromProfile()">' + (duplicating ? 'Duplicating...' : 'Duplicate Template') + '</button>' +
-    '</div>' +
+    '</div>') +
     (p.notes ? '<h3 class="pl-h">Program notes</h3><p class="pl-note" data-testid="profile-notes">' + escapeHtml(p.notes) + '</p>' : '') +
     '<h3 class="pl-h">Program structure</h3>' +
     (weeks ? '<div class="pl-rows">' + weeks + '</div>' : '<p class="pl-note">No microcycles yet.</p>') +
     tail;
+}
+
+// TEMPLATE ARCHIVAL: the archived Profile's notice and its two actions.
+function planCanonicalLibraryArchivedActionsHtml(st, opening, duplicating) {
+  var canUnarchive = typeof taAvailable === 'function' && taAvailable() && !(typeof taBusy !== 'undefined' && taBusy);
+  var unconfirmed = typeof taConfirmed === 'function' && !taConfirmed();
+  return '<div class="pl-status pl-status-warn" data-testid="profile-archived-notice">This Template is archived. It is read-only and can’t start a new Run. Runs already started from it continue unchanged in TRAIN. Unarchive it to edit it or start a new Run.</div>' +
+    (unconfirmed ? '<p class="pl-note" data-testid="profile-archive-unconfirmed">The app couldn’t confirm with the server which Templates are archived (check your connection). Unarchiving is unavailable until it can.</p>' : '') +
+    '<div class="pl-profile-actions">' +
+    '<button type="button" class="pl-btn pl-btn-start pl-profile-start" data-testid="profile-unarchive-btn" ' + ((canUnarchive && !opening) ? '' : 'disabled') + ' onclick="planCanonicalLibraryUnarchiveFromProfile()">' + ((typeof taBusy !== 'undefined' && taBusy) ? 'Unarchiving...' : 'Unarchive Template') + '</button>' +
+    '<button type="button" class="pl-btn" data-testid="profile-duplicate-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryDuplicateFromProfile()">' + (duplicating ? 'Duplicating...' : 'Duplicate Template') + '</button>' +
+    '</div>';
+}
+function planCanonicalLibraryOpenProfileMenu(btn) {
+  var st = planCanonicalLibraryState;
+  if (!st || !st.profile || st.profile.status !== 'ready' || typeof showDropdown !== 'function') return;
+  if (planCanonicalLibraryIsArchived(st.profile.templateId)) return;
+  showDropdown(btn, [{ label: 'Archive Template', icon: '', action: 'planCanonicalLibraryArchiveFromProfile()' }]);
+}
+function planCanonicalLibraryArchiveFromProfile() {
+  planCanonicalLibraryRequireBooted('planCanonicalLibraryArchiveFromProfile');
+  var prof = planCanonicalLibraryState.profile;
+  if (!prof || prof.status !== 'ready' || typeof taStartArchive !== 'function') return;
+  taStartArchive(prof.templateId, prof.program && prof.program.name);
+}
+function planCanonicalLibraryUnarchiveFromProfile() {
+  planCanonicalLibraryRequireBooted('planCanonicalLibraryUnarchiveFromProfile');
+  var prof = planCanonicalLibraryState.profile;
+  if (!prof || typeof taStartUnarchive !== 'function') return;
+  taStartUnarchive(prof.templateId);
 }
 
 function planCanonicalLibraryReviewHtml(st) {

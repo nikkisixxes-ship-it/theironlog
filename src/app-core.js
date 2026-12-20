@@ -355,6 +355,9 @@ auth.onAuthStateChanged(async user => {
   if (typeof planRunStartClose === 'function') {
     planRunStartClose();
   }
+  // TEMPLATE ARCHIVAL: the previous account's archive states are dropped at
+  // once (the next session's listener starts from nothing).
+  if (typeof taResetStore === 'function') taResetStore();
   // LOGGER-FINISH SLICE ADDITION -- the same auth boundary, for
   // app-plan-run-logger-ui.js's own pending/uncertain Finish-attempt
   // tracking. Deliberately does NOT touch `currentWorkout` itself -- see
@@ -555,6 +558,15 @@ function setupListeners(mySession) {
     workoutListsRebuild();
   }).forEach(u => firestoreListeners.push(u));
   firstSuccess('workoutDeletions', 0, false);
+
+  // TEMPLATE ARCHIVAL: each Program Template's archive state. Like workout
+  // deletion, start-up doesn't wait for it: until the server confirms the
+  // state, Archive/Unarchive are off; open PLAN and Start screens follow
+  // every change (template-archive.js taRefreshViews).
+  if (typeof taAttachListeners === 'function') taAttachListeners(mySession, () => {}, () => {
+    if (mySession !== initSession) return;
+    if (typeof taRefreshViews === 'function') taRefreshViews();
+  }).forEach(u => firestoreListeners.push(u));
 
   // PHASE A CORRECTION, FINDING 3 -- legacy `programs` snapshot listener.
   firestoreListeners.push(COL_PROGRAMS.onSnapshot(snap => {
