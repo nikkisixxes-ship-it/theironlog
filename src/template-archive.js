@@ -109,7 +109,10 @@ async function taCommit(uid, tid, action, operationId, expectedState) {
   var evRef = COL_TEMPLATE_ARCHIVE_EVENTS.doc(taEventId(tid, n));
   var headRef = COL_TEMPLATE_ARCHIVE_HEADS.doc(tid);
   var tplRef = fsDb.collection('users').doc(uid).collection('planTemplates').doc(tid);
+  var delRef = fsDb.collection('users').doc(uid).collection('planTemplateDeletions').doc(tid);
   return fsDb.runTransaction(async function (tx) {
+    // TEMPLATE DELETION: a permanently deleted Template can't be archived or unarchived.
+    if ((await tx.get(delRef)).exists) return { outcome: 'deleted' };
     var e = await tx.get(evRef);
     var h = await tx.get(headRef);
     var current = h.exists ? h.data() : null;
@@ -150,6 +153,7 @@ function taStartArchive(tid, name) {
 // No confirmation: it only brings the Template back. It never creates or restarts a Run.
 function taStartUnarchive(tid) {
   if (taBusy || !tid || !taIsArchived(tid)) return;
+  if (typeof tdIsDeleted === 'function' && tdIsDeleted(tid)) { taRefreshViews(); return; }
   if (!taAvailable()) {
     wcExplain('Unarchiving unavailable', '<p data-testid="ta-unconfirmed">The app couldn’t confirm with the server which Program Templates are archived (check your connection), so it can’t unarchive one right now. Nothing was changed.</p>');
     return;
@@ -214,6 +218,7 @@ async function taRun(tid, action, retry) {
     return;
   }
   taRefreshViews();
+  if (res.outcome === 'deleted') { taOpClear(uid, tid); wcExplain(L.not, '<p data-testid="ta-deleted">This Program Template was permanently deleted, so it can’t be ' + L.done + ' or restored. Nothing was changed.</p>'); return; }
   if (res.outcome === 'refused') { taOpClear(uid, tid); wcExplain(L.not, '<p data-testid="ta-refused">This Program Template couldn’t be confirmed as a saved Template of this account. Nothing was changed.</p>'); return; }
   if (res.code === 'permission-denied') { taOpClear(uid, tid); wcExplain(L.not, '<p data-testid="ta-denied">The database refused this change. Nothing was changed.</p>'); return; }
   // Unknown: maybe saved, maybe not. The attempt is remembered.

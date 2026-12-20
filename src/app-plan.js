@@ -14268,6 +14268,10 @@ async function planCanonicalEditorHandleStagedRefresh() {
 function planCanonicalEditorConflictMessage(blockReason) {
   // TEMPLATE ARCHIVAL: the Template was archived (here or on another device)
   // after it was opened. Nothing is written; the draft stays on screen.
+  // TEMPLATE DELETION: the Template was permanently deleted after it was opened.
+  if (blockReason === 'templateDeleted') {
+    return 'Not saved: this Program Template was permanently deleted, so it can’t be changed. Nothing was saved. Your changes are still on screen until you leave.';
+  }
   if (blockReason === 'templateArchived') {
     return 'Not saved: this Program Template was archived after you opened it, and an archived Template can’t be changed. Nothing was saved, and your changes are still here. Unarchive it to save them (Unarchive Template, below), or leave without saving.';
   }
@@ -15864,6 +15868,8 @@ function planCanonicalEditorRender() {
       var alreadyExplained = st.outcome && (st.outcome.savedButReopenFailed || st.outcome.needsReopen);
       recoveryActionsHtml = (alreadyExplained ? '' : '<div class="pl-status pl-status-warn" data-testid="reopen-needed-notice">This program was saved, but this device could not refresh it. Reopen the last saved version before saving again.</div>') +
         '<div class="pl-actions"><button type="button" class="pl-btn' + (stagedOfferHtml ? '' : ' pl-btn-accent') + '" data-testid="reopen-last-saved-btn" onclick="planUiReopenLastSaved()">Reopen Last Saved</button></div>';
+    } else if (st.outcome && st.outcome.status === 'conflict' && st.outcome.error && st.outcome.error.blockReason === 'templateDeleted') {
+      recoveryActionsHtml = '';   // TEMPLATE DELETION: nothing to recover into
     } else if (st.outcome && st.outcome.status === 'conflict' && st.outcome.error && st.outcome.error.blockReason === 'templateArchived') {
       recoveryActionsHtml = '';   // TEMPLATE ARCHIVAL: the archived notice below offers Unarchive Template
     } else if (st.outcome && st.outcome.status === 'conflict' && st.outcome.error && planCanonicalEditorConflictMessage(st.outcome.error.blockReason)) {
@@ -15879,6 +15885,13 @@ function planCanonicalEditorRender() {
   // What this editor last showed (its own Template id and archived state):
   // template-archive.js redraws an open editor only when that differs.
   st._taArchivedShown = { tid: archTid, archived: archKnown };
+  // TEMPLATE DELETION: an editor of a Template deleted (here or elsewhere).
+  var delKnown = !!(archTid && typeof tdIsDeleted === 'function' && tdIsDeleted(archTid));
+  st._tdDeletedShown = delKnown;
+  if (delKnown) {
+    archKnown = false; archRefused = false;
+    recoveryActionsHtml += '<div class="pl-status pl-status-warn" data-testid="editor-deleted-notice">This Program Template was permanently deleted. Changes to it can’t be saved. Your changes stay here until you leave.</div>';
+  }
   if (st._taUnarchivedNotice && (st.outcome || archKnown)) st._taUnarchivedNotice = false;
   if (archTid && st._taUnarchivedNotice) {
     recoveryActionsHtml += '<div class="pl-status" data-testid="editor-unarchived-notice">This Program Template is unarchived again. Your changes are still here, and Save will save them.</div>';
@@ -16562,8 +16575,10 @@ function planCanonicalLibraryOpenMenu(btn) {
 // only them. Both come from the same loaded summaries, and the archive state
 // from template-archive.js (the best state this device knows).
 function planCanonicalLibraryIsArchived(templateId) { return typeof taIsArchived === 'function' && taIsArchived(templateId); }
-function planCanonicalLibraryActiveItems(st) { return st.items.filter(function (it) { return !planCanonicalLibraryIsArchived(it.templateId); }); }
-function planCanonicalLibraryArchivedItems(st) { return st.items.filter(function (it) { return planCanonicalLibraryIsArchived(it.templateId); }); }
+// TEMPLATE DELETION: a permanently deleted Template is in no list.
+function planCanonicalLibraryIsDeleted(templateId) { return typeof tdIsDeleted === 'function' && tdIsDeleted(templateId); }
+function planCanonicalLibraryActiveItems(st) { return st.items.filter(function (it) { return !planCanonicalLibraryIsArchived(it.templateId) && !planCanonicalLibraryIsDeleted(it.templateId); }); }
+function planCanonicalLibraryArchivedItems(st) { return st.items.filter(function (it) { return planCanonicalLibraryIsArchived(it.templateId) && !planCanonicalLibraryIsDeleted(it.templateId); }); }
 function planCanonicalLibraryOpenArchived() {
   planCanonicalLibraryRequireBooted('planCanonicalLibraryOpenArchived');
   var st = planCanonicalLibraryState;
@@ -16637,7 +16652,7 @@ function planCanonicalLibraryFreshnessMs(item) {
 function planCanonicalLibraryVisibleItems(st) {
   var terms = planCanonicalLibrarySearchText(st.query).split(' ').filter(Boolean);
   // TEMPLATE ARCHIVAL: archived Templates are not in the normal library.
-  var items = st.items.map(function (it, idx) { return { it: it, idx: idx }; }).filter(function (x) { return !planCanonicalLibraryIsArchived(x.it.templateId); });
+  var items = st.items.map(function (it, idx) { return { it: it, idx: idx }; }).filter(function (x) { return !planCanonicalLibraryIsArchived(x.it.templateId) && !planCanonicalLibraryIsDeleted(x.it.templateId); });
   if (terms.length) {
     items = items.filter(function (x) {
       var name = planCanonicalLibrarySearchText(x.it.name || 'Untitled Program');
@@ -16976,6 +16991,8 @@ async function planCanonicalLibraryOpenProfile(templateId, opts) {
   var st = planCanonicalLibraryState;
   planCanonicalLibraryCancelPendingOpen(st);
   var prof = { templateId: templateId, status: 'loading', program: null, error: null, expanded: (typeof opts.expanded === 'number') ? opts.expanded : -1, reviewMi: -1, reviewSi: -1, fromArchived: !!opts.fromArchived };
+  // TEMPLATE DELETION: each opening checks eligibility afresh.
+  if (typeof tdEligibility !== 'undefined') delete tdEligibility[templateId];
   st.view = 'profile';
   st.profile = prof;
   st.openError = null;
@@ -17197,6 +17214,11 @@ function planCanonicalLibraryProfileHtml(st) {
   // TEMPLATE ARCHIVAL: a ready Profile of a Template that is not archived has
   // a ••• menu with Archive Template; an archived one is read-only.
   var archived = planCanonicalLibraryIsArchived(prof.templateId);
+  // TEMPLATE DELETION: a Profile left open on a Template deleted elsewhere.
+  if (planCanonicalLibraryIsDeleted(prof.templateId)) {
+    return '<div class="pl-screen" data-testid="plan-profile">' + planCanonicalLibraryBarHtml('planCanonicalLibraryBackToList()', 'profile-back-btn', 'Program Profile', '') +
+      '<div class="pl-main"><div class="pl-status pl-status-warn" data-testid="profile-deleted-notice">This Program Template was permanently deleted. It can’t be opened, restored, edited or started.</div></div></div>';
+  }
   var profMenuHtml = (prof.status === 'ready' && !archived)
     ? '<button type="button" class="pl-bar-menu" data-testid="profile-menu-btn" aria-label="Template options" title="Template options" onclick="planCanonicalLibraryOpenProfileMenu(this)">•••</button>'
     : '';
@@ -17260,7 +17282,40 @@ function planCanonicalLibraryArchivedActionsHtml(st, opening, duplicating) {
     '<div class="pl-profile-actions">' +
     '<button type="button" class="pl-btn pl-btn-start pl-profile-start" data-testid="profile-unarchive-btn" ' + ((canUnarchive && !opening) ? '' : 'disabled') + ' onclick="planCanonicalLibraryUnarchiveFromProfile()">' + ((typeof taBusy !== 'undefined' && taBusy) ? 'Unarchiving...' : 'Unarchive Template') + '</button>' +
     '<button type="button" class="pl-btn" data-testid="profile-duplicate-btn" ' + (opening ? 'disabled' : '') + ' onclick="planCanonicalLibraryDuplicateFromProfile()">' + (duplicating ? 'Duplicating...' : 'Duplicate Template') + '</button>' +
-    '</div>';
+    '</div>' + planCanonicalLibraryDeleteSectionHtml(st);
+}
+// TEMPLATE DELETION: the archived Profile's "Delete permanently" section. It
+// shows what the server-checked eligibility says; Delete re-checks everything
+// before it deletes, so an out-of-date screen can never delete wrongly.
+function planCanonicalLibraryDeleteSectionHtml(st) {
+  if (typeof tdEligibility === 'undefined') return '';
+  var prof = st.profile, tid = prof.templateId;
+  var el = tdEligibility[tid];
+  // Not checked yet for this opening, or the archive state moved since: check.
+  if (!el || (el.status !== 'checking' && typeof el.expectedState === 'number' && typeof taStateNumber === 'function' && el.expectedState !== taStateNumber(tid))) {
+    setTimeout(function () { if (planCanonicalLibraryState === st && st.profile === prof) tdRefreshEligibility(tid); }, 0);
+    el = { status: 'checking' };
+  }
+  var html = '<h3 class="pl-h">Delete permanently</h3>';
+  if (el.status === 'checking') return html + '<p class="pl-note" data-testid="profile-delete-checking">Checking whether it can be permanently deleted…</p>';
+  if (el.status === 'eligible') {
+    var can = typeof tdConfirmed === 'function' && tdConfirmed() && !(typeof tdBusy !== 'undefined' && tdBusy);
+    return html + '<p class="pl-note" data-testid="profile-delete-eligible">No Program Run has used this Template and nothing depends on it, so it can be deleted permanently. This can’t be undone.</p>' +
+      '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-danger" data-testid="profile-delete-btn" ' + (can ? '' : 'disabled') + ' onclick="planCanonicalLibraryDeleteFromProfile()">' + ((typeof tdBusy !== 'undefined' && tdBusy) ? 'Deleting…' : 'Delete permanently') + '</button></div>';
+  }
+  var reasons = (el.reasons || []).map(function (r) { return '<li data-testid="profile-delete-reason" data-reason="' + escapeHtml(r.code) + '">' + escapeHtml(r.text) + '</li>'; }).join('');
+  if (el.status === 'unknown') {
+    return html + '<div class="pl-status pl-status-warn" data-testid="profile-delete-unknown">It can’t be deleted right now: <ul>' + reasons + '</ul></div>' +
+      '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="profile-delete-recheck-btn" onclick="tdRefreshEligibility(\'' + escapeHtml(tid).replace(/'/g, "\\'") + '\')">Check again</button></div>';
+  }
+  return html + '<div class="pl-status" data-testid="profile-delete-blocked">This Template can’t be deleted permanently:<ul>' + reasons + '</ul>It stays archived, and you can still view, duplicate or unarchive it.</div>';
+}
+function planCanonicalLibraryDeleteFromProfile() {
+  planCanonicalLibraryRequireBooted('planCanonicalLibraryDeleteFromProfile');
+  var prof = planCanonicalLibraryState.profile;
+  if (!prof || prof.status !== 'ready' || typeof tdStartDelete !== 'function') return;
+  if (!planCanonicalLibraryIsArchived(prof.templateId) || planCanonicalLibraryIsDeleted(prof.templateId)) { planCanonicalLibraryRender(); return; }
+  tdStartDelete(prof.templateId, prof.program && prof.program.name);
 }
 function planCanonicalLibraryOpenProfileMenu(btn) {
   var st = planCanonicalLibraryState;

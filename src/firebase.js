@@ -30,7 +30,7 @@ let COL_WORKOUTS, COL_PROGRAMS, COL_CUSTOM_EX, COL_META, COL_EX_NOTES,
     COL_EX_COLLECTIONS, COL_EX_COLLECTION_MEMBERSHIP,
     COL_WORKOUT_REVISIONS, COL_WORKOUT_REVISION_HEADS,
     COL_WORKOUT_DELETION_EVENTS, COL_WORKOUT_DELETION_HEADS,
-    COL_TEMPLATE_ARCHIVE_EVENTS, COL_TEMPLATE_ARCHIVE_HEADS;
+    COL_TEMPLATE_ARCHIVE_EVENTS, COL_TEMPLATE_ARCHIVE_HEADS, COL_TEMPLATE_DELETIONS;
 let firestoreListeners = [];
 
 function initCollections(uid) {
@@ -67,6 +67,9 @@ function initCollections(uid) {
   // changed by archiving.
   COL_TEMPLATE_ARCHIVE_EVENTS = base.collection('planTemplateArchiveEvents');
   COL_TEMPLATE_ARCHIVE_HEADS  = base.collection('planTemplateArchiveHeads');
+  // TEMPLATE DELETION (template-deletion.js): one record per permanently
+  // deleted Template (its id is never used again).
+  COL_TEMPLATE_DELETIONS      = base.collection('planTemplateDeletions');
 
   // Slice 2 (Canonical PLAN Persistence Handles and Disabled Writer Gate,
   // Draft 0.1, §9): initialize the canonical reference registry from this
@@ -1371,8 +1374,17 @@ const fsPlanPersistence = (function () {
     return freezeDocsContainer(docsAccumulator);
   }
 
-  async function runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn, archiveHeadRefFn) {
+  async function runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn, archiveHeadRefFn, deletionRefFn) {
     var docs = await readPlannedDocs(function (ref) { return transaction.get(ref); }, plan);
+    // TEMPLATE DELETION: a permanently deleted Template takes no save (its
+    // head is gone; this gives the save a clear answer before anything else).
+    if (typeof deletionRefFn === 'function' && !plan.pkg.readPlan.templateSubjectRef.expectedAbsent) {
+      var delRef = deletionRefFn(plan.ownerUid, plan.pkg.intent.templateId);
+      if (delRef) {
+        var delSnap = await transaction.get(delRef);
+        if (delSnap && delSnap.exists) throw new CanonicalPlanCommitBlockedError('templateDeleted', { templateId: plan.pkg.intent.templateId });
+      }
+    }
 
     var writePlanResult;
     try {
@@ -1505,6 +1517,7 @@ const fsPlanPersistence = (function () {
     var afterSuccessObserverFn = deps.afterSuccessObserver;
     var getDocumentFn = deps.getDocument;   // R2 (C6), optional
     var archiveHeadRefFn = deps.getArchiveHeadRef;   // TEMPLATE ARCHIVAL, optional
+    var deletionRefFn = deps.getDeletionRef;         // TEMPLATE DELETION, optional
 
     if (typeof runTransactionFn !== 'function') throw new Error('buildCanonicalCommitExecutor: deps.runTransaction must be a function');
     if (typeof serverTimestampFn !== 'function') throw new Error('buildCanonicalCommitExecutor: deps.serverTimestamp must be a function');
@@ -1601,7 +1614,7 @@ const fsPlanPersistence = (function () {
       var outcome;
       try {
         outcome = await runTransactionFn(function (transaction) {
-          return runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn, archiveHeadRefFn);
+          return runOneAttempt(transaction, plan, serverTimestampFn, planBuildTemplateCommitWritesFn, isPlanCommitBlockedErrorFn, getCurrentUidFn, archiveHeadRefFn, deletionRefFn);
         });
       } catch (err) {
         var classified = classifyTransactionFailure(err);
@@ -1621,6 +1634,12 @@ const fsPlanPersistence = (function () {
           // The archive state the server holds now (it refused this save): its
           // number lets the editor tell a LATER unarchive from an older report.
           if (archivedNow === true) throw new CanonicalPlanCommitBlockedError('templateArchived', { templateId: plan.pkg.intent.templateId, evidence: 'afterPermissionDenied', archiveStateNumber: archivedStateNow });
+          // TEMPLATE DELETION: refused because the Template was deleted meanwhile.
+          if (typeof deletionRefFn === 'function') {
+            var deletedNow = false;
+            try { var dSnap = await getDocumentFn(deletionRefFn(plan.ownerUid, plan.pkg.intent.templateId)); deletedNow = !!(dSnap && dSnap.exists); } catch (dErr) { deletedNow = false; }
+            if (deletedNow) throw new CanonicalPlanCommitBlockedError('templateDeleted', { templateId: plan.pkg.intent.templateId, evidence: 'afterPermissionDenied' });
+          }
         }
         // R2: with the counter rule, a save that lost a race to another save
         // can be refused by the rules (permission-denied) instead of making
@@ -2973,6 +2992,8 @@ const fsPlanPersistence = (function () {
       getDocument: function (ref) { return ref.get({ source: 'server' }); },
       // TEMPLATE ARCHIVAL: the Template's archive state, read in the save.
       getArchiveHeadRef: function (ownerUid, templateId) { return fsDb.collection('users').doc(ownerUid).collection('planTemplateArchiveHeads').doc(templateId); },
+      // TEMPLATE DELETION: the Template's deletion record, read in the save.
+      getDeletionRef: function (ownerUid, templateId) { return fsDb.collection('users').doc(ownerUid).collection('planTemplateDeletions').doc(templateId); },
       planBuildTemplateCommitWrites: planBuildTemplateCommitWrites,
       isPlanCommitBlockedError: function (e) { return e instanceof PlanCommitBlockedError; }
     };

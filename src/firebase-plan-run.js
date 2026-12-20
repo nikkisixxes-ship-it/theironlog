@@ -368,6 +368,11 @@
           if (claim.result === 'alreadyRunning') return { outcome: 'alreadyRunning', runId: claim.runId };
           if (claim.result === 'integrityConflict') return { outcome: 'integrityConflict', reason: claim.reason };
 
+          // TEMPLATE DELETION: a permanently deleted Template starts nothing
+          // (checked before the head, which no longer exists).
+          var deletionSnap = await tx.get('users/' + pkg.ownerUid + '/planTemplateDeletions/' + pkg.planTemplateId);
+          if (deletionSnap.exists) return { outcome: 'templateDeleted' };
+
           // R1: program-head freshness, inside the Start transaction (reads before writes).
           if (startContext !== undefined) {
             var headSnap = await tx.get('users/' + pkg.ownerUid + '/planTemplates/' + pkg.planTemplateId);

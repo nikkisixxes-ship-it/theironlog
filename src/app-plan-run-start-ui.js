@@ -514,6 +514,11 @@ function planRunStartOpen(templateId, ctxOverride) {
   var expectedUid = ctx.ownerUid;
   // TEMPLATE ARCHIVAL: a Template this device knows is archived opens no
   // Start screen (the Start transaction checks the server's state too).
+  if (typeof tdIsDeleted === 'function' && tdIsDeleted(templateId)) {
+    planRunStartState = { phase: 'deleted', epoch: epoch, ctx: ctx, templateId: templateId, ownerUid: ctx.ownerUid };
+    planRunStartRender();
+    return Promise.resolve({ outcome: 'templateDeleted' });
+  }
   if (typeof taIsArchived === 'function' && taIsArchived(templateId)) {
     planRunStartState = { phase: 'archived', epoch: epoch, ctx: ctx, templateId: templateId, ownerUid: ctx.ownerUid };
     planRunStartRender();
@@ -980,6 +985,13 @@ function planRunStartApplyStartOutcome(st, pkg, planRunId, operationId, epoch, e
     planRunStartGoToTrainAndRefresh();
     return;
   }
+  if (result && result.outcome === 'templateDeleted') {
+    // TEMPLATE DELETION: final answer, nothing was created.
+    st.submitting = false;
+    st.phase = 'deleted';
+    planRunStartRender();
+    return;
+  }
   if (result && result.outcome === 'templateArchived') {
     // TEMPLATE ARCHIVAL: the server says this Template is archived. Nothing
     // was created, so this is a final answer for this screen (no Retry).
@@ -1018,10 +1030,11 @@ function planRunStartOnArchiveChange() {
   var st = planRunStartState;
   if (!st || st.submitting || !st.templateId) return;
   if (st.phase !== 'confirmingValues' && st.phase !== 'changedOnAnotherDevice' && st.phase !== 'loadingProfile') return;
-  if (typeof taIsArchived !== 'function' || typeof taConfirmed !== 'function' || !taConfirmed() || !taIsArchived(st.templateId)) return;
+  var deleted = typeof tdIsDeleted === 'function' && tdIsDeleted(st.templateId);
+  if (!deleted && (typeof taIsArchived !== 'function' || typeof taConfirmed !== 'function' || !taConfirmed() || !taIsArchived(st.templateId))) return;
   if (st.readTimeoutHandle) clearTimeout(st.readTimeoutHandle);
   planRunStartEpoch++;
-  planRunStartState = { phase: 'archived', epoch: planRunStartEpoch, ctx: st.ctx, templateId: st.templateId, ownerUid: st.ownerUid };
+  planRunStartState = { phase: deleted ? 'deleted' : 'archived', epoch: planRunStartEpoch, ctx: st.ctx, templateId: st.templateId, ownerUid: st.ownerUid };
   planRunStartRender();
 }
 
@@ -1303,6 +1316,10 @@ function planRunStartRender() {
     // and-reopen recovery readError relies on.
     html += '<div data-testid="start-read-timed-out" style="padding:8px;border-radius:6px;background:#ffe;color:#740">This is taking longer than expected. We couldn’t confirm this Program’s details. Nothing was started.</div>';
     html += '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-start" data-testid="start-retry-read-btn" data-planrun-start-action="retry-read">Retry</button></div>';
+  } else if (st.phase === 'deleted') {
+    // TEMPLATE DELETION
+    html += '<div data-testid="start-deleted" style="padding:8px;border-radius:6px;background:#ffe;color:#740">This Program Template was permanently deleted, so a new Run can’t be started from it. Nothing was started.</div>';
+    html += '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="start-close-btn" data-planrun-start-action="back-to-programs">Back to Programs</button></div>';
   } else if (st.phase === 'archived') {
     // TEMPLATE ARCHIVAL
     html += '<div data-testid="start-archived" style="padding:8px;border-radius:6px;background:#ffe;color:#740">This Program Template is archived, so a new Run can’t be started from it. Nothing was started. To use it again, unarchive it from Archived Templates in PLAN. Runs already started from it continue in TRAIN.</div>';
