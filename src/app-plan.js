@@ -17300,7 +17300,7 @@ function planCanonicalLibraryDeleteSectionHtml(st) {
   if (el.status === 'checking') return html + '<p class="pl-note" data-testid="profile-delete-checking">Checking whether it can be permanently deleted…</p>';
   if (el.status === 'eligible') {
     var can = typeof tdConfirmed === 'function' && tdConfirmed() && !(typeof tdBusy !== 'undefined' && tdBusy);
-    return html + '<p class="pl-note" data-testid="profile-delete-eligible">No Program Run has used this Template and nothing depends on it, so it can be deleted permanently. This can’t be undone.</p>' +
+    return html + '<p class="pl-note" data-testid="profile-delete-eligible">It can be deleted permanently. Program Runs started from it keep working, and their workouts and History are kept. This can’t be undone.</p>' +
       '<div class="pl-actions"><button type="button" class="pl-btn pl-btn-danger" data-testid="profile-delete-btn" ' + (can ? '' : 'disabled') + ' onclick="planCanonicalLibraryDeleteFromProfile()">' + ((typeof tdBusy !== 'undefined' && tdBusy) ? 'Deleting…' : 'Delete permanently') + '</button></div>';
   }
   var reasons = (el.reasons || []).map(function (r) { return '<li data-testid="profile-delete-reason" data-reason="' + escapeHtml(r.code) + '">' + escapeHtml(r.text) + '</li>'; }).join('');

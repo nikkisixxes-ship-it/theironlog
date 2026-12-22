@@ -53,7 +53,6 @@ var TD_TEMPLATE_COLLECTIONS = [
 var TD_GATEWAY_COLLECTIONS = ['planSetRevisions', 'planSets'];
 // Removed last (the gateway is how a set record proves which Template it belongs to).
 var TD_COMMIT_COLLECTIONS = ['canonicalOperations', 'planCommitGateways'];
-var TD_LINEAGE_COLLECTIONS = TD_TEMPLATE_COLLECTIONS.concat(TD_GATEWAY_COLLECTIONS);
 var TD_BATCH = 400;
 var TD_BATCH_GATEWAYS = 10;   // the Rules' lookup limit is 20 per request (tested: 19 allowed, 20 refused)
 
@@ -107,129 +106,40 @@ function tdOpRead(uid, tid) { try { var o = JSON.parse(localStorage.getItem(tdOp
 function tdOpWrite(uid, tid, o) { try { localStorage.setItem(tdOpKey(uid, tid), JSON.stringify(o)); } catch (e) {} }
 function tdOpClear(uid, tid) { try { localStorage.removeItem(tdOpKey(uid, tid)); } catch (e) {} }
 
-function tdSlotId(uid, tid) {
-  if (typeof planRunBuildActiveSlotId !== 'function') return null;
-  try { return planRunBuildActiveSlotId(uid, tid) || null; } catch (e) { return null; }
-}
 async function tdServerGet(ref) { return ref.get({ source: 'server' }); }
 async function tdServerQuery(q) { return q.get({ source: 'server' }); }
 function tdChunks(list, n) { var out = []; for (var i = 0; i < list.length; i += n) out.push(list.slice(i, i + n)); return out; }
 
 // ---- eligibility (read from the server; any failure = can't be checked) -----------------
+// OPTION A: a Program Run keeps its own complete copy of what it needs (occurrences with
+// assignments, sets and Rules; progression and series state; name snapshot), written by
+// Start, and nothing that runs a Run reads the Template afterwards. So Runs, workouts,
+// decisions and copies made from a Template never block its deletion. A Template can be
+// deleted once it is archived and not already deleted -- exactly what the S3J Rules check.
 // Returns { status: 'eligible'|'blocked'|'unknown', reasons: [{code, text}], expectedState }.
-//   - It stops as soon as one blocker is confirmed: no further queries are started.
-//   - A confirmed blocker is kept even if another check (already running) then fails.
-//   - 'eligible' only when EVERY check completed and found nothing; any failure with no
-//     confirmed blocker is 'unknown' (never eligible).
-//   - Independent queries run side by side, at most TD_QUERY_CONCURRENCY at a time.
-var TD_QUERY_CONCURRENCY = 8;
+// Reads in order; the first definitive answer returns at once; any failure = 'unknown'
+// (never eligible). The deletion re-runs this check and its transaction re-reads all three.
 var TD_REASON = {
   deleted: 'It has already been permanently deleted.',
   notTemplate: 'It couldn’t be confirmed as a saved Template of this account.',
-  notArchived: 'It isn’t archived. Only archived Templates can be deleted.',
-  usedByRun: 'A Program Run was started from it. Templates that any Run has used (active, ended or completed) are kept so that Run history stays complete.',
-  usedByWorkout: 'A logged workout refers to it.',
-  progressionState: 'Saved progression values refer to it.',
-  duplicationDependency: 'Another Template was created from parts of this one and still refers to it.',
-  duplicationUnknownOwner: 'A copied record refers to this Template and its owner couldn’t be identified.'
+  notArchived: 'It isn’t archived. Only archived Templates can be deleted.'
 };
-// Runs task functions with at most `limit` in flight. Each task gets the shared state and
-// may set state.blocker. Stops starting tasks once a blocker is confirmed or a task fails;
-// waits for the ones already running. Resolves (never rejects).
-function tdPool(tasks, limit, state) {
-  var next = 0;
-  return new Promise(function (resolve) {
-    var running = 0;
-    // Each task is started in its own call, so it runs its own query.
-    function start(task) {
-      Promise.resolve().then(function () { return task(state); })
-        .catch(function (e) { state.failed = state.failed || e || true; })
-        .then(function () { running--; pump(); });
-    }
-    function pump() {
-      if (running === 0 && (next >= tasks.length || state.blocker || state.failed)) { resolve(); return; }
-      while (running < limit && next < tasks.length && !state.blocker && !state.failed) {
-        running++;
-        start(tasks[next++]);
-      }
-    }
-    pump();
-  });
-}
 async function tdCheckEligibility(tid) {
   var uid = tdUid();
-  var state = { blocker: null, failed: null };
-  function block(code) { if (!state.blocker) state.blocker = { code: code === 'duplicationUnknownOwner' ? 'duplicationDependency' : code, text: TD_REASON[code] }; }
-  function blocked(extra) { return Object.assign({ status: 'blocked', reasons: [state.blocker] }, extra || {}); }
-  function unknown(e) { return { status: 'unknown', reasons: [{ code: 'unknown', text: 'The app couldn’t check with the server whether it can be deleted (check your connection).' }], error: e && e.code }; }
-  var ad = null;
+  function blocked(code, extra) { return Object.assign({ status: 'blocked', reasons: [{ code: code, text: TD_REASON[code] }] }, extra || {}); }
   try {
     var user = tdUser();
-    // Stage 1 (in order; each is a definitive gate).
-    if ((await tdServerGet(user.collection('planTemplateDeletions').doc(tid))).exists) { block('deleted'); return blocked(); }
+    if ((await tdServerGet(user.collection('planTemplateDeletions').doc(tid))).exists) return blocked('deleted');
     var head = await tdServerGet(user.collection('planTemplates').doc(tid));
     var hd = head.exists ? head.data() : null;
-    if (!hd || hd.ownerUid !== uid || hd.templateId !== tid || hd.recordType !== 'planTemplateSubject' || hd.lifecycleState !== 'active') { block('notTemplate'); return blocked(); }
+    if (!hd || hd.ownerUid !== uid || hd.templateId !== tid || hd.recordType !== 'planTemplateSubject' || hd.lifecycleState !== 'active') return blocked('notTemplate');
     var ah = await tdServerGet(user.collection('planTemplateArchiveHeads').doc(tid));
-    ad = ah.exists ? ah.data() : null;
-    if (!ad || ad.archived !== true) { block('notArchived'); return blocked({ expectedState: ad ? ad.stateNumber : 0 }); }
-    var slotId = tdSlotId(uid, tid);
-    if (!slotId) return unknown();
-  } catch (e) { return state.blocker ? blocked() : unknown(e); }
-  var expectedState = ad.stateNumber;
-
-  // Stage 2: every direct reference, side by side.
-  var q1 = function (col) { return function (st) { return tdServerQuery(user.collection(col).where('planTemplateId', '==', tid).limit(1)); }; };
-  await tdPool([
-    async function () { if ((await tdServerGet(user.collection('planProgramRunActiveSlot').doc(slotId))).exists) block('usedByRun'); },
-    async function () { if (!(await q1('planProgramRuns')()).empty) block('usedByRun'); },
-    async function () { if (!(await q1('workouts')()).empty) block('usedByWorkout'); },
-    async function () { if (!(await q1('workoutRevisions')()).empty) block('usedByWorkout'); },
-    async function () { if (!(await q1('planProgressionState')()).empty) block('progressionState'); }
-  ], TD_QUERY_CONCURRENCY, state);
-  if (state.blocker) return blocked({ expectedState: expectedState });
-  if (state.failed) return unknown(state.failed);
-
-  // Stage 3: duplication provenance. Every record in this Template's history (its manifest
-  // chunks list them all, and its own records name them), then any record of ANOTHER
-  // Template copied from one of them.
-  var ids = {}; ids[tid] = true;
-  var gather = [async function () {
-    (await tdServerQuery(user.collection('planGraphManifestChunks').where('templateId', '==', tid))).docs.forEach(function (c) {
-      (c.data().entries || []).forEach(function (e) { if (e && typeof e.subjectId === 'string') ids[e.subjectId] = true; });
-    });
-  }].concat(TD_TEMPLATE_COLLECTIONS.filter(function (col) { return col !== 'planGraphManifestChunks'; }).map(function (col) {   // chunks: read just above
-    return async function () { (await tdServerQuery(user.collection(col).where('templateId', '==', tid))).docs.forEach(function (d) { var x = d.data(); if (typeof x.subjectId === 'string') ids[x.subjectId] = true; }); };
-  }));
-  await tdPool(gather, TD_QUERY_CONCURRENCY, state);
-  if (state.failed) return unknown(state.failed);
-
-  var gatewayTemplate = {};
-  async function ownerTemplateOf(x) {
-    if (typeof x.templateId === 'string') return x.templateId;
-    if (typeof x.gatewayId !== 'string') return null;
-    if (!(x.gatewayId in gatewayTemplate)) gatewayTemplate[x.gatewayId] = tdServerGet(user.collection('planCommitGateways').doc(x.gatewayId)).then(function (g) { return g.exists ? (g.data().templateId || null) : null; });
-    return gatewayTemplate[x.gatewayId];
+    var ad = ah.exists ? ah.data() : null;
+    if (!ad || ad.archived !== true) return blocked('notArchived', { expectedState: ad ? ad.stateNumber : 0 });
+    return { status: 'eligible', reasons: [], expectedState: ad.stateNumber };
+  } catch (e) {
+    return { status: 'unknown', reasons: [{ code: 'unknown', text: 'The app couldn’t check with the server whether it can be deleted (check your connection).' }], error: e && e.code };
   }
-  var parts = tdChunks(Object.keys(ids).sort(), 30);
-  var lineage = [];
-  TD_LINEAGE_COLLECTIONS.forEach(function (col) {
-    parts.forEach(function (part) {
-      lineage.push(async function (st) {
-        var hits = await tdServerQuery(user.collection(col).where('duplicatedFromSubjectId', 'in', part));
-        for (var hi = 0; hi < hits.docs.length && !st.blocker; hi++) {
-          var owner = await ownerTemplateOf(hits.docs[hi].data());
-          if (owner === tid) continue;                       // copied within this same Template
-          if (owner && tdIsDeleted(owner)) continue;          // a deleted Template (being cleaned up)
-          block(owner ? 'duplicationDependency' : 'duplicationUnknownOwner');
-        }
-      });
-    });
-  });
-  await tdPool(lineage, TD_QUERY_CONCURRENCY, state);
-  if (state.blocker) return blocked({ expectedState: expectedState });
-  if (state.failed) return unknown(state.failed);
-  return { status: 'eligible', reasons: [], expectedState: expectedState };
 }
 // Runs a fresh check for a Profile (results are only ever used for what is shown;
 // the deletion itself checks again).
@@ -252,9 +162,6 @@ async function tdCommit(uid, tid, operationId, expectedState) {
   var headRef = user.collection('planTemplates').doc(tid);
   var sumRef = user.collection('planTemplateSummaries').doc(tid);
   var archRef = user.collection('planTemplateArchiveHeads').doc(tid);
-  var slotId = tdSlotId(uid, tid);
-  if (!slotId) return { outcome: 'unknown' };
-  var slotRef = user.collection('planProgramRunActiveSlot').doc(slotId);
   return fsDb.runTransaction(async function (tx) {
     var rec = await tx.get(recRef);
     if (rec.exists) return rec.data().operationId === operationId ? { outcome: 'alreadyDeleted' } : { outcome: 'deletedElsewhere' };
@@ -265,8 +172,6 @@ async function tdCommit(uid, tid, operationId, expectedState) {
     var ad = a.exists ? a.data() : null;
     if (!ad || ad.archived !== true) return { outcome: 'notArchived', current: ad };
     if (ad.stateNumber !== expectedState) return { outcome: 'changed', current: ad };
-    var s = await tx.get(slotRef);
-    if (s.exists) return { outcome: 'usedByRun' };
     await tx.get(sumRef);
     tx.set(recRef, {
       ownerUid: uid, templateId: tid, operationId: operationId,
@@ -362,7 +267,8 @@ function tdStartDelete(tid, name) {
   var nm = name ? '“' + tdEsc(name) + '”' : 'this Program Template';
   wcExplain('Delete permanently?',
     '<p data-testid="td-confirm-intro">' + nm + ' and its whole revision history will be <b>permanently deleted</b>.</p>' +
-    '<p data-testid="td-confirm-final"><b>This can’t be undone.</b> It can’t be restored, edited or used to start a Run afterwards. No Run, workout or other Template is affected.</p>', [
+    '<p data-testid="td-confirm-final"><b>This can’t be undone.</b> It can’t be restored, edited or used to start a Run afterwards.</p>' +
+    '<p data-testid="td-confirm-kept">Program Runs started from it, including one still in progress, keep working. Their workouts, decisions and History are kept, and copies of it are not affected.</p>', [
       { label: 'Delete permanently', cls: 'btn-danger', testid: 'td-confirm-delete-btn', action: function () { tdRun(tid, null, name); } },
       { label: 'Cancel', cls: 'btn-ghost', testid: 'td-cancel-btn', action: function () {} }
     ]);
@@ -409,7 +315,6 @@ async function tdRun(tid, retry, name) {
   if (res.outcome === 'deletedElsewhere') { tdOpClear(uid, tid); tdStore.deleted[tid] = tdStore.deleted[tid] || { templateId: tid, purgeState: 'pending' }; tdAfterDeleted(tid); wcExplain('Already deleted', '<p data-testid="td-already">This Template was already permanently deleted on another device.</p>'); return; }
   if (res.outcome === 'notArchived') { tdOpClear(uid, tid); tdRefreshEligibility(tid); wcExplain('Not deleted', '<p data-testid="td-not-archived">This Template is no longer archived (it was unarchived on another device), so it can’t be deleted. Nothing was changed.</p>'); return; }
   if (res.outcome === 'changed') { tdOpClear(uid, tid); tdRefreshEligibility(tid); wcExplain('Not deleted', '<p data-testid="td-changed">This Template’s archive state changed on another device after it was checked. Nothing was changed. Check it again before deleting.</p>'); return; }
-  if (res.outcome === 'usedByRun') { tdOpClear(uid, tid); tdRefreshEligibility(tid); wcExplain('Not deleted', '<p data-testid="td-used">A Program Run was started from this Template, so it is kept. Nothing was changed.</p>'); return; }
   if (res.outcome === 'refused') { tdOpClear(uid, tid); wcExplain('Not deleted', '<p data-testid="td-refused">This Template couldn’t be confirmed as a saved Template of this account. Nothing was changed.</p>'); return; }
   if (res.code === 'permission-denied') { tdOpClear(uid, tid); tdRefreshEligibility(tid); wcExplain('Not deleted', '<p data-testid="td-denied">The database refused the deletion. Nothing was changed.</p>'); return; }
   wcExplain('Not confirmed', '<p data-testid="td-not-confirmed">The app couldn’t confirm whether the Template was deleted (check your connection). “Try again” checks whether it was and never repeats it.</p>', [

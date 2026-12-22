@@ -1182,6 +1182,15 @@ function planRunUiMenuOpenTemplate() {
   var run = planRunUiState.runs.filter(function (r) { return r.planRunId === id; })[0];
   if (!run || !run.planTemplateId) return;
   var templateId = run.planTemplateId;
+  // TEMPLATE DELETION (Option A): the Run keeps working from its own copy; its Template is gone.
+  if (typeof tdIsDeleted === 'function' && tdIsDeleted(templateId)) {
+    var nm = typeof escapeHtml === 'function' ? escapeHtml(run.nameSnapshot || 'this Run') : 'this Run';
+    var body = '<p data-testid="planrun-template-deleted">The Template that “' + nm + '” was started from has been permanently deleted.</p>' +
+      '<p>This Run keeps working: its Sessions, workouts, progression and History are kept.</p>';
+    if (typeof wcExplain === 'function') wcExplain('Template deleted', body);
+    else if (typeof showToast === 'function') showToast('This Run’s Template was permanently deleted. The Run keeps working.', 'error');
+    return;
+  }
   showPage('page-programs');
   var tries = 0;
   (function openWhenReady() {
