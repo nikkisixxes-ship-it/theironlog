@@ -3734,7 +3734,7 @@ function sanitizeSetPRFlags(s) {
 // None of this changes this function's own behavior for any ordinary
 // (non-Program-Run) workout.
 // RUN WORKOUT CORRECTIONS: a correction of a finished Run workout follows the
-// same Run row/set rules (supplemental sets, 'added' rows, no + PR Set). Every
+// same Run row/set rules (supplemental sets and 'added' rows). Every
 // Run-STATE path (Finish, references, replacements, drafts) still checks
 // currentWorkout.canonicalRun itself, which a correction never has.
 // PHASE 2C: an individual-workout correction uses the ordinary Logger paths.
@@ -3797,18 +3797,13 @@ function removeSet(exIdx, si) {
 // ==================== PR SET ====================
 function addPRSet(idx) {
   if (!currentWorkout) return;
-  // SUPPLEMENTAL-SET CORRECTION: + PR Set remains out of scope for this
-  // correction (it targets + Set only, per the task's own required
-  // behavior) -- a Run-linked Session still declines it here, unchanged
-  // in substance. Only the message is updated: the old copy ("logs
-  // exactly its prescribed sets") would now be inaccurate, since + Set can
-  // add a Set, and it pointed the person nowhere useful.
-  if (planRunLoggerIsCanonicalRunSession()) { showToast('Program Run Sessions don\'t support + PR Set. Use + Set to add an extra set instead.', 'error'); return; }
+  // A Run PR suggestion is an ordinary supplemental Set. It has no prescribed
+  // identity and never supplies prescribed progression evidence.
   const ex = currentWorkout.exercises[idx]; const exData = getExercise(ex.exerciseId); if (!exData) return;
   const isTime = exData.tracking === 'time' || exData.tracking === 'weight_time'; const isBW = exData.tracking === 'bodyweight_reps';
   // PR-E1RM-SPEC-R4 §9: not offered for bodyweight exercises (no estimate-based target).
   if (isBW) { showToast('+ PR Set isn’t available for bodyweight exercises. Add a set with + Set instead.', 'error'); return; }
-  let newSet = { weight: '', reps: '', time: '', rpe: '', completed: false }; let targetInfo = '';
+  let newSet = planRunLoggerIsCanonicalRunSession() ? planRunFreshSupplementalSet() : { weight: '', reps: '', time: '', rpe: '', completed: false }; let targetInfo = '';
   if (isTime) {
     const best = getBestTime(ex.exerciseId); if (!best) { showToast('No previous time found', 'error'); return; }
     newSet.time = String(best + 5); ex.sets.push(newSet); targetInfo = `Target: ${best+5}s (best: ${best}s)`;
