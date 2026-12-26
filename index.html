@@ -10,16 +10,16 @@
 <link rel="apple-touch-icon" sizes="152x152" href="icons/il-touch-152-90378b27.png">
 <link rel="icon" type="image/png" sizes="32x32" href="icons/il-favicon-32-334ab2b4.png">
 <title>IRON LOG</title>
-<meta name="ironlog-build" content="2026-12-21b">
+<meta name="ironlog-build" content="2026-12-24f">
 <script>window.__ironlogPreviewFeatures = { failureRecommendations: true };</script>
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700;900&family=Barlow:wght@300;400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="releases/2026-12-21b/styles.css">
+<link rel="stylesheet" href="releases/2026-12-24f/styles.css">
 <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js"></script>
 <!-- Chart.js for E1RM progress graph -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
-<script src="releases/2026-12-21b/app-update.js"></script>
+<script src="releases/2026-12-24f/app-update.js"></script>
 </head>
 <body>
 
@@ -225,6 +225,7 @@
          "currently disabled" message is dead code for the real production
          state, reachable only if the flag were ever switched back off. -->
     <div class="page" id="page-run-start"></div>
+    <div class="page" id="page-run-fixed-refs"></div>
 
   </div><!-- /#main -->
 
@@ -672,14 +673,14 @@
 <div id="toast"></div>
 
 <!-- Scripts — order matters: firebase -> data -> library -> core -->
-<script src="releases/2026-12-21b/firebase.js"></script>
-<script src="releases/2026-12-21b/stats-exact.js"></script>
-<script src="releases/2026-12-21b/app-data.js"></script>
-<script src="releases/2026-12-21b/app-library.js"></script>
-<script src="releases/2026-12-21b/app-collections.js"></script>
-<script src="releases/2026-12-21b/app-plan.js"></script>
-<script src="releases/2026-12-21b/plan-save-worker.js"></script>
-<script src="releases/2026-12-21b/firebase-plan-progression.js"></script>
+<script src="releases/2026-12-24f/firebase.js"></script>
+<script src="releases/2026-12-24f/stats-exact.js"></script>
+<script src="releases/2026-12-24f/app-data.js"></script>
+<script src="releases/2026-12-24f/app-library.js"></script>
+<script src="releases/2026-12-24f/app-collections.js"></script>
+<script src="releases/2026-12-24f/app-plan.js"></script>
+<script src="releases/2026-12-24f/plan-save-worker.js"></script>
+<script src="releases/2026-12-24f/firebase-plan-progression.js"></script>
 <!-- SLICE 1 ADDITION -- canonical Program-Run persistence + UI.
      ROUND 5 CORRECTION: this comment previously said
      "CANONICAL_PLAN_RUN_CAPABILITY_ENABLED is hardcoded false in
@@ -690,12 +691,14 @@
      supplemental-set deployment, a confirmed baseline fact for this round,
      not a new finding), so loading these scripts DOES change what a real
      user sees today. -->
-<script src="releases/2026-12-21b/plan-run-model.js"></script>
-<script src="releases/2026-12-21b/plan-run-failure-model.js"></script>
-<script src="releases/2026-12-21b/firebase-plan-run.js"></script>
-<script src="releases/2026-12-21b/app-plan-run-attempts.js"></script>
-<script src="releases/2026-12-21b/app-plan-run-ui.js"></script>
-<script src="releases/2026-12-21b/app-plan-run-start-ui.js"></script>
+<script src="releases/2026-12-24f/plan-run-model.js"></script>
+<script src="releases/2026-12-24f/plan-run-fixed-refs.js"></script>
+<script src="releases/2026-12-24f/plan-run-failure-model.js"></script>
+<script src="releases/2026-12-24f/firebase-plan-run.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-attempts.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-ui.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-start-ui.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-fixed-refs-ui.js"></script>
 <!-- OPTIONAL PROGRESSION STARTING VALUES ROUND 6 CORRECTION ADDITION -- the
      "Needs Attention" (unresolved training-max) surface (see this file's
      own header). ROUND 5 CORRECTION: this previously said loading it
@@ -705,18 +708,18 @@
      been enabled since Stage 6, so this DOES change what a real user sees
      today. VISUAL-ALIGNMENT CORRECTION: this file is now the contextual
      Training Max prompt (#modal-planrun-tm), not a TRAIN section. -->
-<script src="releases/2026-12-21b/app-plan-run-training-max-ui.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-training-max-ui.js"></script>
 <!-- LOGGER-FINISH SLICE ADDITION -- Run-aware real logger launch + Finish
      (see this file's own header). ROUND 5 CORRECTION: this previously said
      loading it "changes nothing a real user sees until CANONICAL_PLAN_RUN_
      CAPABILITY_ENABLED is separately, explicitly activated" -- stale/
      wrong, same correction as above: the capability has been enabled since
      Stage 6, so this DOES change what a real user sees today. -->
-<script src="releases/2026-12-21b/app-plan-run-logger-ui.js"></script>
-<script src="releases/2026-12-21b/app-plan-run-failure-ui.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-logger-ui.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-failure-ui.js"></script>
 <!-- RELEASE C -- Program Run Training Max / Working Load logger controls
      (spec 3.9 section 5). Saves only through the shared attempt controller. -->
-<script src="releases/2026-12-21b/app-plan-run-ref-edit-ui.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-ref-edit-ui.js"></script>
 <!-- END RUN SLICE ADDITION -- the End Run control on the active-Run card
      (see this file's own header). ROUND 5 CORRECTION: this previously said
      loading it "changes nothing a real user sees until CANONICAL_PLAN_RUN_
@@ -724,20 +727,20 @@
      wrong, same correction as the script-tag comments above: the
      capability has been enabled since Stage 6, so this DOES change what a
      real user sees today. -->
-<script src="releases/2026-12-21b/app-plan-run-end-ui.js"></script>
+<script src="releases/2026-12-24f/app-plan-run-end-ui.js"></script>
 <!-- RUN WORKOUT CORRECTIONS (Phase 1): versioned corrections of finished Program Run workouts.
      Loaded BEFORE app-core.js so its listeners exist before sign-in can run (F1). -->
-<script src="releases/2026-12-21b/workout-corrections.js"></script>
-<script src="releases/2026-12-21b/workout-corrections-values.js"></script>
-<script src="releases/2026-12-21b/workout-deletions.js"></script>
-<script src="releases/2026-12-21b/template-archive.js"></script>
-<script src="releases/2026-12-21b/template-deletion.js"></script>
-<script src="releases/2026-12-21b/app-core.js"></script>
-<script src="releases/2026-12-21b/load-solver.js"></script>
-<script src="releases/2026-12-21b/app-equipment.js"></script>
-<script src="releases/2026-12-21b/app-exercise-loading.js"></script>
-<script src="releases/2026-12-21b/app-load-calc.js"></script>
-<script src="releases/2026-12-21b/app-recording.js"></script>
-<script src="releases/2026-12-21b/app-rest-timer.js"></script>
+<script src="releases/2026-12-24f/workout-corrections.js"></script>
+<script src="releases/2026-12-24f/workout-corrections-values.js"></script>
+<script src="releases/2026-12-24f/workout-deletions.js"></script>
+<script src="releases/2026-12-24f/template-archive.js"></script>
+<script src="releases/2026-12-24f/template-deletion.js"></script>
+<script src="releases/2026-12-24f/app-core.js"></script>
+<script src="releases/2026-12-24f/load-solver.js"></script>
+<script src="releases/2026-12-24f/app-equipment.js"></script>
+<script src="releases/2026-12-24f/app-exercise-loading.js"></script>
+<script src="releases/2026-12-24f/app-load-calc.js"></script>
+<script src="releases/2026-12-24f/app-recording.js"></script>
+<script src="releases/2026-12-24f/app-rest-timer.js"></script>
 </body>
 </html>

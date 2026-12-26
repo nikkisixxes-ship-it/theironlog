@@ -112,6 +112,7 @@ function planFormatSetSummary(s, includeNoteTag, workingLoadEligible) {
     else if (s.loadType === 'fixed' && workingLoadEligible) loadStr = 'Working Load';
     else if (s.loadType === 'percentTM' && s.percent) loadStr = `${s.percent}% TM`;
     else if (s.loadType === 'percent1RM' && s.percent) loadStr = `${s.percent}% 1RM`;
+    else if (s.loadType === 'percentE1RM' && s.percent) loadStr = `${s.percent}% E1RM`;
     else if (s.loadType === 'bodyweight') loadStr = s.addedWeight ? `BW + ${s.addedWeight}` : 'BW';
 
     let repsStr = '\u2014';
@@ -15979,12 +15980,21 @@ function planCanonicalEditorRender() {
         '</select></label>';
     }
     function pair(a, b) { return '<div class="pl-pair">' + a + (b || '<span></span>') + '</div>'; }
+    // FIXED PERCENTAGE REFERENCES: one "Load Percentage" load with a Reference
+    // (Training Max = 'percentTM', unchanged; Estimated 1RM = 'percentE1RM';
+    // 1RM = 'percent1RM'). Choosing Load Percentage starts on Training Max.
+    var isPct = set.loadType === 'percentTM' || set.loadType === 'percentE1RM' || set.loadType === 'percent1RM';
+    var loadCall = 'planCanonicalEditorHandleSetSetField(' + mi + ',' + si + ',' + ei + ',' + seti + ',\'loadType\',this.value===\'percent\'?\'percentTM\':this.value);planUiRefreshSetSummary(' + mi + ',' + si + ',' + ei + ',' + seti + ')';
+    var loadOpts = [{ v: '', label: 'Blank' }, { v: 'fixed', label: 'Fixed Weight' }, { v: 'percent', label: 'Load Percentage' }, { v: 'bodyweight', label: 'Bodyweight' }];
+    var loadSel = isPct ? 'percent' : (set.loadType || '');
+    var loadSelect = '<label class="pl-field"><span>Load</span><select data-testid="set-loadType"' + idx + ' ' + lockedAttr + ' onchange="' + loadCall + '">' +
+      loadOpts.map(function (o) { return '<option value="' + o.v + '" ' + (loadSel === o.v ? 'selected' : '') + '>' + o.label + '</option>'; }).join('') + '</select></label>';
     var loadValue = set.loadType === 'fixed' ? num('weight', 'Weight (' + unit + ')')
-      : set.loadType === 'percentTM' ? num('percent', 'Percent TM')
-      : set.loadType === 'percent1RM' ? num('percent', 'Percent 1RM')
+      : isPct ? num('percent', 'Percent')
       : set.loadType === 'bodyweight' ? num('addedWeight', 'Added weight (' + unit + ')')
       : '';
-    var html = pair(typeSelect('loadType', 'Load', [{ v: '', label: 'Blank' }, { v: 'fixed', label: 'Fixed Weight' }, { v: 'percentTM', label: '% TM' }, { v: 'percent1RM', label: '% 1RM' }, { v: 'bodyweight', label: 'Bodyweight' }]), loadValue);
+    var html = pair(loadSelect, loadValue);
+    if (isPct) html += pair(typeSelect('loadType', 'Reference', [{ v: 'percentTM', label: 'Training Max' }, { v: 'percentE1RM', label: 'Estimated 1RM' }, { v: 'percent1RM', label: '1RM' }]).replace('data-testid="set-loadType"', 'data-testid="set-percentReference"'), '');
     html += pair(typeSelect('repsType', 'Reps', [{ v: '', label: 'Blank' }, { v: 'fixed', label: 'Fixed' }, { v: 'range', label: 'Range' }]),
       set.repsType === 'fixed' ? num('reps', 'Reps') : set.repsType === 'range' ? num('minReps', 'Minimum reps') : '');
     if (set.repsType === 'range') html += pair('<span></span>', num('maxReps', 'Maximum reps'));

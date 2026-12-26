@@ -55,7 +55,14 @@ var PLAN_RUN_COLLECTIONS = Object.freeze({
   // PROGRESSION SERIES FOUNDATION -- one Run-scoped, carry-forward value
   // stream per author-defined Progression series (see "PROGRESSION SERIES
   // FOUNDATION" sections below).
-  seriesState: 'planProgramRunSeriesState'
+  seriesState: 'planProgramRunSeriesState',
+  // FIXED PERCENTAGE REFERENCES (plan-run-fixed-refs.js): one Run-scoped
+  // Estimated 1RM / 1RM value per exercise and reference type, and the
+  // values a Session started with (written by Mark-In-Progress).
+  fixedReference: 'planProgramRunFixedReferences',
+  sessionReferenceStamp: 'planProgramRunSessionReferenceStamps',
+  // REVISION 1: which fixed references each Session needs, recorded at Start.
+  sessionReferenceRequirement: 'planProgramRunSessionReferenceRequirements'
 });
 
 // ---- Shared small vocabularies, mirrored byte-for-byte from the accepted
@@ -2934,7 +2941,11 @@ function planRunValidateStartPackage(pkg) {
   // series link. A package without series keeps exactly its original
   // ten-key shape and validation.
   var hasSeriesKey = planRunIsPlainObject(pkg) && Object.prototype.hasOwnProperty.call(pkg, 'progressionSeries');
-  if (!planRunExactKeys(pkg, hasSeriesKey ? PLAN_RUN_START_PACKAGE_KEYS.concat(['progressionSeries']) : PLAN_RUN_START_PACKAGE_KEYS)) return { ok: false, reason: 'malformedPackageShape' };
+  // FIXED PERCENTAGE REFERENCES: `fixedReferences` is another OPTIONAL key,
+  // present exactly when the Run's Sessions use an Estimated 1RM / 1RM load.
+  var hasFixedRefKey = planRunIsPlainObject(pkg) && Object.prototype.hasOwnProperty.call(pkg, 'fixedReferences');
+  var expectedPkgKeys = PLAN_RUN_START_PACKAGE_KEYS.concat(hasSeriesKey ? ['progressionSeries'] : []).concat(hasFixedRefKey ? ['fixedReferences'] : []);
+  if (!planRunExactKeys(pkg, expectedPkgKeys)) return { ok: false, reason: 'malformedPackageShape' };
   var idFields = ['operationId', 'ownerUid', 'planTemplateId', 'planRunId', 'headRevisionId', 'manifestId', 'graphHash'];
   if (idFields.some(function (k) { return !planRunIsId(pkg[k]); })) return { ok: false, reason: 'malformedPackageShape' };
   if (typeof pkg.nameSnapshot !== 'string') return { ok: false, reason: 'malformedPackageShape' };
@@ -2957,6 +2968,13 @@ function planRunValidateStartPackage(pkg) {
   if (planRunArrayHasDuplicates(allEnabledRuleIds)) return { ok: false, reason: 'duplicateEnabledRuleAcrossOccurrences' };
   var seriesCheck = planRunValidateStartSeries(pkg, hasSeriesKey);
   if (!seriesCheck.ok) return seriesCheck;
+  // FIXED PERCENTAGE REFERENCES: one confirmed value per (exercise, type) used.
+  if (typeof fxValidateStartFixedReferences !== 'function') {
+    if (hasFixedRefKey || pkg.occurrences.some(function (o) { return o.assignments.some(function (a) { return (a.orderedSets || []).some(function (os) { return os && os.prescribed && os.prescribed.loadType === 'percentE1RM'; }); }); })) return { ok: false, reason: 'fixedReferencesRequireFeatureBuild' };
+  } else {
+    var fxCheck = fxValidateStartFixedReferences(pkg, hasFixedRefKey);
+    if (!fxCheck.ok) return fxCheck;
+  }
   // Enabled Rules that belong to a series get their starting value once, per
   // series (pkg.progressionSeries); only the remaining Rules appear in
   // progressionInitialValues -- exactly as every Rule did before.
@@ -3511,7 +3529,7 @@ function planRunPreflightStart(pkg, startContext) {
   // document instead.
   var seriesList = Array.isArray(pkg.progressionSeries) ? pkg.progressionSeries : [];
   var seriesMemberCount = seriesList.reduce(function (n, e) { return n + e.members.length; }, 0);
-  var estimatedWrites = 3 + occCount + (enabledRuleCount - seriesMemberCount) + seriesList.length; // Run + slot(claim) + receipt, one per occurrence, one per non-series enabled Rule, one per series
+  var estimatedWrites = 3 + occCount + (enabledRuleCount - seriesMemberCount) + seriesList.length + (Array.isArray(pkg.fixedReferences) ? pkg.fixedReferences.length : 0) + ((Array.isArray(pkg.fixedReferences) && typeof fxRefsUsedByAssignments === 'function') ? pkg.occurrences.filter(function (o) { return fxRefsUsedByAssignments(o.assignments).length > 0; }).length : 0); // fixed references + one requirement per Session using them; Run + slot(claim) + receipt, one per occurrence, one per non-series enabled Rule, one per series
   if (estimatedWrites > PLAN_RUN_SAFETY_CAPS.maxStartTransactionWrites) reasons.push('tooManyWrites');
   var estimatedBytes = occurrenceBytesTotal + planRunEstimateDocBytes({ pkg: pkg });
   if (estimatedBytes > PLAN_RUN_SAFETY_CAPS.maxEstimatedRequestBytes) reasons.push('estimatedRequestTooLarge');

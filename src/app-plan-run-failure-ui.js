@@ -311,8 +311,11 @@ function planRunFailureUiLoadsUnder(orderedSets, exerciseId, rule, v, amount) {
   return (orderedSets || []).map(function (os, i) {
     var p = os.prescribed || {}, s = ls[i] || {};
     var source = (p.loadType === 'fixed' && p.weight) ? 'written'
-      : ((s.weight !== '' && s.weight !== undefined && (s.autoType === 'workingLoad' || s.autoType === 'percentTM' || s.failureAdjusted)) ? 'value' : 'none');
-    return { summary: (typeof planFormatSetSummary === 'function') ? planFormatSetSummary(p, false, false) : '', weight: s.weight || '', source: source, reduced: !!s.failureAdjusted };
+      : ((s.weight !== '' && s.weight !== undefined && (s.autoType === 'workingLoad' || s.autoType === 'percentTM' || s.failureAdjusted)) ? 'value'
+      // FIXED PERCENTAGE REFERENCES (Revision 2): filled from the Run's fixed
+      // Estimated 1RM / 1RM when the Session opens, not by this decision.
+      : ((typeof fxKindForLoadType === 'function' && fxKindForLoadType(p.loadType)) ? 'fixedReference' : 'none'));
+    return { summary: (typeof planFormatSetSummary === 'function') ? planFormatSetSummary(p, false, false) : '', weight: s.weight || '', source: source, reduced: !!s.failureAdjusted, loadType: p.loadType || null };
   });
 }
 // The next applicable Session of a series, from a decision context:
@@ -340,6 +343,7 @@ function planRunFailureUiLoadRowsHtml(approveRows, declineRows, unit) {
     var dr = declineRows ? declineRows[i] : null;
     var txt;
     if (r.source === 'none') txt = 'not filled by the Program';
+    else if (r.source === 'fixedReference') txt = 'from this Run’s fixed ' + (fxKindForLoadType(r.loadType) === 'oneRm' ? '1RM' : 'Estimated 1RM') + ' (unchanged by this decision)';
     else if (r.source === 'written') txt = w(r.weight) + (r.reduced ? ' (written in PLAN, reduced by your reduction)' : ' (written in PLAN)') + (dr ? ' either way' : '');
     else if (!dr || dr.weight === r.weight) txt = w(r.weight) + (dr ? ' either way' : '');
     else txt = w(r.weight) + ' if you approve · ' + (dr.weight ? w(dr.weight) : 'not filled') + ' if you decline';

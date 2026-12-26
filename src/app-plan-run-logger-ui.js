@@ -463,7 +463,8 @@ function planRunLoggerLaunch(run, occurrence, startingLoads, launchCtx) {
   // opens exactly as before (synchronously, nothing read).
   var seriesLinked = planRunLoggerOccurrenceSeriesLinks(occurrence);
   if (!planRunLoggerLaunchContextOk(launchCtx)) return { refused: 'contextLeft' };
-  if (!planRunLoggerOccurrenceHasEnabledRule(occurrence)) return planRunLoggerOpenOccurrence(run, occurrence, null, startingLoads);
+  var usesFixedRefs = typeof fxRefsUsedByAssignments === 'function' && fxRefsUsedByAssignments(occurrence.assignments).length > 0;
+  if (!planRunLoggerOccurrenceHasEnabledRule(occurrence) && !usesFixedRefs) return planRunLoggerOpenOccurrence(run, occurrence, null, startingLoads);
   if (seriesLinked.length && (typeof planProgressionSeriesFeatureEnabled !== 'function' || !planProgressionSeriesFeatureEnabled())) {
     showToast('This Session uses a Progression series, which needs the newer version of the app. Nothing was changed.', 'error');
     return false;
@@ -495,7 +496,7 @@ function planRunLoggerLaunch(run, occurrence, startingLoads, launchCtx) {
       showToast('This Session\u2019s starting values can\u2019t be confirmed right now, so it wasn\u2019t opened. Nothing was changed.', 'error');
       return false;
     }
-    var refs = result.outcome === 'verified' ? { seriesValuesByRuleId: result.seriesValuesByRuleId || null, ruleValuesByRuleId: result.ruleValuesByRuleId || null } : null;
+    var refs = result.outcome === 'verified' ? { seriesValuesByRuleId: result.seriesValuesByRuleId || null, ruleValuesByRuleId: result.ruleValuesByRuleId || null, fixedRefs: result.fixedRefs || null } : null;
     var seriesVals = (refs && refs.seriesValuesByRuleId) || {};
     // FAILURE RECOMMENDATIONS: a series with an undecided miss waits for the
     // lifter's decision before its next Session opens.
@@ -627,6 +628,13 @@ function planRunLoggerResolveAssignment(a, refs, startingLoad) {
   var orderedSets = (ref && ref.isSeries && ref.value.scheduleOverride) ? ref.value.scheduleOverride.orderedSets : a.orderedSets;
   var sets = planRunLoggerRunSets(orderedSets, rowExerciseId, ref ? ref.rule : null, ref ? ref.value : null);
   var out = { ref: ref, rowExerciseId: rowExerciseId, orderedSets: orderedSets, sets: sets, unitMismatch: !!(ref && ref.value.currentValue.amount !== null && !ref.usable) };
+  // FIXED PERCENTAGE REFERENCES: Estimated 1RM / 1RM sets fill from the Run's
+  // fixed reference -- a started Session from its start stamp, a not-started
+  // one from the current value (fsPlanRunReadReferencesForOccurrence). Any
+  // reference that isn't available, or is in another unit, leaves its sets
+  // blank and is reported (out.fixedRefNotes: ['reason|exercise|kind']).
+  out.fixedRefNotes = (typeof fxResolveAssignmentSets === 'function')
+    ? fxResolveAssignmentSets(sets, orderedSets, a, rowExerciseId, refs ? (refs.fixedRefs || null) : null, planRunLoggerAppWeightUnit()) : [];
   out.startingLoadTargets = planRunLoggerStartingLoadTargets(out);
   // PRE-START STARTING LOADS: an optional, workout-only starting load fills
   // ONLY the target sets (never a written weight, a %TM/%1RM set or a
@@ -700,6 +708,7 @@ function planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads) {
   if (startingByAssignment === 'stale') return planRunLoggerRefuseStaleHandoff(startingLoads, occurrence);
   var seriesResolution = {};
   var unitMismatch = false;
+  var fixedRefBlank = [];
   // RECOMMENDED REPLACEMENTS (in-memory, per open Session; saved only in the
   // local recovery draft, never in the workout document):
   //   effectiveExerciseByAssignmentId -- the exercise each Assignment opens
@@ -733,6 +742,7 @@ function planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads) {
     // reference, same exercise, same prescription, same sets.
     var resolved = planRunLoggerResolveAssignment(a, refs, startingByAssignment ? startingByAssignment[a.planAssignmentId] : undefined);
     if (resolved.unitMismatch) unitMismatch = true;
+    if (resolved.fixedRefNotes && resolved.fixedRefNotes.length) fixedRefBlank = fixedRefBlank.concat(resolved.fixedRefNotes);
     var frOrderedSets = resolved.orderedSets;
     var sets = resolved.sets.map(function (loggerSet, si) {
       var os = frOrderedSets[si];
@@ -815,6 +825,8 @@ function planRunLoggerOpenOccurrence(run, occurrence, refs, startingLoads) {
   startWorkoutTimer();
   if (typeof awDraftBeginForCurrentWorkout === 'function') awDraftBeginForCurrentWorkout(); // ACTIVE-WORKOUT RECOVERY
   if (unitMismatch) showToast('A starting value is recorded in a different weight unit than your current setting, so it was not filled in.', 'error');
+  // FIXED PERCENTAGE REFERENCES: say which Estimated 1RM / 1RM sets were left blank, and why.
+  else if (fixedRefBlank.length && typeof fxBlankNoteText === 'function') showToast(fxBlankNoteText(fixedRefBlank), 'error');
   return true;
 }
 

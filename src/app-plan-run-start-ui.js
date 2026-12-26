@@ -283,7 +283,7 @@ function planRunStartCollectSeries(profileView) {
 // starting value for each series, [{ seriesId, amount, unit,
 // initializationSource }]. Omitted/empty for a Program with no series, which
 // then builds exactly the original package shape.
-function planRunStartBuildPackage(profile, planRunId, operationId, progressionInitialValues, hashDeps, seriesValues) {
+function planRunStartBuildPackage(profile, planRunId, operationId, progressionInitialValues, hashDeps, seriesValues, fixedReferences) {
   var receipt = profile.verificationReceipt;
   var pv = profile.profileView;
   var runnable = planRunStartFilterRunnableStructure(pv);
@@ -355,7 +355,60 @@ function planRunStartBuildPackage(profile, planRunId, operationId, progressionIn
       };
     });
   }
+  // FIXED PERCENTAGE REFERENCES: the confirmed Estimated 1RM / 1RM values,
+  // one per (exercise, reference type) the Sessions use.
+  if (Array.isArray(fixedReferences) && fixedReferences.length) pkg.fixedReferences = JSON.parse(JSON.stringify(fixedReferences));
   return pkg;
+}
+// FIXED PERCENTAGE REFERENCES: the (exercise, reference type) pairs the
+// runnable Sessions use, from the same prescribed sets Start snapshots.
+// FIXED PERCENTAGE REFERENCES (Revision 2): the Sessions as Start will
+// build them -- order, exercises, sets, and each Rule's series link and
+// success-approval marker (planRunStartBuildPackage's same tests) -- so the
+// references a Session could need through Repeat Prescription are counted
+// exactly as the Start transaction counts them.
+function planRunStartFxOccurrences(profileView) {
+  var failureOn = typeof planRunFailureFeatureEnabled === 'function' && planRunFailureFeatureEnabled();
+  var out = [];
+  planRunStartFilterRunnableStructure(profileView).forEach(function (mc, mcOrd) {
+    mc.sessions.forEach(function (sess, sOrd) {
+      out.push({ occurrenceId: 'm' + mcOrd + 's' + sOrd, microcycleOrdinal: mcOrd, sessionOrdinal: sOrd,
+        nameSnapshot: { microcycleName: mc.name, sessionName: sess.sessionName },
+        assignments: sess.assignments.map(function (a) {
+          return { exerciseId: a.exerciseId,
+            orderedSets: a.sets.map(function (st) { return { prescribed: planRunStartPickPrescribed(st) }; }),
+            rules: (a.rules || []).map(function (r) {
+              var e = { enabled: r.enabled === true };
+              if (r.enabled === true && typeof r.progressionSeriesId === 'string' && r.progressionSeriesId) e.progressionSeriesId = r.progressionSeriesId;
+              if (r.enabled === true && failureOn) e.successRequiresApproval = true;
+              return e;
+            }) };
+        }) });
+    });
+  });
+  return out;
+}
+function planRunStartCollectFixedRefs(profileView) {
+  return typeof fxRefsRequiredByOccurrences === 'function' ? fxRefsRequiredByOccurrences(planRunStartFxOccurrences(profileView)) : [];
+}
+// The first Session whose references could exceed the limit, with what
+// would occur together there: { sessionName, count, pairs, viaRepeat } or null.
+function planRunStartFixedRefLimitProblem(profileView) {
+  if (typeof fxSessionReferencePlan !== 'function') return null;
+  var occs = planRunStartFxOccurrences(profileView);
+  var plan = fxSessionReferencePlan(occs);
+  for (var i = 0; i < plan.length; i++) {
+    var pe = plan[i];
+    if (pe.maxTogether > PLAN_FIXED_REF_MAX_PER_SESSION || pe.possible.length > PLAN_FIXED_REF_MAX_REQUIREMENT) {
+      var nm = occs[i].nameSnapshot;
+      return { sessionName: [nm.microcycleName, nm.sessionName].filter(Boolean).join(' · '), count: pe.maxTogether, viaRepeat: pe.viaRepeat,
+        pairs: pe.worst.map(function (r) { return planCanonicalGetExerciseName(r.exerciseId) + ' (' + PLAN_FIXED_REF_LABELS[r.kind] + ')'; }) };
+    }
+  }
+  return null;
+}
+function planRunStartFixedRowsReady(rows) {
+  return (rows || []).every(function (r) { return !!r.source && r.amount !== '' && isFinite(Number(r.amount)) && Number(r.amount) > 0 && !r.problem; });
 }
 
 // -----------------------------------------------------------------------------
@@ -463,9 +516,11 @@ function planRunStartHandleClick(event) {
   else if (action === 'go-to-active-run') planRunStartGoToActiveRun();
   else if (action === 'start-opened') planRunStartChooseOpened();
   else if (action === 'open-latest') planRunStartChooseLatest();
+  else if (action === 'fx-history') planRunStartFixedChooseHistory(btn.getAttribute('data-fx-key'));
 }
 function planRunStartHandleInput(event) {
   var el = event.target;
+  if (el && el.matches && el.matches('[data-fx-amount]')) { planRunStartFixedAmountInput(el.getAttribute('data-fx-key'), el.value); return; }
   if (!el || !el.matches || !el.matches('[data-planrun-start-amount]')) return;
   planRunStartHandleAmountInput(el.getAttribute('data-planrun-start-rule-id'), el.value);
 }
@@ -668,9 +723,24 @@ function planRunStartOpen(templateId, ctxOverride) {
       // Max rows -- the reference %TM sets need -- stay here unchanged.
       var deferredWorkingLoads = enabledRules.filter(function (r) { return r.kind === 'workingLoad'; });
       enabledRules = enabledRules.filter(function (r) { return r.kind !== 'workingLoad'; });
+      // FIXED PERCENTAGE REFERENCES: each one needs a confirmed value (no blank).
+      var fixedRows = planRunStartCollectFixedRefs(profile.profileView).map(function (r) {
+        return { key: r.exerciseId + '|' + r.kind, exerciseId: r.exerciseId, kind: r.kind, exerciseName: planCanonicalGetExerciseName(r.exerciseId), amount: '', source: null, problem: null };
+      });
+      if (fixedRows.length && typeof fxValidateStartFixedReferences !== 'function') {
+        planRunStartState = { phase: 'ineligible', epoch: epoch, reason: 'fixedReferencesRequireFeatureBuild' };
+        planRunStartRender();
+        return { outcome: 'ineligible', reason: 'fixedReferencesRequireFeatureBuild' };
+      }
+      var fxLimit = fixedRows.length ? planRunStartFixedRefLimitProblem(profile.profileView) : null;
+      if (fxLimit) {
+        planRunStartState = { phase: 'ineligible', epoch: epoch, reason: 'tooManyFixedReferencesInOneSession', fxLimit: fxLimit };
+        planRunStartRender();
+        return { outcome: 'ineligible', reason: 'tooManyFixedReferencesInOneSession' };
+      }
       planRunStartState = {
         phase: 'confirmingValues', epoch: epoch, ctx: ctx, templateId: templateId, ownerUid: ctx.ownerUid,
-        profile: profile, rules: enabledRules, deferredWorkingLoads: deferredWorkingLoads, submitting: false, submitError: null
+        profile: profile, rules: enabledRules, deferredWorkingLoads: deferredWorkingLoads, fixedRows: fixedRows, submitting: false, submitError: null
       };
       planRunStartRender();
       if (progressionAvailable) planRunStartFetchSuggestions(epoch, expectedUid);
@@ -873,7 +943,7 @@ function planRunStartUpdateSubmitButtonInPlace() {
   if (!container || !container.querySelector) return;
   var btn = container.querySelector('[data-testid="start-submit-btn"]');
   if (!btn) return;
-  btn.disabled = !planRunStartAllRowsReady(st.rules) || st.submitting;
+  btn.disabled = !planRunStartAllRowsReady(st.rules) || !planRunStartFixedRowsReady(st.fixedRows) || st.submitting;
 }
 
 // Every enabled Rule's row must be explicitly confirmed with EITHER a finite
@@ -894,7 +964,17 @@ function planRunStartAllRowsReady(rules) {
 function planRunStartSubmit() {
   var st = planRunStartState;
   if (!st || st.phase !== 'confirmingValues' || st.submitting) return;
-  if (!planRunStartAllRowsReady(st.rules)) { st.submitError = 'incomplete'; planRunStartRender(); return; }
+  if (!planRunStartAllRowsReady(st.rules) || !planRunStartFixedRowsReady(st.fixedRows)) { st.submitError = 'incomplete'; planRunStartRender(); return; }
+  // FIXED PERCENTAGE REFERENCES: a HISTORY choice is checked against HISTORY
+  // as it is NOW; a changed, corrected or mismatched source is refused.
+  var fxBad = false;
+  (st.fixedRows || []).forEach(function (r) {
+    if (r.source && r.source.type !== 'manual') {
+      var chk = fxVerifyHistorySource(r.source, planRunStartAppUnit(), r.kind);
+      if (!chk.ok || chk.value !== Number(r.amount)) { r.problem = chk.ok ? 'sourceChanged' : chk.reason; r.source = null; fxBad = true; }
+    }
+  });
+  if (fxBad) { st.submitError = 'fixedSource'; planRunStartRender(); return; }
   st.submitting = true;
   st.submitError = null;
   planRunStartRender();
@@ -919,7 +999,10 @@ function planRunStartSubmit() {
   });
   var planRunId = uid();
   var operationId = uid();
-  var pkg = planRunStartBuildPackage(st.profile, planRunId, operationId, progressionInitialValues, undefined, seriesValues);
+  var fixedReferences = (st.fixedRows || []).map(function (r) {
+    return { exerciseId: r.exerciseId, referenceKind: r.kind, amount: Number(r.amount), unit: planRunStartAppUnit(), source: JSON.parse(JSON.stringify(r.source)) };
+  });
+  var pkg = planRunStartBuildPackage(st.profile, planRunId, operationId, progressionInitialValues, undefined, seriesValues, fixedReferences);
   var epoch = st.epoch, expectedUid = st.ownerUid, ctx = st.ctx;
   // R1 (PLAN-SAVE spec 5.4): Start is bound to the validated version. The head
   // values are compared inside the Start transaction and are never written.
@@ -1282,6 +1365,17 @@ function planRunStartRenderRuleRow(row, disabled) {
 
 function planRunStartIneligibleMessage(st) {
   // PROGRESSION SERIES FOUNDATION messages; the original no-Sessions copy is unchanged.
+  if (st.reason === 'fixedReferencesRequireFeatureBuild') return 'This Program uses Estimated 1RM or 1RM percentages, which need the newer version of the app to start. Nothing was changed.';
+  if (st.reason === 'tooManyFixedReferencesInOneSession') {
+    // REVISION 2: the limit counts exercise/reference-type combinations, and
+    // includes what Repeat Prescription could move into a Session.
+    var L = st.fxLimit;
+    var rule = 'Each Session can use at most ' + PLAN_FIXED_REF_MAX_PER_SESSION + ' Estimated 1RM / 1RM references. Each exercise and reference type counts once, so an exercise using both Estimated 1RM and 1RM counts as two.';
+    if (!L) return 'A Session in this Program could use more than ' + PLAN_FIXED_REF_MAX_PER_SESSION + ' Estimated 1RM / 1RM references. ' + rule + ' Nothing was changed.';
+    var what = L.pairs.join(', ');
+    if (L.viaRepeat) return '“' + L.sessionName + '” could need ' + L.count + ' Estimated 1RM / 1RM references if a missed prescription from an earlier Session of the same Progression series is repeated into it: ' + what + '. ' + rule + ' In PLAN, reduce the references used in that Session or the earlier Sessions of those series (for example, use one reference type per exercise), then start again. Nothing was changed.';
+    return '“' + L.sessionName + '” uses ' + L.count + ' Estimated 1RM / 1RM references: ' + what + '. ' + rule + ' Reduce them in PLAN, then start again. Nothing was changed.';
+  }
   if (st.reason === 'progressionSeriesRequiresFeatureBuild') return 'This Program uses Progression series, which needs the newer version of the app to start. Nothing was changed.';
   var n = st.seriesName ? '“' + st.seriesName + '”' : 'A Progression series';
   if (st.reason === 'progressionSeriesExerciseMismatch') return n + ' links different exercises. Fix it in PLAN before starting.';
@@ -1345,14 +1439,18 @@ function planRunStartRender() {
     } else {
       html += st.rules.map(function (r) { return planRunStartRenderRuleRow(r, disabledRows); }).join('');
     }
+    if ((st.fixedRows || []).length) html += planRunStartRenderFixedRows(st.fixedRows, disabledRows);
     if (st.phase === 'confirmingValues') {
-      var ready = planRunStartAllRowsReady(st.rules);
+      var ready = planRunStartAllRowsReady(st.rules) && planRunStartFixedRowsReady(st.fixedRows);
       html += '<div class="pl-actions" style="margin-top:12px">';
       html += '<button type="button" class="pl-btn pl-btn-start" data-testid="start-submit-btn" data-planrun-start-action="submit" ' + ((!ready || st.submitting) ? 'disabled' : '') + '>' + (st.submitting ? 'Starting…' : 'Start Program') + '</button> ';
       html += '<button type="button" class="pl-btn" data-testid="start-close-btn" data-planrun-start-action="close">Cancel</button>';
       html += '</div>';
+      if (st.submitError === 'fixedSource') {
+        html += '<div data-testid="start-fx-source-error" style="color:#b00;margin-top:6px">A value chosen from HISTORY can’t be used any more (see above). Choose again or enter a value. Nothing was started.</div>';
+      }
       if (st.submitError === 'incomplete') {
-        html += '<div data-testid="start-incomplete-error" style="color:#b00;margin-top:6px">Confirm a starting value — or choose to leave it blank — for every Rule above before starting.</div>';
+        html += '<div data-testid="start-incomplete-error" style="color:#b00;margin-top:6px">Confirm a starting value — or choose to leave it blank — for every Rule above, and a value for every fixed reference, before starting.</div>';
       }
     } else if (st.phase === 'rejected') {
       html += '<div data-testid="start-rejected" style="padding:8px;border-radius:6px;background:#fee;color:#900;margin-top:8px">' + escapeHtml(planRunStartOutcomeMessage(st.rejection && st.rejection.outcome)) + '</div>';
@@ -1371,6 +1469,57 @@ function planRunStartRender() {
   }
   html += '</div>';
   el.innerHTML = html;
+}
+
+// ---- FIXED PERCENTAGE REFERENCES: Start rows -------------------------------------
+// One row per (exercise, reference type): a value typed in the account's
+// weight unit, or chosen from HISTORY ("Choose from HISTORY"). Typing after a
+// HISTORY choice makes it a typed value. No blank option (confirmed scope).
+function planRunStartRenderFixedRows(rows, disabled) {
+  var unit = planRunStartAppUnit() === 'kg' ? 'kg' : 'lbs';
+  var h = '<div class="pl-section" data-testid="start-fx-section" style="margin-top:12px"><div style="font-weight:600;margin-bottom:4px">Fixed references</div>' +
+    '<div style="color:var(--text2);font-size:13px;margin-bottom:8px">Each value stays the same for this whole Program Run. It changes only if you change it.</div>';
+  rows.forEach(function (r, i) {
+    var label = PLAN_FIXED_REF_LABELS[r.kind];
+    h += '<div class="pl-card" data-testid="start-fx-row" data-fx-key="' + escapeHtml(r.key) + '" style="padding:8px;border:1px solid var(--border,#ddd);border-radius:8px;margin-bottom:8px">' +
+      '<div><strong>' + escapeHtml(r.exerciseName) + '</strong> — ' + escapeHtml(label) + '</div>' +
+      '<label class="pl-field"><span>' + escapeHtml(label) + ' (' + unit + ')</span><input type="number" inputmode="decimal" step="any" data-testid="start-fx-amount" data-fx-amount data-fx-key="' + escapeHtml(r.key) + '" value="' + escapeHtml(String(r.amount)) + '" ' + (disabled ? 'disabled' : '') + '></label>' +
+      '<div data-testid="start-fx-source" style="font-size:13px;color:var(--text2)">' + escapeHtml(r.source ? fxSourceText(r.source) : 'Not set yet') + '</div>' +
+      (r.problem ? '<div data-testid="start-fx-problem" style="font-size:13px;color:#b00">' + escapeHtml(fxReasonText(r.problem)) + '</div>' : '') +
+      '<div class="pl-actions"><button type="button" class="pl-btn" data-testid="start-fx-history-btn" data-planrun-start-action="fx-history" data-fx-key="' + escapeHtml(r.key) + '" ' + (disabled ? 'disabled' : '') + '>Choose from HISTORY</button></div>' +
+      '</div>';
+  });
+  return h + '</div>';
+}
+function planRunStartFixedRow(key) {
+  var st = planRunStartState;
+  if (!st || st.phase !== 'confirmingValues' || st.submitting) return null;
+  return (st.fixedRows || []).filter(function (r) { return r.key === key; })[0] || null;
+}
+function planRunStartFixedAmountInput(key, raw) {
+  var r = planRunStartFixedRow(key); if (!r) return;
+  r.amount = String(raw).trim();
+  r.source = (r.amount !== '' && isFinite(Number(r.amount)) && Number(r.amount) > 0) ? { type: 'manual' } : null;
+  r.problem = null;
+  var el = planRunStartContainer();
+  var row = el && el.querySelector('[data-testid="start-fx-row"][data-fx-key="' + (window.CSS && CSS.escape ? CSS.escape(key) : key) + '"]');
+  if (row) {
+    var srcEl = row.querySelector('[data-testid="start-fx-source"]'); if (srcEl) srcEl.textContent = r.source ? fxSourceText(r.source) : 'Not set yet';
+    var pr = row.querySelector('[data-testid="start-fx-problem"]'); if (pr) pr.remove();
+  }
+  planRunStartUpdateSubmitButtonInPlace();
+}
+function planRunStartFixedChooseHistory(key) {
+  var r = planRunStartFixedRow(key); if (!r) return;
+  var epoch = planRunStartState.epoch;
+  fxChooserOpen(r.exerciseId, r.kind, planRunStartAppUnit(), function (src) {
+    var st = planRunStartState; if (!st || st.epoch !== epoch) return;
+    var row = planRunStartFixedRow(key); if (!row) return;
+    var chk = fxVerifyHistorySource(src, planRunStartAppUnit(), row.kind);
+    if (!chk.ok) { row.problem = chk.reason; planRunStartRender(); return; }
+    row.amount = String(chk.value); row.source = src; row.problem = null;
+    planRunStartRender();
+  });
 }
 
 // -----------------------------------------------------------------------------

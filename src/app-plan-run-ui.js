@@ -238,7 +238,10 @@ function planRunUiDeferReconcile(run, occurrence, seriesValuesByRuleId) {
   if (!d || !occurrence) return;
   var stillPending = [];
   Object.keys(seriesValuesByRuleId || {}).forEach(function (k) { stillPending = stillPending.concat(seriesValuesByRuleId[k].pendingDecisionIds || []); });
-  var applies = d.occurrenceId === occurrence.occurrenceId && occurrence.status === 'inProgress' &&
+  // REVISION 4: "Not now" is now chosen on the preview BEFORE the Session
+  // starts, so it applies to that Session while it is not started or in
+  // progress (and is retired once it is finished or its decisions are made).
+  var applies = d.occurrenceId === occurrence.occurrenceId && (occurrence.status === 'inProgress' || occurrence.status === 'pending') &&
     d.decisionIds.some(function (id) { return stillPending.indexOf(id) !== -1; });
   // A different Session of this Run being read says nothing about the
   // deferred one unless the Run no longer lists it as unfinished.
@@ -306,6 +309,12 @@ function planRunUiHandlePreviewClick(event) {
     // planRunUiRenderSessionPreviewContent below) to a DIFFERENT file's
     // launch function -- no read, no write happens here. See
     // app-plan-run-logger-ui.js's own header for what happens next.
+    // REVISION 4: a not-started Session is started first (with its waiting
+    // decisions already made on this preview), then opened.
+    if (planRunUiLastPreviewRunOccurrence && planRunUiLastPreviewRunOccurrence.occurrence.status === 'pending') {
+      planRunUiStartThenOpen(planRunUiLastPreviewRunOccurrence);
+      return;
+    }
     if (planRunUiLastPreviewRunOccurrence && typeof planRunLoggerLaunch === 'function') {
       var last = planRunUiLastPreviewRunOccurrence;
       var handoff = planRunUiCollectStartingLoads(last.run, last.occurrence);
@@ -1095,21 +1104,14 @@ function planRunUiRenderRunCard(run, dotsHtml) {
     }
   }
   if (endHtml && !endIsPlainIdleButton) extra += endHtml;
-  // FAILURE RECOMMENDATIONS: a decision waiting after a miss.
+  // FAILURE RECOMMENDATIONS: decisions waiting (after a miss, or a proposed
+  // increase). The card shows NO decision button or bar (approved design):
+  // waiting decisions are reachable from ••• > Review decisions, and are
+  // presented automatically when the next Session is opened, where they must
+  // be resolved before Start Workout (revision 4). Counting them here is still
+  // needed: the ••• menu offers "Review decisions" from this count.
   if (typeof planRunFailureUiEnabled === 'function' && planRunFailureUiEnabled()) {
     planRunFailureUiEnsureCount(run.planRunId, planRunUiListEpoch);
-    var frPending = planRunFailureUiPendingCount(run.planRunId);
-    if (frPending > 0) {
-      var frKindsPending = (typeof planRunFailureUiPendingKinds === 'function') ? planRunFailureUiPendingKinds(run.planRunId) : ['failure'];
-      // DEFERRED APPROVAL (follow-up 1): a proposed INCREASE no longer gets
-      // a button on the card -- it is offered at the next Session's
-      // pre-start (and stays reachable from ••• > Review decisions). A miss
-      // decision keeps its button, as before.
-      if (frKindsPending.indexOf('failure') !== -1) {
-        var frBtnText = frKindsPending.length > 1 ? 'Decisions needed' : 'Decision needed after a miss';
-        extra += '<button type="button" class="btn fr-card-btn" data-testid="planrun-decision-needed" data-planrun-action="failure-decisions" data-planrun-run-id="' + runIdAttr + '">' + frBtnText + '</button>';
-      }
-    }
   }
 
   // RELEASE B: a Working Load still waiting to be chosen (optional).
@@ -1163,8 +1165,15 @@ function planRunUiOpenRunMenu(btn, planRunId) {
   if (typeof planRunFailureUiPendingCount === 'function' && planRunFailureUiPendingCount(planRunId) > 0) {
     items.push({ label: 'Review decisions', icon: '✓', action: 'planRunUiMenuReviewDecisions()' });
   }
+  // FIXED PERCENTAGE REFERENCES: view or change this Run's Estimated 1RM / 1RM values.
+  if (typeof fxOpenForRun === 'function') items.push({ label: 'Fixed references', icon: '%', action: 'planRunUiMenuFixedRefs()' });
   items.push({ label: 'End Run', icon: '✕', action: 'planRunUiMenuEndRun()', danger: true });
   showDropdown(btn, items);
+}
+function planRunUiMenuFixedRefs() {
+  var id = planRunUiMenuRunId;
+  planRunUiMenuRunId = null;
+  if (id && typeof fxOpenForRun === 'function') fxOpenForRun(id);
 }
 function planRunUiMenuReviewDecisions() {
   var id = planRunUiMenuRunId;
@@ -1299,7 +1308,8 @@ function planRunUiChooseSessionPick(i) {
   var run = planRunUiState.runs.filter(function (r) { return r.planRunId === cs.planRunId; })[0];
   var isNext = !!(run && (run.remainingOccurrenceIds || [])[0] === o.occurrenceId);
   if (isNext) { planRunUiRememberChosen(cs.planRunId, null); delete planRunUiChosen[cs.planRunId]; }
-  else { planRunUiRememberChosen(cs.planRunId, o.occurrenceId); planRunUiChosen[cs.planRunId] = { occurrenceId: o.occurrenceId, occurrence: Object.assign({}, o, { status: 'inProgress' }) }; }
+  else if (o.status === 'inProgress') { planRunUiRememberChosen(cs.planRunId, o.occurrenceId); planRunUiChosen[cs.planRunId] = { occurrenceId: o.occurrenceId, occurrence: o }; }
+  // REVISION 4: a not-started chosen Session is remembered when Start Workout starts it (planRunUiStartThenOpen).
   if (o.status === 'inProgress') planRunUiResumeSession(cs.planRunId, o.occurrenceId);
   else planRunUiStartSession(cs.planRunId, o.occurrenceId);
 }
@@ -1563,41 +1573,69 @@ function planRunUiStartSession(planRunId, occurrenceId, trainingMaxChecked) {
   var ownerUid = planRunUiCurrentUid();
   if (!run || !ownerUid) return;
   if (trainingMaxChecked !== true && planRunUiTrainingMaxGate(planRunId, occurrenceId, function () { planRunUiStartSession(planRunId, occurrenceId, true); })) return;
-  var epoch = ++planRunUiPreviewEpoch;
-  // START CONTEXT: opening a preview replaces any earlier one; a Start still
-  // reading its values for the earlier preview is cancelled.
-  if (typeof planRunLoggerCancelPendingLaunch === 'function') planRunLoggerCancelPendingLaunch();
-  var expectedUid = ownerUid;
-  var container = document.getElementById('page-run-session-preview');
-  planRunUiWirePreviewEvents(container);
-  if (container) container.innerHTML = '<div style="padding:16px;color:var(--text2)">Starting Session…</div>';
-  showPage('page-run-session-preview');
-  var p;
-  try {
-    p = fsPlanRunPersistence.fsPlanRunMarkOccurrenceInProgress({
-      ownerUid: ownerUid, planRunId: run.planRunId, planTemplateId: run.planTemplateId,
-      headRevisionId: run.headRevisionId, occurrenceId: occurrenceId
-    });
-  } catch (err) {
-    planRunUiRenderSessionPreviewError();
+  // REVISION 4 (fixed percentage references -- decisions before start): the
+  // card no longer marks the Session started. It opens the Session's preview
+  // (zero writes), where any waiting decision of its series is made first;
+  // "Start Workout" then starts it (Mark-In-Progress, which also freezes its
+  // fixed references) and opens the logger -- the same number of taps.
+  planRunUiOpenSessionPreview(planRunId, occurrenceId);
+}
+
+// REVISION 4: Start Workout on a not-started Session. Marks it started (the
+// existing Mark-In-Progress transaction; it refuses while a miss decision of
+// its series is waiting, and freezes its fixed references), then opens the
+// logger with the same preview's handoff -- no second tap. Anything other
+// than a confirmed start leaves the Session not started and says so.
+function planRunUiStartThenOpen(last) {
+  var run = last.run, occ = last.occurrence;
+  if (typeof planRunEndBlocksNewWorkoutForRun === 'function' && planRunEndBlocksNewWorkoutForRun(run.planRunId)) {
+    if (typeof showToast === 'function') showToast('This Program Run is being ended. Wait for that to finish before starting a new Session.', 'error');
     return;
   }
-  p.then(function (result) {
-    if (!planRunUiIsPreviewResponseCurrent(epoch, expectedUid)) return; // superseded/owner changed -- drop silently
-    // Success (opening the preview with real content) is shown ONLY once
-    // the persistence operation itself has confirmed the transition
-    // ('committed') or confirmed it was already done ('alreadyInProgress',
-    // the idempotent-resume case) -- every other outcome (invalidInput,
-    // requiredDocumentMissing, documentMalformed, crossDocumentBindingMismatch,
-    // integrityConflict, or a thrown/rejected persistence error) shows the
-    // SAME honest "can't be shown safely" state the read-only preview
-    // already uses for an unverified detail read, never a false success.
-    if (result && (result.outcome === 'committed' || result.outcome === 'alreadyInProgress')) {
-      planRunUiOpenSessionPreview(planRunId, occurrenceId);
-    } else {
-      planRunUiRenderSessionPreviewError();
+  var ownerUid = planRunUiCurrentUid();
+  if (!ownerUid || typeof planRunLoggerLaunch !== 'function') return;
+  // REVISION 5: the optional Starting Loads are checked BEFORE the Session is
+  // started. An unusable entry (not a weight above 0, or typed in another
+  // weight unit) redraws this preview with the existing message, keeps what
+  // was typed, and writes nothing: the Session stays not started and its
+  // fixed references are not frozen.
+  var handoff = planRunUiCollectStartingLoads(run, occ);
+  if (handoff === false) { planRunUiRenderSessionPreviewContent(last.run, last.occurrence, last.refs); return; }
+  var epoch = planRunUiPreviewEpoch, expectedUid = ownerUid;
+  var container = document.getElementById('page-run-session-preview');
+  var btn = container && container.querySelector('[data-testid="planrun-open-logger-btn"]');
+  if (btn) { btn.disabled = true; btn.textContent = 'Starting…'; }
+  var p;
+  try {
+    p = fsPlanRunPersistence.fsPlanRunMarkOccurrenceInProgress({ ownerUid: ownerUid, planRunId: run.planRunId, planTemplateId: run.planTemplateId, headRevisionId: run.headRevisionId, occurrenceId: occ.occurrenceId });
+  } catch (err) { planRunUiRenderSessionPreviewError(); return; }
+  Promise.resolve(p).then(function (result) {
+    if (!planRunUiIsPreviewResponseCurrent(epoch, expectedUid)) return;
+    if (result && result.outcome === 'decisionPending') {
+      if (typeof showToast === 'function') showToast('A decision for this Session’s Progression is waiting. Make it first; nothing was started.', 'error');
+      planRunUiOpenSessionPreview(run.planRunId, occ.occurrenceId);
+      return;
     }
-  }).catch(function (err) {
+    if (!(result && (result.outcome === 'committed' || result.outcome === 'alreadyInProgress'))) { planRunUiRenderSessionPreviewError(); return; }
+    var startedOcc = Object.assign({}, occ, { status: 'inProgress' });
+    // CHOOSE SESSION: a chosen (not next) Session is remembered once it has started.
+    if ((run.remainingOccurrenceIds || [])[0] !== occ.occurrenceId) {
+      planRunUiRememberChosen(run.planRunId, occ.occurrenceId);
+      planRunUiChosen[run.planRunId] = { occurrenceId: occ.occurrenceId, occurrence: startedOcc };
+    }
+    var started = Object.assign({}, last, { occurrence: startedOcc });
+    planRunUiLastPreviewRunOccurrence = started;
+    // The Starting Loads checked above are handed on (same Run and Session).
+    var launched = planRunLoggerLaunch(run, startedOcc, handoff, planRunUiLaunchContext(started));
+    Promise.resolve(launched).then(function (ok) {
+      if (ok === true && planRunUiStartingLoadEntries && handoff && planRunUiStartingLoadEntries.key === handoff.key) { planRunUiStartingLoadEntries = null; return; }
+      // Started but not opened (e.g. the context changed): show it, now started.
+      if (ok !== true && planRunUiLastPreviewRunOccurrence === started) {
+        var pg = document.getElementById('page-run-session-preview');
+        if (pg && pg.classList.contains('active')) planRunUiOpenSessionPreview(run.planRunId, occ.occurrenceId);
+      }
+    });
+  }, function () {
     if (!planRunUiIsPreviewResponseCurrent(epoch, expectedUid)) return;
     planRunUiRenderSessionPreviewError();
   });
@@ -1661,7 +1699,9 @@ function planRunUiOpenSessionPreview(planRunId, occurrenceId) {
 // refused, as before; a standalone-only one renders its prescriptions only.
 function planRunUiReadPreviewReferences(ownerUid, occurrence) {
   var anyEnabled = (occurrence.assignments || []).some(function (a) { return (a.rules || []).some(function (rl) { return rl.enabled; }); });
-  if (!anyEnabled) return Promise.resolve(null);
+  // FIXED PERCENTAGE REFERENCES: a Session with Estimated 1RM / 1RM sets reads them too.
+  var usesFixedRefs = typeof fxRefsUsedByAssignments === 'function' && fxRefsUsedByAssignments(occurrence.assignments).length > 0;
+  if (!anyEnabled && !usesFixedRefs) return Promise.resolve(null);
   var linked = (occurrence.assignments || []).some(function (a) {
     return (a.rules || []).some(function (rl) { return rl.enabled && typeof planRunRuleEntrySeriesId === 'function' && planRunRuleEntrySeriesId(rl) !== null; });
   });
@@ -1675,7 +1715,7 @@ function planRunUiReadPreviewReferences(ownerUid, occurrence) {
   }
   return p.then(function (r) {
     if (r && r.outcome === 'noReferences') return null;
-    return (r && r.outcome === 'verified') ? { seriesValuesByRuleId: r.seriesValuesByRuleId || null, ruleValuesByRuleId: r.ruleValuesByRuleId || null } : false;
+    return (r && r.outcome === 'verified') ? { seriesValuesByRuleId: r.seriesValuesByRuleId || null, ruleValuesByRuleId: r.ruleValuesByRuleId || null, fixedRefs: r.fixedRefs || null } : false;
   }, function () { return false; });
 }
 
@@ -1720,7 +1760,12 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
   // THIS Session no longer hold it; the rest still do.
   var frDeferredSeries = frPendingAll.filter(function (v) { return planRunUiDecisionsDeferred(run.planRunId, occurrence.occurrenceId, v); });
   var frPendingSeries = frPendingAll.filter(function (v) { return frDeferredSeries.indexOf(v) === -1; });
-  var canOpenLogger = occInProgress && !blockedByEnd && !frPendingSeries.length;
+  // REVISION 4: a not-started Session of this active Run can be started from
+  // here once nothing is waiting (Start Workout = start + open the logger).
+  var occStartable = occurrence.status === 'pending' && run.status === 'active' &&
+    (run.remainingOccurrenceIds || []).indexOf(occurrence.occurrenceId) !== -1 &&
+    !(typeof planRunEndBlocksNewWorkoutForRun === 'function' && planRunEndBlocksNewWorkoutForRun(run.planRunId));
+  var canOpenLogger = (occInProgress || occStartable) && !blockedByEnd && !frPendingSeries.length;
   var html = '<div class="page-title-zone"><div class="page-title-zone-title">' + escapeHtml(planRunUiFormatOccurrenceName(occurrence.nameSnapshot, 'Session Preview')) + '</div></div>';
   // One action row directly below the session title, above the exercise
   // list, so both are visible on first load: Start Workout (when available)
@@ -1837,6 +1882,7 @@ function planRunUiRenderSessionPreviewContent(run, occurrence, refs) {
       html += '<div class="rsp-set" data-testid="planrun-preview-set" data-weight="' + escapeHtml(ls ? String(ls.weight) : '') + '">' + escapeHtml(summary) +
         (filled ? ' <span class="rsp-load" data-testid="planrun-preview-load">· ' + escapeHtml(String(ls.weight)) + ' ' + escapeHtml(unitLabel) + '</span>' : '') + '</div>';
     });
+    if (rsv && rsv.fixedRefNotes && rsv.fixedRefNotes.length && typeof fxBlankNoteText === 'function') html += '<div class="rsp-note" data-testid="planrun-preview-fixedref-note">' + escapeHtml(fxBlankNoteText(rsv.fixedRefNotes)) + '</div>';
     if (rsv && rsv.unitMismatch) html += '<div class="rsp-note" data-testid="planrun-preview-unit-mismatch">' + escapeHtml((rsv.ref.value.valueKind === 'trainingMax' ? 'Training Max' : 'Working Load') + ' is recorded in ' + rsv.ref.value.currentValue.unit + ' (' + rsv.ref.value.currentValue.amount + ' ' + rsv.ref.value.currentValue.unit + '), not your current unit (' + unitLabel + '), so it is not filled in.') + '</div>';
     html += '</div>';
   });

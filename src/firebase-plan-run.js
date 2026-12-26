@@ -514,6 +514,55 @@
             };
             return { path: colPath(pkg.ownerUid, 'seriesState', M('planRunBuildSeriesStateId')(pkg.planRunId, e.seriesId)), data: build(seriesServerTs), byteData: build(now) };
           });
+          // FIXED PERCENTAGE REFERENCES: one document per (exercise, type) the
+          // Run's Sessions use, holding the confirmed value and its source.
+          // createdAt/updatedAt are the server time so the Rules can bind
+          // them to this very request (the Run's creation).
+          var fxServerTs = deps.serverTimestamp ? deps.serverTimestamp() : now;
+          var fixedRefWrites = [];
+          for (var fxi = 0; Array.isArray(pkg.fixedReferences) && fxi < pkg.fixedReferences.length; fxi++) {
+            var fxe = pkg.fixedReferences[fxi];
+            var fxId = M('fxBuildReferenceId')(pkg.planRunId, fxe.exerciseId, fxe.referenceKind);
+            if (!fxId) return { outcome: 'invalidInput', reason: 'fixedReferenceIdUnavailable' };
+            var fxBuild = function (ts) {
+              return {
+                recordType: 'planProgramRunFixedReference', schemaVersion: 1, ownerUid: pkg.ownerUid, planRunId: pkg.planRunId,
+                referenceId: fxId, exerciseId: fxe.exerciseId, referenceKind: fxe.referenceKind, version: 1,
+                currentValue: { amount: fxe.amount, unit: fxe.unit }, source: M('planRunDeepClone')(fxe.source),
+                lastOperationId: pkg.operationId, createdAt: ts, updatedAt: ts
+              };
+            };
+            fixedRefWrites.push({ path: colPath(pkg.ownerUid, 'fixedReference', fxId), data: fxBuild(fxServerTs), byteData: fxBuild(now) });
+          }
+          // REVISION 1: for each Session that uses fixed references, exactly
+          // which ones (ids ascending). Starting that Session must stamp
+          // exactly these; a Session with a requirement can't start unstamped.
+          // REVISION 2: "needs" = every reference the Session could need,
+          // including sets Repeat Prescription can move into it; the limit
+          // applies to what can occur together (fxSessionReferencePlan).
+          var fxReqWrites = [];
+          if (fixedRefWrites.length) {
+            var fxRefIdSet = {};
+            fixedRefWrites.forEach(function (w) { fxRefIdSet[w.path.split('/').pop()] = true; });
+            var fxPlanByOcc = {};
+            M('fxSessionReferencePlan')(pkg.occurrences).forEach(function (pe) { fxPlanByOcc[pe.occurrenceId] = pe; });
+            for (var fro = 0; fro < occWrites.length; fro++) {
+              var froOcc = occWrites[fro].data;
+              var froPlan = fxPlanByOcc[froOcc.occurrenceId];
+              if (!froPlan) return { outcome: 'invalidInput', reason: 'fixedReferenceIdUnavailable' };
+              if (froPlan.maxTogether > M('PLAN_FIXED_REF_MAX_PER_SESSION') || froPlan.possible.length > M('PLAN_FIXED_REF_MAX_REQUIREMENT')) return { outcome: 'invalidInput', reason: 'tooManyFixedReferencesInOneSession' };
+              var froReq = M('fxRefIdsForPairs')(pkg.planRunId, froPlan.possible);
+              if (!froReq) return { outcome: 'invalidInput', reason: 'fixedReferenceIdUnavailable' };
+              if (!froReq.length) continue;
+              var froIds = froReq.map(function (r) { return r.referenceId; });
+              if (froIds.some(function (id) { return !fxRefIdSet[id]; })) return { outcome: 'invalidInput', reason: 'fixedReferencesDoNotMatchSessions' };
+              var froBuild = (function (occId, ids) { return function (ts) {
+                return { recordType: 'planProgramRunSessionReferenceRequirement', schemaVersion: 1, ownerUid: pkg.ownerUid, planRunId: pkg.planRunId,
+                  occurrenceId: occId, referenceIds: ids.slice(), createdAt: ts };
+              }; })(froOcc.occurrenceId, froIds);
+              fxReqWrites.push({ path: colPath(pkg.ownerUid, 'sessionReferenceRequirement', froOcc.occurrenceId), data: froBuild(fxServerTs), byteData: froBuild(now) });
+            }
+          }
           var runData = {
             recordType: 'planProgramRun', schemaVersion: 1, ownerUid: pkg.ownerUid, planRunId: pkg.planRunId,
             planTemplateId: pkg.planTemplateId, headRevisionId: pkg.headRevisionId, manifestId: pkg.manifestId, graphHash: pkg.graphHash,
@@ -532,7 +581,7 @@
           // request-time preflight above already bounds this for any
           // well-formed request; this recheck is what makes the cap
           // impossible to bypass through a code path that skips preflight.
-          var actualWriteCount = 1 /* run */ + occWrites.length + stateWrites.length + seriesWrites.length + 1 /* slot */ + 1 /* receipt */;
+          var actualWriteCount = 1 /* run */ + occWrites.length + stateWrites.length + seriesWrites.length + fixedRefWrites.length + fxReqWrites.length + 1 /* slot */ + 1 /* receipt */;
           if (actualWriteCount > M('PLAN_RUN_SAFETY_CAPS').maxStartTransactionWrites) {
             return { outcome: 'budgetExceeded', reasons: ['tooManyWrites'] };
           }
@@ -554,6 +603,8 @@
             .concat(occWrites.map(function (w) { return { path: w.path, kind: 'occurrence', data: w.data }; }))
             .concat(stateWrites.map(function (w) { return { path: w.path, kind: 'progressionState', data: w.data }; }))
             .concat(seriesWrites.map(function (w) { return { path: w.path, kind: 'seriesState', data: w.byteData }; }))
+            .concat(fixedRefWrites.map(function (w) { return { path: w.path, kind: 'fixedReference', data: w.byteData }; }))
+            .concat(fxReqWrites.map(function (w) { return { path: w.path, kind: 'sessionReferenceRequirement', data: w.byteData }; }))
             .concat([{ path: slotPath, kind: 'activeSlot', data: finalSlotData }, { path: receiptPath, kind: 'operation', data: receiptData }]);
           var byteBudget = M('planRunCheckStagedTransactionBytes')(stagedByteWrites);
           if (!byteBudget.ok) return { outcome: 'budgetExceeded', reasons: byteBudget.reasons };
@@ -562,6 +613,8 @@
           occWrites.forEach(function (w) { tx.set(w.path, w.data); });
           stateWrites.forEach(function (w) { tx.set(w.path, w.data); });
           seriesWrites.forEach(function (w) { tx.set(w.path, w.data); });
+          fixedRefWrites.forEach(function (w) { tx.set(w.path, w.data); });
+          fxReqWrites.forEach(function (w) { tx.set(w.path, w.data); });
           if (slotExists) tx.update(slotPath, { activePlanRunId: pkg.planRunId, updatedAt: now });
           else tx.set(slotPath, { ownerUid: pkg.ownerUid, planTemplateId: pkg.planTemplateId, activeSlotId: slotId, activePlanRunId: pkg.planRunId, updatedAt: now });
           tx.set(receiptPath, receiptData);
@@ -719,9 +772,103 @@
             return { outcome: 'integrityConflict', reason: 'pendingEndCoordinationBlocksMarkInProgress' };
           }
 
+          // REVISION 4 (decisions before start): a Session whose Progression
+          // series still has an undecided MISS decision can't be started --
+          // that decision (e.g. Repeat Prescription) may change what this
+          // Session runs, so it is made first (the preview's gate asks for
+          // it). A waiting proposed INCREASE doesn't change the prescription
+          // and doesn't block (its approved "Not now" stays possible). The
+          // series documents read here are reused for the stamp below.
+          var r4SeriesDocs = {};
+          var r4Asg = occSnap.data.assignments;
+          for (var r4a = 0; r4a < r4Asg.length; r4a++) {
+            for (var r4r = 0; r4r < r4Asg[r4a].rules.length; r4r++) {
+              var r4Rl = r4Asg[r4a].rules[r4r];
+              var r4Sid = r4Rl.enabled ? M('planRunRuleEntrySeriesId')(r4Rl) : null;
+              if (r4Sid === null || r4SeriesDocs[r4Sid] !== undefined) continue;
+              var r4Ss = await tx.get(colPath(pkg.ownerUid, 'seriesState', M('planRunBuildSeriesStateId')(pkg.planRunId, r4Sid)));
+              r4SeriesDocs[r4Sid] = r4Ss.exists ? r4Ss.data : null;
+              if (r4Ss.exists && Array.isArray(r4Ss.data.progressionDecisions) &&
+                  r4Ss.data.progressionDecisions.some(function (d) { return d && d.status === 'pending' && d.kind === 'failure'; })) {
+                return { outcome: 'decisionPending', reason: r4Sid };
+              }
+            }
+          }
+
+          // FIXED PERCENTAGE REFERENCES (REVISION 1): stamp the values this
+          // Session starts with, read in THIS transaction (so a concurrent
+          // reference change is serialised against it). The Session's
+          // requirement (recorded at Start) names exactly which references;
+          // the stamp holds exactly those, in that order -- the Rules check the
+          // same. A Session with no requirement (a Run started by an older
+          // build) stamps nothing and its Estimated 1RM / 1RM sets stay blank.
+          var fxReqPath = colPath(pkg.ownerUid, 'sessionReferenceRequirement', pkg.occurrenceId);
+          var fxReqSnap = await tx.get(fxReqPath);
+          var fxEntries = [];
+          if (fxReqSnap.exists) {
+            var fxReq = fxReqSnap.data;
+            if (!M('fxRequirementDocValid')(fxReq) || fxReq.ownerUid !== pkg.ownerUid || fxReq.planRunId !== pkg.planRunId || fxReq.occurrenceId !== pkg.occurrenceId) {
+              return { outcome: 'integrityConflict', reason: 'sessionReferenceRequirementMalformed' };
+            }
+            // REVISION 2: what this Session will actually run -- its own sets,
+            // or sets moved in by Repeat Prescription (read from its series
+            // documents in this transaction).
+            var fxSeriesDocs = {}, fxSidSeen = {};
+            var fxOccAsg = occSnap.data.assignments;
+            for (var fsa = 0; fsa < fxOccAsg.length; fsa++) {
+              for (var fsr = 0; fsr < fxOccAsg[fsa].rules.length; fsr++) {
+                var fxRl = fxOccAsg[fsa].rules[fsr];
+                var fxSid = fxRl.enabled ? M('planRunRuleEntrySeriesId')(fxRl) : null;
+                if (fxSid === null || fxSidSeen[fxSid]) continue;
+                fxSidSeen[fxSid] = true;
+                var fxSsData = r4SeriesDocs[fxSid];   // REVISION 4: read once above
+                if (!fxSsData) return { outcome: 'integrityConflict', reason: 'seriesStateMissing' };
+                if (!M('planRunSeriesStateDocValid')(fxSsData) || !M('planRunSeriesStateIdentityOk')(fxSsData, pkg.ownerUid, pkg.planRunId, fxSid)) return { outcome: 'integrityConflict', reason: 'seriesStateMalformed' };
+                fxSeriesDocs[fxSid] = fxSsData;
+              }
+            }
+            var fxEffPairs = M('fxRefsUsedByAssignments')(M('fxEffectiveAssignments')(occSnap.data, fxSeriesDocs));
+            var fxOwnPairs = M('fxRefsUsedByAssignments')(fxOccAsg);
+            var fxEffIds = M('fxRefIdsForPairs')(pkg.planRunId, fxEffPairs);
+            var fxOwnIds = M('fxRefIdsForPairs')(pkg.planRunId, fxOwnPairs);
+            if (!fxEffIds || !fxOwnIds || fxEffIds.concat(fxOwnIds).some(function (r) { return fxReq.referenceIds.indexOf(r.referenceId) === -1; })) {
+              return { outcome: 'integrityConflict', reason: 'sessionReferenceRequirementMismatch' };
+            }
+            if (fxEffIds.length > M('PLAN_FIXED_REF_MAX_PER_SESSION')) return { outcome: 'integrityConflict', reason: 'tooManyFixedReferencesInOneSession' };
+            // A requirement of 1..6: stamp all of it (Revision 1). Of 7..12:
+            // stamp exactly what this Session starts with.
+            var fxStampIds = fxReq.referenceIds.length <= M('PLAN_FIXED_REF_MAX_PER_SESSION') ? fxReq.referenceIds.slice() : fxEffIds.map(function (r) { return r.referenceId; });
+            var fxPairById = {};
+            M('fxRefsUsedByAssignments')(fxOccAsg).concat(fxEffPairs).forEach(function (pr) { var id = M('fxBuildReferenceId')(pkg.planRunId, pr.exerciseId, pr.kind); if (id) fxPairById[id] = pr; });
+            for (var fu = 0; fu < fxStampIds.length; fu++) {
+              var fxRid = fxStampIds[fu];
+              var fxSnap = await tx.get(colPath(pkg.ownerUid, 'fixedReference', fxRid));
+              if (!fxSnap.exists) return { outcome: 'integrityConflict', reason: 'fixedReferenceMissing' };
+              var fxPr = fxPairById[fxRid] || { exerciseId: fxSnap.data.exerciseId, kind: fxSnap.data.referenceKind };
+              if (!M('fxRefDocValid')(fxSnap.data) || !M('fxRefDocIdentityOk')(fxSnap.data, pkg.ownerUid, pkg.planRunId, fxPr.exerciseId, fxPr.kind, fxRid)) {
+                return { outcome: 'integrityConflict', reason: 'fixedReferenceMalformed' };
+              }
+              fxEntries.push({ referenceId: fxRid, exerciseId: fxPr.exerciseId, referenceKind: fxPr.kind, version: fxSnap.data.version,
+                amount: fxSnap.data.currentValue.amount, unit: fxSnap.data.currentValue.unit });
+            }
+          }
+          var stampPath = colPath(pkg.ownerUid, 'sessionReferenceStamp', pkg.occurrenceId);
+          if (fxReqSnap.exists) {
+            var oldStamp = await tx.get(stampPath);
+            if (oldStamp.exists) return { outcome: 'integrityConflict', reason: 'staleSessionReferenceStamp' };
+          }
           var now = deps.timestamp();
           tx.update(occPath, { status: 'inProgress', updatedAt: now });
-          return { outcome: 'committed' };
+          // REVISION 2: a Session with a requirement always gets its stamp
+          // (possibly with no entries, when its requirement lists 7..12 and
+          // the sets it starts with use none); the Rules require it.
+          if (fxReqSnap.exists) {
+            tx.set(stampPath, {
+              recordType: 'planProgramRunSessionReferenceStamp', schemaVersion: 1, ownerUid: pkg.ownerUid, planRunId: pkg.planRunId,
+              occurrenceId: pkg.occurrenceId, entries: fxEntries, createdAt: deps.serverTimestamp ? deps.serverTimestamp() : now
+            });
+          }
+          return { outcome: 'committed', fixedReferencesStamped: fxEntries.length };
         });
       } catch (err) { throw classifyRunTransactionFailure(err); }
     }
@@ -783,8 +930,14 @@
           if (status === 'completed' || status === 'skipped') return { outcome: 'integrityConflict', reason: 'occurrenceAlreadyTerminal' };
           if (status !== 'inProgress') return { outcome: 'integrityConflict', reason: 'unrecognizedOccurrenceStatus' };
 
+          // FIXED PERCENTAGE REFERENCES: a Session returned to "not started"
+          // no longer keeps the values it started with; started again, it is
+          // stamped afresh with the then-current values.
+          var abStampPath = colPath(pkg.ownerUid, 'sessionReferenceStamp', pkg.occurrenceId);
+          var abStamp = await tx.get(abStampPath);
           var now = deps.timestamp();
           tx.update(occPath, { status: 'pending', updatedAt: now });
+          if (abStamp.exists) tx.delete(abStampPath);
           return { outcome: 'committed' };
         });
       } catch (err) { throw classifyRunTransactionFailure(err); }
@@ -2639,9 +2792,33 @@
           if (M('planRunRuleEntrySeriesId')(rl) === null) standalone.push({ assignment: a, rule: rl });
         });
       });
-      if (!anyEnabled) return { outcome: 'noReferences' };
-      var series = await fsPlanRunReadSeriesForOccurrence(pkg);
+      // FIXED PERCENTAGE REFERENCES: read alongside the progression values.
+      var fxOn = typeof fxRefsUsedByAssignments === 'function';
+      var fxOwnHere = fxOn ? M('fxRefsUsedByAssignments')(occ.assignments) : [];
+      if (!anyEnabled && !fxOwnHere.length) return { outcome: 'noReferences' };
+      var series = anyEnabled ? await fsPlanRunReadSeriesForOccurrence(pkg) : { outcome: 'noSeries' };
       if (series.outcome !== 'verified' && series.outcome !== 'noSeries') return series;
+      // REVISION 2: the references this Session uses are those of the sets it
+      // will RUN -- including sets Repeat Prescription moved into it (the
+      // same choice the logger makes: the first enabled series Rule of an
+      // assignment with a moved-in prescription).
+      var fxUsedHere = fxOwnHere;
+      if (fxOn && series.outcome === 'verified') {
+        var vbr = series.valuesByRuleId;
+        fxUsedHere = M('fxRefsUsedByAssignments')(occ.assignments.map(function (a) {
+          for (var q = 0; q < a.rules.length; q++) {
+            var v = a.rules[q].enabled ? vbr[a.rules[q].planRuleId] : null;
+            if (v && v.scheduleOverride) return { exerciseId: a.exerciseId, orderedSets: v.scheduleOverride.orderedSets };
+          }
+          return a;
+        }));
+      }
+      var fixedRefs = null;
+      if (fxUsedHere.length) {
+        fixedRefs = await fsPlanRunReadFixedRefsForOccurrence(ownerUid, planRunId, occ, fxUsedHere);
+        if (fixedRefs.outcome !== 'verified') return fixedRefs;
+      }
+      if (!anyEnabled) return { outcome: 'verified', seriesValuesByRuleId: null, ruleValuesByRuleId: {}, fixedRefs: fixedRefs };
       var ruleValuesByRuleId = {};
       for (var i = 0; i < standalone.length; i++) {
         var S = standalone[i];
@@ -2667,7 +2844,140 @@
           pendingDecisionIds: (d.progressionDecisions || []).filter(function (x) { return x.status === 'pending'; }).map(function (x) { return x.decisionId; })
         };
       }
-      return { outcome: 'verified', seriesValuesByRuleId: series.outcome === 'verified' ? series.valuesByRuleId : null, ruleValuesByRuleId: ruleValuesByRuleId };
+      return { outcome: 'verified', seriesValuesByRuleId: series.outcome === 'verified' ? series.valuesByRuleId : null, ruleValuesByRuleId: ruleValuesByRuleId, fixedRefs: fixedRefs };
+    }
+
+    // =========================================================================
+    // FIXED PERCENTAGE REFERENCES -- reads and the explicit change.
+    // =========================================================================
+    // The values one Session resolves its Estimated 1RM / 1RM sets from:
+    //  - a STARTED Session (inProgress): ONLY its start stamp. No stamp (it was
+    //    started by an older build), or a stamp without this reference ->
+    //    that reference is unavailable (blank), never the current value;
+    //  - a not-started Session (pending): the current reference value.
+    // A Run started before this feature has none of its references: they are
+    // unavailable ('notRecorded') and the sets stay blank, exactly as before.
+    //   { outcome: 'verified', byKey: {key: {amount, unit, version, from}}, unavailable: {key: reason} }
+    //   { outcome: 'fixedReferenceMalformed' | 'sessionStampMalformed', reason }
+    async function fsPlanRunReadFixedRefsForOccurrence(ownerUid, planRunId, occ, used) {
+      var byKey = {}, unavailable = {};
+      var stamp = null;
+      try {
+        if (occ.status === 'inProgress') {
+          var st = await deps.getDoc(colPath(ownerUid, 'sessionReferenceStamp', occ.occurrenceId));
+          if (st.exists) {
+            if (!M('fxStampDocValid')(st.data) || st.data.ownerUid !== ownerUid || st.data.planRunId !== planRunId || st.data.occurrenceId !== occ.occurrenceId) {
+              return { outcome: 'sessionStampMalformed', reason: occ.occurrenceId };
+            }
+            stamp = st.data;
+          }
+        }
+        // REVISION 1: a not-started Session uses a reference only if its
+        // requirement (recorded at Start) lists it.
+        var reqIds = null;
+        if (occ.status !== 'inProgress') {
+          var rq = await deps.getDoc(colPath(ownerUid, 'sessionReferenceRequirement', occ.occurrenceId));
+          if (rq.exists) {
+            if (!M('fxRequirementDocValid')(rq.data) || rq.data.ownerUid !== ownerUid || rq.data.planRunId !== planRunId || rq.data.occurrenceId !== occ.occurrenceId) {
+              return { outcome: 'sessionRequirementMalformed', reason: occ.occurrenceId };
+            }
+            reqIds = rq.data.referenceIds;
+          }
+        }
+        for (var i = 0; i < used.length; i++) {
+          var u = used[i], key = M('fxKey')(u.exerciseId, u.kind);
+          var rid = M('fxBuildReferenceId')(planRunId, u.exerciseId, u.kind);
+          if (!rid) { unavailable[key] = 'unreadable'; continue; }
+          if (occ.status === 'inProgress') {
+            var e = stamp ? stamp.entries.filter(function (x) { return x.referenceId === rid; })[0] : null;
+            if (!e || e.exerciseId !== u.exerciseId || e.referenceKind !== u.kind) { unavailable[key] = stamp ? 'notInStamp' : 'startedWithoutStamp'; continue; }
+            byKey[key] = { amount: e.amount, unit: e.unit, version: e.version, from: 'stamp' };
+            continue;
+          }
+          if (!reqIds || reqIds.indexOf(rid) === -1) { unavailable[key] = 'notRecorded'; continue; }
+          var d = await deps.getDoc(colPath(ownerUid, 'fixedReference', rid));
+          if (!d.exists) { unavailable[key] = 'notRecorded'; continue; }
+          if (!M('fxRefDocValid')(d.data) || !M('fxRefDocIdentityOk')(d.data, ownerUid, planRunId, u.exerciseId, u.kind, rid)) return { outcome: 'fixedReferenceMalformed', reason: key };
+          byKey[key] = { amount: d.data.currentValue.amount, unit: d.data.currentValue.unit, version: d.data.version, from: 'current' };
+        }
+      } catch (err) { throw classifyRunTransactionFailure(err); }
+      return { outcome: 'verified', byKey: byKey, unavailable: unavailable };
+    }
+
+    // Every fixed reference of one Run (the Run's "Fixed references" screen).
+    //   { outcome: 'verified', references: [doc...] } | { outcome: 'invalidInput'|'documentMalformed', reason }
+    async function fsPlanRunListFixedReferences(input) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(input) || !M('planRunIsId')(input.ownerUid) || !M('planRunIsId')(input.planRunId)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (input.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      var docs;
+      try { docs = await deps.queryFixedReferencesForRun(input.ownerUid, input.planRunId); }
+      catch (err) { throw classifyRunTransactionFailure(err); }
+      var out = [];
+      for (var i = 0; i < docs.length; i++) {
+        var d = docs[i];
+        var rid = d && M('fxBuildReferenceId')(input.planRunId, d.exerciseId, d.referenceKind);
+        if (!M('fxRefDocValid')(d) || !M('fxRefDocIdentityOk')(d, input.ownerUid, input.planRunId, d.exerciseId, d.referenceKind, rid)) return { outcome: 'documentMalformed', reason: 'fixedReferenceMalformed' };
+        out.push(M('planRunDeepClone')(d));
+      }
+      return { outcome: 'verified', references: out };
+    }
+
+    // The explicit change. Expected-version check: a change made from another
+    // device since this screen read the value is never overwritten. Retrying
+    // the same operationId after a lost reply is recognised ('alreadyApplied')
+    // only when the stored value is exactly what that attempt sent.
+    // REVISION 1: `priorOperationIds` lists this editor's earlier attempts
+    // whose replies were never confirmed. If the stored reference was last
+    // written by one of them, that earlier attempt DID commit: the result is
+    // 'earlierAttemptApplied' with the stored value, and nothing is written --
+    // the newer input is not saved by this call (the screen says so and
+    // offers to save it as a new change). Every success carries the stored
+    // value (`current`), so the screen never reports a value it didn't read back.
+    // Writes ONLY the reference document -- never a workout, Session,
+    // decision, progression state or stamp.
+    //   input: { operationId, priorOperationIds, ownerUid, planRunId, exerciseId, referenceKind, expectedVersion, amount, unit, source }
+    //   -> committed {current} | alreadyApplied {current} | earlierAttemptApplied {current, appliedOperationId} |
+    //      changedElsewhere {current} | operationReused | runNotActive | invalidInput | requiredDocumentMissing | documentMalformed
+    async function fsPlanRunChangeFixedReference(input) {
+      disabledGate();
+      if (!M('planRunIsPlainObject')(input)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      var keys = ['operationId', 'priorOperationIds', 'ownerUid', 'planRunId', 'exerciseId', 'referenceKind', 'expectedVersion', 'amount', 'unit', 'source'];
+      if (Object.keys(input).length !== keys.length || keys.some(function (k) { return !Object.prototype.hasOwnProperty.call(input, k); })) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (!M('planRunIsId')(input.operationId) || !M('planRunIsId')(input.ownerUid) || !M('planRunIsId')(input.planRunId)) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (input.ownerUid !== deps.currentUid()) return { outcome: 'invalidInput', reason: 'ownerMismatch' };
+      if (!Number.isInteger(input.expectedVersion) || input.expectedVersion < 1) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (!Array.isArray(input.priorOperationIds) || input.priorOperationIds.length > M('PLAN_FIXED_REF_MAX_PRIOR_ATTEMPTS') ||
+          input.priorOperationIds.some(function (x) { return !M('planRunIsId')(x) || x === input.operationId; })) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      if (!M('fxStartEntryValid')({ exerciseId: input.exerciseId, referenceKind: input.referenceKind, amount: input.amount, unit: input.unit, source: input.source })) return { outcome: 'invalidInput', reason: 'malformedValue' };
+      var rid = M('fxBuildReferenceId')(input.planRunId, input.exerciseId, input.referenceKind);
+      if (!rid) return { outcome: 'invalidInput', reason: 'malformedInput' };
+      var refPath = colPath(input.ownerUid, 'fixedReference', rid), runPath = colPath(input.ownerUid, 'runs', input.planRunId);
+      try {
+        return await deps.transaction(async function (tx) {
+          var runSnap = await tx.get(runPath);
+          var refSnap = await tx.get(refPath);
+          if (!runSnap.exists) return { outcome: 'requiredDocumentMissing', reason: 'runMissing' };
+          if (!M('planRunDocValid')(runSnap.data) || !M('planRunDocIdentityOk')(runSnap.data, input.ownerUid, input.planRunId)) return { outcome: 'documentMalformed', reason: 'runMalformed' };
+          if (!refSnap.exists) return { outcome: 'requiredDocumentMissing', reason: 'fixedReferenceMissing' };
+          var d = refSnap.data;
+          if (!M('fxRefDocValid')(d) || !M('fxRefDocIdentityOk')(d, input.ownerUid, input.planRunId, input.exerciseId, input.referenceKind, rid)) return { outcome: 'documentMalformed', reason: 'fixedReferenceMalformed' };
+          var cur = { version: d.version, amount: d.currentValue.amount, unit: d.currentValue.unit, source: M('planRunDeepClone')(d.source), lastOperationId: d.lastOperationId };
+          if (d.lastOperationId === input.operationId) {
+            // This very attempt committed earlier (its reply was lost) --
+            // recognised only if what is stored is exactly what it sent.
+            if (d.currentValue.amount === input.amount && d.currentValue.unit === input.unit && M('fxCanon')(d.source) === M('fxCanon')(input.source)) return { outcome: 'alreadyApplied', current: cur };
+            return { outcome: 'operationReused', current: cur };
+          }
+          if (input.priorOperationIds.indexOf(d.lastOperationId) !== -1) return { outcome: 'earlierAttemptApplied', current: cur, appliedOperationId: d.lastOperationId };
+          if (runSnap.data.status !== 'active') return { outcome: 'runNotActive' };
+          if (d.version !== input.expectedVersion) return { outcome: 'changedElsewhere', current: cur };
+          var ts = deps.serverTimestamp ? deps.serverTimestamp() : deps.timestamp();
+          var next = { version: d.version + 1, currentValue: { amount: input.amount, unit: input.unit }, source: M('planRunDeepClone')(input.source), lastOperationId: input.operationId, updatedAt: ts };
+          tx.update(refPath, next);
+          return { outcome: 'committed', current: { version: next.version, amount: input.amount, unit: input.unit, source: M('planRunDeepClone')(input.source), lastOperationId: input.operationId } };
+        });
+      } catch (err) { throw classifyRunTransactionFailure(err); }
     }
 
     // =========================================================================
@@ -4354,6 +4664,7 @@
       fsPlanRunListUnresolvedTrainingMaxStates: fsPlanRunListUnresolvedTrainingMaxStates,
       fsPlanRunReadSeriesForOccurrence: fsPlanRunReadSeriesForOccurrence,
       fsPlanRunReadReferencesForOccurrence: fsPlanRunReadReferencesForOccurrence,
+      fsPlanRunListFixedReferences: fsPlanRunListFixedReferences, fsPlanRunChangeFixedReference: fsPlanRunChangeFixedReference,
       fsPlanRunListFailureDecisions: fsPlanRunListFailureDecisions,
       fsPlanRunListFinalSessionIncreases: fsPlanRunListFinalSessionIncreases,
       fsPlanRunReadFailureDecisionContext: fsPlanRunReadFailureDecisionContext,
@@ -4425,6 +4736,11 @@
       getDoc: async function (path) {
         var s = await ref(path).get();
         return { exists: s.exists, data: s.exists ? s.data() : null };
+      },
+      // FIXED PERCENTAGE REFERENCES: one Run's references (owner-scoped query).
+      queryFixedReferencesForRun: async function (ownerUid, planRunId) {
+        var snap = await db.collection('users').doc(ownerUid).collection(M('PLAN_RUN_COLLECTIONS').fixedReference).where('planRunId', '==', planRunId).get();
+        return snap.docs.map(function (d) { return d.data(); });
       },
       // §3A.1.3, cursor handling redesigned §3A.1.5 (Round 4, Finding 5):
       // deterministic (startedAt asc, planRunId asc) order; `.limit(limit+1)`

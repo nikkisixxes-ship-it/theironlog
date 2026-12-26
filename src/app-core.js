@@ -2266,6 +2266,9 @@ function openLogHeaderMenu(e) {
     ...(workoutTimeEditAvailable() ? [{ label: 'Edit Workout Time', icon: '⏱', action: 'openEditWorkoutTimeModal()' }] : []),
     // REST TIMER (app-rest-timer.js); live workouts only, never HISTORY edits.
     ...(currentWorkout && !currentWorkout._isEdit ? [{ label: 'Rest Timer', icon: '◷', action: 'openRestTimerDialog()' }] : []),
+    // FIXED PERCENTAGE REFERENCES: change this Run's references for Sessions
+    // not yet started, without touching the open workout.
+    ...(typeof fxOpenFromWorkoutAvailable === 'function' && fxOpenFromWorkoutAvailable() ? [{ label: 'Fixed references', icon: '%', action: 'fxOpenFromWorkout()' }] : []),
     // LOAD CALCULATOR: no longer here (Stage 3 r2). It opens from each exercise's own
     // ••• menu, for that exercise (openExerciseMenu); live workouts only.
     { label: 'RPE',              icon: '',  action: 'toggleRPEFromMenu()', toggle: currentWorkout?.rpeEnabled ? '✓ ' : '' },
